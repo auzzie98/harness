@@ -24,6 +24,7 @@ Keyed by exact `provider/model` ID from `bin/session-trace`. Only record behavio
 
 ## `local/qwen3.5-9b`
 - Hardware audit (`bin/llama-serve`, `--kv-unified`): `128K` total ctx cleanly in GPU VRAM (~8,381 MiB VRAM, ~8.2s load).
+- Session `ses_d5bcf704cffevKf7TM5pCup8wE` (`pip`): drifted out of `prompter` role (30+ reads/greps totaling ~225K input tokens, triggered compaction, re-read files, dropped earlier prompt requirements), hallucinated dead imports (`closing`/`uuid4` in `pip/core/memory/store.py` are used on lines 130 and 206), and missed `TurnFacts` assembly in `cognition.py`. When switched to `chief-of-staff` in the same polluted session, it ran 0 tool calls and 0 subagents. Better suited for fast, narrow tasks than multi-file orchestration or prompt drafting.
 
 ## `local/gemma-4-12b`
 - Hardware audit (`bin/llama-serve`, `--kv-unified`): `128K` total ctx cleanly in GPU VRAM (~8,601 MiB VRAM, ~9.0s load).
