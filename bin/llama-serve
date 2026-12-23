@@ -24,19 +24,51 @@ fi
 
 CTX_PER_SLOT=$((CTX_TOTAL / SLOTS))
 
-LLAMA_DIR="$HOME/AI/llama.cpp/llama-b13605"
-CUDA_DIR="$HOME/AI/llama.cpp/cudart-llama-b13605-bin-ubuntu-cuda-13.5-x64"
+export PATH="$HOME/.local/bin:$HOME/.llama-app:$PATH"
 
-export LD_LIBRARY_PATH="$LLAMA_DIR:$CUDA_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-
-if [[ ! -x "$LLAMA_DIR/llama-server" ]]; then
-    echo "ERROR: llama-server executable missing: $LLAMA_DIR/llama-server" >&2
+LLAMA_CMD=()
+if [[ -n "${LLAMA_SERVER_BIN:-}" && -x "$LLAMA_SERVER_BIN" ]]; then
+    LLAMA_CMD=("$LLAMA_SERVER_BIN")
+elif [[ -x "$HOME/AI/llama.cpp/llama-b13605/llama-server" ]]; then
+    LLAMA_DIR="$HOME/AI/llama.cpp/llama-b13605"
+    CUDA_DIR="$HOME/AI/llama.cpp/cudart-llama-b13605-bin-ubuntu-cuda-13.5-x64"
+    if [[ -d "$CUDA_DIR" ]]; then
+        export LD_LIBRARY_PATH="$LLAMA_DIR:$CUDA_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+    else
+        export LD_LIBRARY_PATH="$LLAMA_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+    fi
+    LLAMA_CMD=("$LLAMA_DIR/llama-server")
+elif command -v llama-server >/dev/null 2>&1; then
+    LLAMA_CMD=("$(command -v llama-server)")
+elif [[ -x "$HOME/.llama-app/llama-server" ]]; then
+    LLAMA_CMD=("$HOME/.llama-app/llama-server")
+elif command -v llama >/dev/null 2>&1; then
+    LLAMA_CMD=("$(command -v llama)" "serve")
+elif [[ -x "$HOME/.llama-app/llama" ]]; then
+    LLAMA_CMD=("$HOME/.llama-app/llama" "serve")
+else
+    echo "ERROR: llama.cpp server binary not found. Run 'harness setup' to install llama.cpp." >&2
     exit 1
 fi
 
 if [[ ! -s "$MODEL" ]]; then
     echo "ERROR: Model file missing or empty: $MODEL" >&2
     exit 1
+fi
+
+if [[ -n "${LLAMA_THREADS:-}" && "$LLAMA_THREADS" =~ ^[1-9][0-9]*$ ]]; then
+    THREADS="$LLAMA_THREADS"
+else
+    CPUS="$(nproc 2>/dev/null || echo 8)"
+    THREADS=$((CPUS / 2))
+    (( THREADS < 4 )) && THREADS=4
+    (( THREADS > 12 )) && THREADS=12
+fi
+
+MCP_ARGS=()
+MCP_CFG="${HARNESS_LLAMA_MCP_CONFIG:-$HOME/AI/mcp/servers.json}"
+if [[ -f "$MCP_CFG" ]]; then
+    MCP_ARGS=("--mcp-servers-config" "$MCP_CFG")
 fi
 
 echo "============================================"
@@ -47,7 +79,7 @@ echo " File:        $(basename "$MODEL")"
 echo " Context:     ${CTX_TOTAL} total (${SLOTS} slot(s) x ${CTX_PER_SLOT} tokens/slot)"
 echo " KV Cache:    Q8_0 (unified, prompt-similarity 0.5)"
 echo " GPU:         CUDA / Automatic fitting"
-echo " CPU Threads: 8"
+echo " CPU Threads: $THREADS"
 if (( $# > 0 )); then
     echo " Extra Flags: $*"
 fi
@@ -55,14 +87,14 @@ echo " Web UI:      http://127.0.0.1:8080"
 echo " API:         http://127.0.0.1:8080/v1"
 echo "============================================"
 
-exec "$LLAMA_DIR/llama-server" \
+exec "${LLAMA_CMD[@]}" \
     --model "$MODEL" \
     --alias "$ALIAS" \
     --host 127.0.0.1 \
     --port 8080 \
     --ctx-size "$CTX_TOTAL" \
-    --threads 8 \
-    --threads-batch 8 \
+    --threads "$THREADS" \
+    --threads-batch "$THREADS" \
     --batch-size 512 \
     --ubatch-size 256 \
     --parallel "$SLOTS" \
@@ -74,5 +106,5 @@ exec "$LLAMA_DIR/llama-server" \
     --fit on \
     --fit-target 1024 \
     --jinja \
-    --mcp-servers-config /home/auzzie98/AI/mcp/servers.json \
+    "${MCP_ARGS[@]}" \
     "$@"

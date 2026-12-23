@@ -9,7 +9,24 @@ import re
 import sqlite3
 import sys
 
-DEFAULT_DB = os.path.expanduser("~/.local/share/opencode/opencode.db")
+def default_db_path():
+    if os.name == "nt":
+        candidates = []
+        local_app_data = os.environ.get("LOCALAPPDATA")
+        if local_app_data:
+            candidates.append(os.path.join(local_app_data, "opencode", "opencode.db"))
+        app_data = os.environ.get("APPDATA")
+        if app_data:
+            candidates.append(os.path.join(app_data, "opencode", "opencode.db"))
+        candidates.append(os.path.expanduser("~/.local/share/opencode/opencode.db"))
+        for path in candidates:
+            if os.path.exists(path):
+                return path
+        return candidates[0]
+    return os.path.expanduser("~/.local/share/opencode/opencode.db")
+
+
+DEFAULT_DB = default_db_path()
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT_DIR = os.path.realpath(os.getcwd())
 
