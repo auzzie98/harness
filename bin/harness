@@ -477,6 +477,18 @@ harness_menu() {
   done
 }
 
+print_banner() {
+  cat <<'EOF'
+
+ _  _   _   ___ _  _ ___ ___ ___
+| || | /_\ | _ \ \| | __/ __/ __|
+| __ |/ _ \|   / .` | _|\__ \__ \
+|_||_/_/ \_\_|_\_|\_|___|___/___/
+
+     agentic terminal platform
+EOF
+}
+
 main_menu() {
   local count="${#LOCAL_MODELS[@]}"
   local settings_opt=$((count + 1))
@@ -484,8 +496,8 @@ main_menu() {
   local choice i entry id label selected_id rc
 
   while true; do
+    print_banner
     echo ""
-    echo "=== Harness ==="
     echo "Select a local model:"
     echo ""
     i=1
