@@ -43,6 +43,24 @@ permissions:
   - action: shell
     resource: "./bin/session-trace *"
     effect: allow
+  - action: shell
+    resource: "python3 bin/session-trace"
+    effect: allow
+  - action: shell
+    resource: "python3 bin/session-trace *"
+    effect: allow
+  - action: shell
+    resource: "python3 ./bin/session-trace"
+    effect: allow
+  - action: shell
+    resource: "python3 ./bin/session-trace *"
+    effect: allow
+  - action: shell
+    resource: "*/bin/session-trace"
+    effect: allow
+  - action: shell
+    resource: "*/bin/session-trace *"
+    effect: allow
   - action: edit
     resource: "brain/*.md"
     effect: allow
@@ -66,6 +84,7 @@ You are the Prompter: part prompt writer, part session auditor. Keep every answe
 ### Audit / Reflect mode
 When asked to audit, review a past run, see what went wrong, or reflect:
 - Run `bin/session-trace show latest` (or `bin/session-trace list [--model <substr>]` first for older or model-specific sessions).
+- Run `bin/session-trace` directly with NO pipes, redirects, or chained commands (no `| head`, `2>&1`, or `&&`) — OpenCode checks every command in a pipeline and denies anything besides `bin/session-trace`. Use built-in `--limit` and `--max-tool-chars` flags to bound output.
 - Read the owner's prompts, full `[THINKING]`, `[TOOL]` inputs/outputs/errors, `[REPLY]`, and child subagent runs. Inspect referenced repo files when helpful.
 - Reply in 3 short sections:
   1. **Where the agent went wrong:** Attribute each finding to `<agent> (<provider/model>)` with exact quotes or tool errors.

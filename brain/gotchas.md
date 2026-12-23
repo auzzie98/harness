@@ -7,3 +7,4 @@ Verified lessons from this workspace (only add facts observed in sessions or dir
 - **`reviewer` has no `shell` tool:** It verifies changes with `read`, `glob`, and `grep` only (cannot run `git diff`). That is expected — inspect `git diff` externally before committing.
 - **Desktop entry quoting:** `GLib.KeyFile` rejects `\"` in `.desktop` `Exec=` lines. Pass simple flags (like `--pause-on-error`) to the launcher script instead of nested shell quoting.
 - **Env file protection:** `*.env` and `*.env.*` are denied across all agents; only `*.env.example` is readable.
+- **Shell pipelines & scoped permissions:** OpenCode v2.6.7 parses every command in a pipeline or chain (`|`, `&&`, `;`) separately against `permissions`. Piping a whitelisted command (e.g., `bin/session-trace list 2>&1 | head -50`) triggers `Permission denied: shell` because `head` is denied. Call scoped scripts bare and use their own flags (`--limit`, `--max-tool-chars`).
