@@ -395,9 +395,194 @@ def extract_tool_content(content):
     return json.dumps(content, ensure_ascii=False)
 
 
-def render_session(conn, row, max_tool_chars, full_reads=False, is_child=False):
+def fmt_duration(created_ms, updated_ms):
+    if not created_ms or not updated_ms:
+        return "?"
+    try:
+        elapsed = float(updated_ms) - float(created_ms)
+        if elapsed < 0:
+            return "?"
+        secs = int(round(elapsed / 1000.0))
+        if secs < 60:
+            return f"{secs}s"
+        if secs < 3600:
+            return f"{secs // 60}m{secs % 60:02d}s"
+        return f"{secs // 3600}h{(secs % 3600) // 60:02d}m"
+    except Exception:
+        return "?"
+
+
+def trim_thinking(text, max_chars):
+    if max_chars <= 0 or len(text) <= max_chars:
+        return text
+    head = max_chars // 2
+    tail = max_chars - head
+    omitted = len(text) - max_chars
+    return (
+        f"{text[:head]}\n"
+        f"[...trimmed {omitted} chars of verbose thinking — pass --max-thinking-chars 0 for full]\n"
+        f"{text[-tail:]}"
+    )
+
+
+def format_error_obj(err):
+    if isinstance(err, dict):
+        etype = err.get("type")
+        emsg = err.get("message")
+        if etype and emsg:
+            return f"{etype}: {emsg}"
+        return emsg or json.dumps(err, ensure_ascii=False)
+    return str(err)
+
+
+def collect_session_stats(conn, row):
     sid = row["id"]
-    sess_agent = row["agent"] or "?"
+    stats = {
+        "synthetic_retries": 0,
+        "length_stops": 0,
+        "idle_errors": [],
+        "tool_counts": {},
+        "tool_total": 0,
+        "tool_err_count": 0,
+        "tool_errors": [],
+        "thinking_turns": 0,
+        "thinking_chars": 0,
+        "max_thinking_chars": 0,
+        "reply_turns": 0,
+        "reply_chars": 0,
+    }
+    messages = conn.execute(
+        """
+        SELECT id, type, seq, data
+        FROM session_message
+        WHERE session_id = ?
+        ORDER BY seq ASC
+        """,
+        (sid,),
+    ).fetchall()
+
+    for msg in messages:
+        mtype = msg["type"]
+        mdata = parse_json(msg["data"])
+        if mtype == "synthetic":
+            stats["synthetic_retries"] += 1
+        elif mtype == "idle":
+            err = mdata.get("error") if isinstance(mdata, dict) else None
+            if err:
+                stats["idle_errors"].append(redact(format_error_obj(err)))
+        elif mtype == "assistant":
+            if isinstance(mdata, dict) and mdata.get("finish") == "length":
+                stats["length_stops"] += 1
+            parts = conn.execute(
+                """
+                SELECT ordinal, type, data
+                FROM session_part
+                WHERE message_id = ?
+                ORDER BY ordinal ASC
+                """,
+                (msg["id"],),
+            ).fetchall()
+            for part in parts:
+                ptype = part["type"]
+                pdata = parse_json(part["data"])
+                if not isinstance(pdata, dict):
+                    continue
+                if ptype == "reasoning":
+                    rtext = (pdata.get("text") or "").strip()
+                    if rtext:
+                        rlen = len(rtext)
+                        stats["thinking_turns"] += 1
+                        stats["thinking_chars"] += rlen
+                        if rlen > stats["max_thinking_chars"]:
+                            stats["max_thinking_chars"] = rlen
+                elif ptype == "tool":
+                    tname = pdata.get("name") or "tool"
+                    state = pdata.get("state") or {}
+                    status = state.get("status") or "unknown"
+                    key = f"{tname}(err)" if status == "error" else tname
+                    stats["tool_counts"][key] = stats["tool_counts"].get(key, 0) + 1
+                    stats["tool_total"] += 1
+                    if status == "error":
+                        stats["tool_err_count"] += 1
+                        err = state.get("error")
+                        if err:
+                            stats["tool_errors"].append(f"{tname}: {redact(format_error_obj(err))}")
+                elif ptype == "text":
+                    ttext = (pdata.get("text") or "").strip()
+                    if ttext:
+                        stats["reply_turns"] += 1
+                        stats["reply_chars"] += len(ttext)
+    return stats
+
+
+def cmd_stats(conn, args):
+    target_dir = os.path.realpath(args.dir or DEFAULT_DIR)
+    root = resolve_session(conn, args.session, target_dir)
+    children = collect_descendants(conn, root["id"])
+    title = root["title"] or "(untitled)"
+    print(f"# Session Stats `{root['id']}`")
+    print(f"- **Title:** {title}")
+    print(f"- **Project:** {project_name(root['directory'])} | **Model:** `{format_model(root['model'])}`")
+    print(
+        f"- **Duration:** {fmt_duration(root['time_created'], root['time_updated'])} | "
+        f"**Total Tokens (in+out, incl. children):** {fmt_tokens(total_tokens(root, children))} | "
+        f"**Children:** {len(children)}"
+    )
+    print("")
+    print(
+        "| Role | Session ID | Agent | Model | Duration | Tokens (in/out) | Tools | "
+        "Thinking (turns/total/max) | Flags | Title |"
+    )
+    print("| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |")
+
+    all_errors = []
+    entries = [("parent", root, children)] + [
+        (f"child #{i}", child, []) for i, child in enumerate(children, start=1)
+    ]
+    for role, row, row_children in entries:
+        st = collect_session_stats(conn, row)
+        if st["tool_total"] == 0:
+            tool_str = "0"
+        else:
+            parts = [
+                f"{c} {k}"
+                for k, c in sorted(st["tool_counts"].items(), key=lambda kv: (-kv[1], kv[0]))
+            ]
+            tool_str = f"{st['tool_total']} ({', '.join(parts)})"
+        flags = []
+        if st["length_stops"]:
+            flags.append(f"{st['length_stops']}x finish=length")
+        if st["synthetic_retries"]:
+            flags.append(f"{st['synthetic_retries']}x retry")
+        if st["idle_errors"]:
+            flags.append(f"{len(st['idle_errors'])}x session-err")
+        if st["tool_err_count"]:
+            flags.append(f"{st['tool_err_count']}x tool-err")
+        flag_str = ", ".join(flags) if flags else "ok"
+        rtitle = (row["title"] or "(untitled)").replace("|", "\\|").replace("\n", " ")
+        print(
+            f"| {role} | `{row['id']}` | {display_agent(conn, row, row_children)} "
+            f"| `{format_model(row['model'])}` | {fmt_duration(row['time_created'], row['time_updated'])} "
+            f"| {fmt_tokens(row['tokens_input'] or 0)}/{fmt_tokens(row['tokens_output'] or 0)} "
+            f"| {tool_str} "
+            f"| {st['thinking_turns']} / {fmt_tokens(st['thinking_chars'])} / {fmt_tokens(st['max_thinking_chars'])} "
+            f"| {flag_str} | {rtitle} |"
+        )
+        for ierr in st["idle_errors"]:
+            all_errors.append(f"- `{row['id']}` ({role}) **session-err:** {ierr}")
+        for terr in st["tool_errors"]:
+            all_errors.append(f"- `{row['id']}` ({role}) **tool-err:** {terr}")
+
+    if all_errors:
+        print("\n## Errors & Cutoff Warnings")
+        for line in all_errors:
+            print(line)
+
+
+def render_session(conn, row, max_tool_chars, max_thinking_chars=1200, full_reads=False, is_child=False):
+    sid = row["id"]
+    row_children = [] if is_child else collect_descendants(conn, sid)
+    sess_agent = display_agent(conn, row, row_children)
     sess_model = format_model(row["model"])
     title = row["title"] or "(untitled)"
     if is_child:
@@ -432,6 +617,12 @@ def render_session(conn, row, max_tool_chars, full_reads=False, is_child=False):
             files = mdata.get("files")
             if files:
                 print(f"- Files: `{json.dumps(files, ensure_ascii=False)}`")
+        elif mtype == "synthetic":
+            print("\n### [SYSTEM · synthetic continuation after output limit]")
+        elif mtype == "idle":
+            err = mdata.get("error") if isinstance(mdata, dict) else None
+            if err:
+                print(f"\n> **[SESSION ERROR: {redact(format_error_obj(err))}]**")
         elif mtype == "assistant":
             m_agent = mdata.get("agent") or sess_agent
             m_model = format_model(mdata.get("model")) if mdata.get("model") else sess_model
@@ -454,7 +645,7 @@ def render_session(conn, row, max_tool_chars, full_reads=False, is_child=False):
                     rtext = redact((pdata.get("text") or "").strip())
                     if rtext:
                         print("\n**[THINKING]**")
-                        print(rtext)
+                        print(trim_thinking(rtext, max_thinking_chars))
                 elif ptype == "tool":
                     tname = pdata.get("name") or "tool"
                     state = pdata.get("state") or {}
@@ -470,11 +661,7 @@ def render_session(conn, row, max_tool_chars, full_reads=False, is_child=False):
                             print(f"- Input: `{redact(json.dumps(tinput, ensure_ascii=False))}`")
                     err = state.get("error")
                     if err:
-                        if isinstance(err, dict):
-                            emsg = err.get("message") or json.dumps(err, ensure_ascii=False)
-                        else:
-                            emsg = str(err)
-                        print(f"- Error: {redact(emsg)}")
+                        print(f"- Error: {redact(format_error_obj(err))}")
                     raw_out = extract_tool_content(state.get("content"))
                     if raw_out:
                         if tname == "read" and status == "completed" and not full_reads:
@@ -492,12 +679,21 @@ def render_session(conn, row, max_tool_chars, full_reads=False, is_child=False):
                     if ttext:
                         print("\n**[REPLY]**")
                         print(ttext)
+            if isinstance(mdata, dict) and mdata.get("finish") == "length":
+                print("\n> **[STOPPED: hit output token limit (`finish=length`)]**")
 
 
 def cmd_show(conn, args):
     target_dir = os.path.realpath(args.dir or DEFAULT_DIR)
     root = resolve_session(conn, args.session, target_dir)
-    render_session(conn, root, args.max_tool_chars, full_reads=args.full_reads, is_child=False)
+    render_session(
+        conn,
+        root,
+        args.max_tool_chars,
+        max_thinking_chars=args.max_thinking_chars,
+        full_reads=args.full_reads,
+        is_child=False,
+    )
     children = collect_descendants(conn, root["id"])
     if args.no_children:
         if children:
@@ -513,7 +709,14 @@ def cmd_show(conn, args):
                 )
     else:
         for child in children:
-            render_session(conn, child, args.max_tool_chars, full_reads=args.full_reads, is_child=True)
+            render_session(
+                conn,
+                child,
+                args.max_tool_chars,
+                max_thinking_chars=args.max_thinking_chars,
+                full_reads=args.full_reads,
+                is_child=True,
+            )
 
 
 def main():
@@ -544,6 +747,12 @@ def main():
     p_search.add_argument("--model", default="", help="Filter by model substring (parent or child)")
     p_search.add_argument("--all", action="store_true", help="Include pure prompter sessions")
 
+    p_stats = sub.add_parser(
+        "stats",
+        help="Show compact parent+child scorecard (duration, tokens, tool counts, errors, thinking, cutoffs)",
+    )
+    p_stats.add_argument("session", help="Session ID, unique prefix, or 'latest'")
+
     p_show = sub.add_parser("show", help="Show full trace for a session or 'latest'")
     p_show.add_argument("session", help="Session ID, unique prefix, or 'latest'")
     p_show.add_argument("--no-children", action="store_true", help="Do not include child subagent sessions")
@@ -551,7 +760,13 @@ def main():
         "--max-tool-chars",
         type=int,
         default=300,
-        help="Max chars per tool output (default: 300; 0 for unlimited; thinking is never truncated)",
+        help="Max chars per tool output (default: 300; 0 for unlimited)",
+    )
+    p_show.add_argument(
+        "--max-thinking-chars",
+        type=int,
+        default=1200,
+        help="Max chars per thinking block (head+tail; default: 1200; 0 for unlimited)",
     )
     p_show.add_argument(
         "--full-reads",
@@ -566,6 +781,8 @@ def main():
             cmd_list(conn, args)
         elif args.cmd == "search":
             cmd_search(conn, args)
+        elif args.cmd == "stats":
+            cmd_stats(conn, args)
         elif args.cmd == "show":
             cmd_show(conn, args)
     except BrokenPipeError:

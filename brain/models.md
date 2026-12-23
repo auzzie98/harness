@@ -4,6 +4,7 @@ Keyed by exact `provider/model` ID from `bin/session-trace`. Only record behavio
 
 ## `local/qwen4-35b`
 - Default local coordinator/worker model (`qwen-server` 1×64K / `qwen-parallel` 2×32K, ~10.3 GiB VRAM on RTX 3060).
+- Session `ses_d5b5598b1ffeIG2eiBsToDsxTE` (`prompter`): strong high-level trace critique, but repeated ~50 KB `session-trace` outputs triggered 32K compaction — causing it to re-run the same commands, try reading blocked shell overflow files, and hallucinate tool counts/IDs. Mitigated via `session-trace stats` scorecard + `--max-thinking-chars 1200` default trimming.
 
 ## `local/muse-glimmer-1.5-30b`
 - Completed the `prompter.md` v1 coordination and read-only `reviewer` pass cleanly with short, direct prompt bullets (~10.6 GiB VRAM + partial RAM offload, ~27s load).
@@ -22,6 +23,7 @@ Keyed by exact `provider/model` ID from `bin/session-trace`. Only record behavio
 ## `local/gemma-4-e4b`
 - Hardware audit (`bin/llama-serve`, `--kv-unified`): `128K` total ctx cleanly in GPU VRAM (~6,339 MiB VRAM, ~11.2s load).
 - Session `ses_d5b750bebffe6CuVypEO6twOxz`: ran `session-trace show latest` and `session-trace list` literally even when given an explicit Session ID (`ses_d5bbc8c6fffe4V2fwsjlH9xFp1`). Mitigated via explicit ID-first lookup order in `prompter.md` and `--reasoning-budget 2048` in `bin/harness_setup.py`.
+- Session `ses_d5b5fca54ffeZ2bRfg9x5rtDTS`: located the requested session on Turn 1, but a 50 KB truncated trace caused role hijack — mistook itself for `chief-of-staff` and inverted the external audit. Avoid 4B models for long trace audits; prefer `stats` first and larger models (`qwen4-35b` / `gemma-4-12b`).
 
 ## `local/qwen3.5-9b`
 - Hardware audit (`bin/llama-serve`, `--kv-unified`): `128K` total ctx cleanly in GPU VRAM (~8,381 MiB VRAM, ~8.2s load).

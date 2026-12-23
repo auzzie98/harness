@@ -88,7 +88,8 @@ All 5 roles enforce **deny-all-first (`* -> deny`) + explicit whitelists** (with
 - **Session trace & memory (`bin/session-trace`, `brain/`):** Read-only stdlib Python reader over `~/.local/share/opencode/opencode.db` used by `prompter` to audit past prompts, `[THINKING]`, tool calls/errors, and child subagents tagged by `provider/model` (`list` and `show latest` filter to `--dir`/cwd by default; `search` scans all directories by default):
   - List recent sessions (optionally filtered by model): `session-trace list [--dir <path>] [--limit N] [--model <substr>] [--all]`
   - Search sessions across projects by keywords (titles, project names, models, user prompts): `session-trace search <keywords...> [--dir <path>] [--limit N] [--model <substr>] [--all]`
-  - Inspect full trace: `session-trace show <session_id|latest> [--dir <path>] [--no-children] [--max-tool-chars 300] [--full-reads]` (completed `read` bodies are summarized by default to prevent 32K compaction; `--no-children` prints a child subagent summary table)
+  - Compact parent+child scorecard (duration, tokens, tool counts, errors, thinking lengths, output-limit cutoffs): `session-trace stats <session_id|latest> [--dir <path>]`
+  - Inspect full trace: `session-trace show <session_id|latest> [--dir <path>] [--no-children] [--max-tool-chars 300] [--max-thinking-chars 1200] [--full-reads]` (completed `read` bodies and long `[THINKING]` blocks are summarized by default to prevent 32K compaction; `--no-children` prints a child subagent summary table)
   - Durable notes: `brain/index.md`, `brain/gotchas.md`, and `brain/models.md` (observed per-model behavior).
 - **Manual two-terminal option (still available):**
   - Terminal 1: `~/.local/bin/qwen-parallel` (2 slots × 32K) or `~/.local/bin/qwen-server` (1 slot × 64K)
