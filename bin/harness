@@ -21,6 +21,7 @@ LOCAL_MODELS=(
 
 SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
 WORKSPACE="$(dirname "$SCRIPT_DIR")"
+DEFAULT_PROJECTS_DIR="$(dirname "$(dirname "$WORKSPACE")")"
 LLAMA_SERVE="$WORKSPACE/bin/llama-serve"
 OPENCODE_BIN="$HOME/.opencode/bin/opencode"
 ENV_FILE="$HOME/.config/opencode/cloud-coder.env"
@@ -33,6 +34,7 @@ DEEPSEEK_MODEL="DeepSeek-V4.1-Flash"
 GEMMA_MODEL="Gemma-4-31B-IT"
 
 SERVER_PID=""
+RUNTIME_CONFIG_DIR=""
 PAUSE_ON_ERROR=0
 ACTIVE_ID=""
 ACTIVE_LABEL=""
@@ -42,26 +44,33 @@ ACTIVE_SINGLE_CTX=""
 ACTIVE_PAR_CTX=""
 ACTIVE_EXTRA_FLAGS=""
 CLI_LOCAL_MODEL=""
+CLI_TARGET_DIR=""
+TARGET_DIR=""
 
 CLOUD_CODER_API_KEY=""
 CLOUD_CODER_BASE_URL=""
 LOCAL_MODEL_ID=""
+PROJECTS_DIR=""
+
+PROJ_LABELS=()
+PROJ_PATHS=()
 
 usage() {
   cat <<'EOF'
-Usage: harness [--local-model <id>] [--pause-on-error] [local|api|gemma|settings|-h|--help]
+Usage: harness [--dir <path>] [--local-model <id>] [--pause-on-error] [local|api|gemma|settings|-h|--help]
 
 Commands:
-  (no args)   Open interactive menu (pick local model, then harness mode)
+  (no args)   Open interactive menu (pick project, local model, then harness mode)
   local       Launch 100% local harness (parallel slots, API disabled)
   api         Launch API coder harness (DeepSeek-V4.1-Flash + local team)
   gemma       Launch API coder harness (Gemma-4-31B-IT + local team)
-  settings    Manage API key, API Base URL, and default local model
+  settings    Manage API key, API Base URL, default local model, and projects folder
   -h, --help  Show this help message
 
 Options:
-  --local-model <id>  Override the active local model for this run
-  --pause-on-error    Wait for Enter before closing on non-zero exit (TTY only)
+  --dir, --project <path>  Target project directory to open in OpenCode
+  --local-model <id>       Override the active local model for this run
+  --pause-on-error         Wait for Enter before closing on non-zero exit (TTY only)
 EOF
 }
 
@@ -74,6 +83,7 @@ load_env_vars() {
   CLOUD_CODER_API_KEY=""
   CLOUD_CODER_BASE_URL=""
   LOCAL_MODEL_ID=""
+  PROJECTS_DIR=""
   if [[ -f "$ENV_FILE" ]]; then
     # shellcheck disable=SC1090
     source "$ENV_FILE"
@@ -91,11 +101,54 @@ save_env_vars() {
       echo "export CLOUD_CODER_API_KEY=$(shell_quote "${CLOUD_CODER_API_KEY:-}")"
       echo "export CLOUD_CODER_BASE_URL=$(shell_quote "${CLOUD_CODER_BASE_URL:-$DEFAULT_BASE_URL}")"
       echo "export LOCAL_MODEL_ID=$(shell_quote "${LOCAL_MODEL_ID:-$DEFAULT_LOCAL_MODEL}")"
+      echo "export PROJECTS_DIR=$(shell_quote "${PROJECTS_DIR:-$DEFAULT_PROJECTS_DIR}")"
     } >"$tmp"
     chmod 600 "$tmp"
     mv -f "$tmp" "$ENV_FILE"
     chmod 600 "$ENV_FILE"
   )
+}
+
+expand_path() {
+  local raw="$1"
+  if [[ "$raw" == "~" ]]; then
+    printf "%s" "$HOME"
+  elif [[ "$raw" == "~/"* ]]; then
+    printf "%s/%s" "$HOME" "${raw#\~/}"
+  else
+    printf "%s" "$raw"
+  fi
+}
+
+resolve_target_dir() {
+  local expanded
+  expanded="$(expand_path "$1")"
+  if [[ -z "$expanded" || ! -d "$expanded" ]]; then
+    echo "ERROR: Project directory does not exist: $1" >&2
+    return 1
+  fi
+  TARGET_DIR="$(cd "$expanded" && pwd -P)"
+}
+
+init_target_dir_for_cli() {
+  if [[ -n "$CLI_TARGET_DIR" ]]; then
+    resolve_target_dir "$CLI_TARGET_DIR" || exit 1
+    return 0
+  fi
+  if [[ -n "$TARGET_DIR" ]]; then
+    return 0
+  fi
+  local cwd_real
+  cwd_real="$(pwd -P)"
+  if [[ "$cwd_real" == "$(cd "$HOME" && pwd -P)" ]]; then
+    if [[ -t 0 ]]; then
+      project_menu_select_only || exit $?
+    else
+      TARGET_DIR="$(cd "$WORKSPACE" && pwd -P)"
+    fi
+  else
+    TARGET_DIR="$cwd_real"
+  fi
 }
 
 resolve_local_model() {
@@ -154,8 +207,28 @@ cleanup_server() {
   fi
 }
 
+cleanup_runtime() {
+  if [[ -n "$RUNTIME_CONFIG_DIR" && -d "$RUNTIME_CONFIG_DIR" ]]; then
+    rm -rf "$RUNTIME_CONFIG_DIR" >/dev/null 2>&1 || true
+  fi
+  RUNTIME_CONFIG_DIR=""
+}
+
+prepare_runtime_config_dir() {
+  cleanup_runtime
+  RUNTIME_CONFIG_DIR="$(mktemp -d /tmp/harness-config.XXXXXX)"
+  ln -s "$WORKSPACE/.opencode/agents" "$RUNTIME_CONFIG_DIR/agents"
+  local f
+  for f in opencode.json opencode.jsonc cli.json service.json; do
+    if [[ -e "$HOME/.config/opencode/$f" ]]; then
+      ln -s "$HOME/.config/opencode/$f" "$RUNTIME_CONFIG_DIR/$f"
+    fi
+  done
+}
+
 on_exit() {
   local exit_code=$?
+  cleanup_runtime
   cleanup_server
   if (( PAUSE_ON_ERROR == 1 && exit_code != 0 && exit_code != 129 && exit_code != 130 && exit_code != 143 )) && [[ -t 0 ]]; then
     echo ""
@@ -163,9 +236,9 @@ on_exit() {
   fi
 }
 
-trap 'cleanup_server; exit 129' HUP
-trap 'cleanup_server; exit 130' INT
-trap 'cleanup_server; exit 143' TERM
+trap 'cleanup_runtime; cleanup_server; exit 129' HUP
+trap 'cleanup_runtime; cleanup_server; exit 130' INT
+trap 'cleanup_runtime; cleanup_server; exit 143' TERM
 trap on_exit EXIT
 
 get_running_model_ids() {
@@ -284,9 +357,9 @@ ensure_local_server() {
 }
 
 build_local_config() {
-  python3 - "$WORKSPACE" "$ACTIVE_ID" "$ACTIVE_LABEL" "$ACTIVE_PAR_CTX" <<'PY'
+  python3 - "$WORKSPACE" "$TARGET_DIR" "$ACTIVE_ID" "$ACTIVE_LABEL" "$ACTIVE_PAR_CTX" <<'PY'
 import glob, json, os, sys
-workspace, model_id, label, ctx = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
+workspace, target_dir, model_id, label, ctx = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], int(sys.argv[5])
 local_ref = f"local/{model_id}"
 agent_paths = sorted(glob.glob(os.path.join(workspace, ".opencode", "agents", "*.md")))
 agent_names = [os.path.splitext(os.path.basename(p))[0] for p in agent_paths]
@@ -308,6 +381,8 @@ cfg = {
     },
     "agents": {name: {"model": local_ref} for name in agent_names},
 }
+if os.path.realpath(target_dir) != os.path.realpath(workspace):
+    cfg["instructions"] = [os.path.join(workspace, "AGENTS.md")]
 print(json.dumps(cfg))
 PY
 }
@@ -315,15 +390,16 @@ PY
 build_api_config() {
   local api_model="$1"
   local base_url="$2"
-  python3 - "$WORKSPACE" "$ACTIVE_ID" "$ACTIVE_LABEL" "$ACTIVE_SINGLE_CTX" "$api_model" "$base_url" <<'PY'
+  python3 - "$WORKSPACE" "$TARGET_DIR" "$ACTIVE_ID" "$ACTIVE_LABEL" "$ACTIVE_SINGLE_CTX" "$api_model" "$base_url" <<'PY'
 import glob, json, os, sys
-workspace, local_id, label, ctx, api_model, base_url = (
+workspace, target_dir, local_id, label, ctx, api_model, base_url = (
     sys.argv[1],
     sys.argv[2],
     sys.argv[3],
-    int(sys.argv[4]),
-    sys.argv[5],
+    sys.argv[4],
+    int(sys.argv[5]),
     sys.argv[6],
+    sys.argv[7],
 )
 local_ref = f"local/{local_id}"
 agent_paths = sorted(glob.glob(os.path.join(workspace, ".opencode", "agents", "*.md")))
@@ -353,27 +429,42 @@ cfg = {
     },
     "agents": agents,
 }
+if os.path.realpath(target_dir) != os.path.realpath(workspace):
+    cfg["instructions"] = [os.path.join(workspace, "AGENTS.md")]
 print(json.dumps(cfg))
 PY
 }
 
 launch_local() {
+  init_target_dir_for_cli
   if [[ -z "$ACTIVE_ID" ]]; then
     init_active_model
   fi
   ensure_local_server "$ACTIVE_PARALLEL" 2
-  local cfg_json status=0
+  local cfg_json workspace_real status=0
+  workspace_real="$(cd "$WORKSPACE" && pwd -P)"
   cfg_json="$(build_local_config)"
+  echo "Project: $(basename "$TARGET_DIR") ($TARGET_DIR)"
   echo "Launching OpenCode in 100% LOCAL mode ($ACTIVE_ID, ctx $ACTIVE_PAR_CTX/slot)..."
-  (
-    cd "$WORKSPACE"
-    CLOUD_CODER_API_KEY="" OPENCODE_CONFIG_CONTENT="$cfg_json" "$OPENCODE_BIN" --standalone
-  ) || status=$?
+  if [[ "$TARGET_DIR" == "$workspace_real" ]]; then
+    (
+      cd "$WORKSPACE"
+      PATH="$WORKSPACE/bin:$PATH" CLOUD_CODER_API_KEY="" OPENCODE_CONFIG_CONTENT="$cfg_json" "$OPENCODE_BIN" --standalone
+    ) || status=$?
+  else
+    prepare_runtime_config_dir
+    (
+      cd "$TARGET_DIR"
+      PATH="$WORKSPACE/bin:$PATH" OPENCODE_CONFIG_DIR="$RUNTIME_CONFIG_DIR" OPENCODE_CONFIG="$WORKSPACE/opencode.jsonc" CLOUD_CODER_API_KEY="" OPENCODE_CONFIG_CONTENT="$cfg_json" "$OPENCODE_BIN" --standalone
+    ) || status=$?
+    cleanup_runtime
+  fi
   return "$status"
 }
 
 launch_api() {
   local api_model="$1"
+  init_target_dir_for_cli
   if [[ -z "$ACTIVE_ID" ]]; then
     init_active_model
   else
@@ -393,13 +484,24 @@ launch_api() {
   local base_url="${CLOUD_CODER_BASE_URL:-$DEFAULT_BASE_URL}"
   ensure_local_server "$ACTIVE_SINGLE" 1
 
-  local cfg_json status=0
+  local cfg_json workspace_real status=0
+  workspace_real="$(cd "$WORKSPACE" && pwd -P)"
   cfg_json="$(build_api_config "$api_model" "$base_url")"
+  echo "Project: $(basename "$TARGET_DIR") ($TARGET_DIR)"
   echo "Launching OpenCode in API mode (developer: tokenlab/$api_model, local team: $ACTIVE_ID)..."
-  (
-    cd "$WORKSPACE"
-    CLOUD_CODER_API_KEY="$CLOUD_CODER_API_KEY" OPENCODE_CONFIG_CONTENT="$cfg_json" "$OPENCODE_BIN" --standalone
-  ) || status=$?
+  if [[ "$TARGET_DIR" == "$workspace_real" ]]; then
+    (
+      cd "$WORKSPACE"
+      PATH="$WORKSPACE/bin:$PATH" CLOUD_CODER_API_KEY="$CLOUD_CODER_API_KEY" OPENCODE_CONFIG_CONTENT="$cfg_json" "$OPENCODE_BIN" --standalone
+    ) || status=$?
+  else
+    prepare_runtime_config_dir
+    (
+      cd "$TARGET_DIR"
+      PATH="$WORKSPACE/bin:$PATH" OPENCODE_CONFIG_DIR="$RUNTIME_CONFIG_DIR" OPENCODE_CONFIG="$WORKSPACE/opencode.jsonc" CLOUD_CODER_API_KEY="$CLOUD_CODER_API_KEY" OPENCODE_CONFIG_CONTENT="$cfg_json" "$OPENCODE_BIN" --standalone
+    ) || status=$?
+    cleanup_runtime
+  fi
   return "$status"
 }
 
@@ -457,8 +559,29 @@ change_local_model() {
   echo "Default local model updated to: $ACTIVE_ID ($ACTIVE_LABEL)"
 }
 
+change_projects_dir() {
+  local new_dir="" expanded real_dir
+  read -rp "Enter default projects directory (e.g. $DEFAULT_PROJECTS_DIR): " new_dir
+  if [[ -z "$new_dir" ]]; then
+    echo "No change made."
+    return 0
+  fi
+  expanded="$(expand_path "$new_dir")"
+  if [[ ! -d "$expanded" ]]; then
+    echo "Directory does not exist: $new_dir. No change made."
+    return 0
+  fi
+  real_dir="$(cd "$expanded" && pwd -P)"
+  load_env_vars
+  PROJECTS_DIR="$real_dir"
+  CLOUD_CODER_BASE_URL="${CLOUD_CODER_BASE_URL:-$DEFAULT_BASE_URL}"
+  LOCAL_MODEL_ID="${LOCAL_MODEL_ID:-$DEFAULT_LOCAL_MODEL}"
+  save_env_vars
+  echo "Default projects directory updated to: $PROJECTS_DIR"
+}
+
 settings_menu() {
-  local choice key_status current_url current_local
+  local choice key_status current_url current_local current_projects
   while true; do
     load_env_vars
     if api_key_is_set; then
@@ -468,23 +591,27 @@ settings_menu() {
     fi
     current_url="${CLOUD_CODER_BASE_URL:-$DEFAULT_BASE_URL}"
     current_local="${LOCAL_MODEL_ID:-$DEFAULT_LOCAL_MODEL}"
+    current_projects="${PROJECTS_DIR:-$DEFAULT_PROJECTS_DIR}"
 
     echo ""
     echo "=== Harness Settings ==="
     echo "API Key:       $key_status"
     echo "API Base URL:  $current_url"
     echo "Local Model:   $current_local"
+    echo "Projects Dir:  $current_projects"
     echo ""
     echo "  1) Change API key"
     echo "  2) Change API Base URL"
     echo "  3) Change default local model"
-    echo "  4) Back to main menu"
-    read -rp "Choose [1-4]: " choice
+    echo "  4) Change projects directory"
+    echo "  5) Back"
+    read -rp "Choose [1-5]: " choice
     case "$choice" in
       1) change_api_key ;;
       2) change_api_url ;;
       3) change_local_model ;;
-      4) return 0 ;;
+      4) change_projects_dir ;;
+      5) return 0 ;;
       *) echo "Invalid option." ;;
     esac
   done
@@ -495,19 +622,22 @@ harness_menu() {
   while true; do
     echo ""
     echo "=== Harness — $ACTIVE_LABEL ($ACTIVE_ID) ==="
+    echo "Project: $(basename "$TARGET_DIR") ($TARGET_DIR)"
     echo ""
     echo "  1) Local harness (all agents on local/$ACTIVE_ID, API disabled)"
     echo "  2) DeepSeek harness ($DEEPSEEK_MODEL + local/$ACTIVE_ID team)"
     echo "  3) Gemma harness ($GEMMA_MODEL + local/$ACTIVE_ID team)"
     echo "  4) Back (pick another local model)"
-    echo "  5) Quit"
-    read -rp "Choose [1-5]: " choice
+    echo "  5) Back (pick another project)"
+    echo "  6) Quit"
+    read -rp "Choose [1-6]: " choice
     case "$choice" in
       1) launch_local; return $? ;;
       2) launch_api "$DEEPSEEK_MODEL"; return $? ;;
       3) launch_api "$GEMMA_MODEL"; return $? ;;
       4) ACTIVE_ID=""; return 2 ;;
-      5) return 0 ;;
+      5) ACTIVE_ID=""; TARGET_DIR=""; return 3 ;;
+      6) return 0 ;;
       *) echo "Invalid option." ;;
     esac
   done
@@ -534,14 +664,120 @@ format_ctx() {
   fi
 }
 
-main_menu() {
+discover_projects() {
+  load_env_vars
+  local projects_root="${PROJECTS_DIR:-$DEFAULT_PROJECTS_DIR}"
+  local workspace_real workspace_parent_real d real base
+  workspace_real="$(cd "$WORKSPACE" && pwd -P)"
+  workspace_parent_real="$(dirname "$workspace_real")"
+  PROJ_LABELS=()
+  PROJ_PATHS=()
+
+  if [[ -d "$projects_root" ]]; then
+    local had_nullglob=0
+    if shopt -q nullglob; then
+      had_nullglob=1
+    else
+      shopt -s nullglob
+    fi
+    local -a entries=()
+    for d in "$projects_root"/*/; do
+      [[ -d "$d" ]] || continue
+      base="$(basename "${d%/}")"
+      [[ "$base" == .* ]] && continue
+      entries+=("${d%/}")
+    done
+    if (( had_nullglob == 0 )); then
+      shopt -u nullglob
+    fi
+
+    if (( ${#entries[@]} > 0 )); then
+      local -a sorted_paths=()
+      while IFS= read -r line; do
+        sorted_paths+=("$line")
+      done < <(printf '%s\n' "${entries[@]}" | LC_ALL=C sort)
+
+      for d in "${sorted_paths[@]}"; do
+        real="$(cd "$d" && pwd -P)"
+        if [[ "$real" == "$workspace_parent_real" || "$real" == "$workspace_real" ]]; then
+          continue
+        fi
+        PROJ_LABELS+=("$(basename "$real")")
+        PROJ_PATHS+=("$real")
+      done
+    fi
+  else
+    echo "NOTE: Projects directory does not exist: $projects_root (change it in Settings)." >&2
+  fi
+
+  PROJ_LABELS+=("Agent Harness (qwen-team)  [harness repo]")
+  PROJ_PATHS+=("$workspace_real")
+}
+
+prompt_custom_project() {
+  local custom_path=""
+  read -rp "Enter project directory path (blank to cancel): " custom_path
+  if [[ -z "$custom_path" ]]; then
+    return 1
+  fi
+  if ! resolve_target_dir "$custom_path"; then
+    return 1
+  fi
+  return 0
+}
+
+project_menu_select_only() {
+  local projects_root count custom_opt quit_opt choice i
+  while true; do
+    discover_projects
+    projects_root="${PROJECTS_DIR:-$DEFAULT_PROJECTS_DIR}"
+    count="${#PROJ_PATHS[@]}"
+    custom_opt=$((count + 1))
+    quit_opt=$((count + 2))
+
+    echo ""
+    echo "Select a project to work on ($projects_root):"
+    echo ""
+    i=1
+    while (( i <= count )); do
+      printf "  %2d) %-42s %s\n" "$i" "${PROJ_LABELS[$((i - 1))]}" "${PROJ_PATHS[$((i - 1))]}"
+      i=$((i + 1))
+    done
+    echo ""
+    printf "  %2d) Custom directory path...\n" "$custom_opt"
+    printf "  %2d) Quit\n" "$quit_opt"
+    read -rp "Choose [1-$quit_opt]: " choice
+
+    if [[ ! "$choice" =~ ^[0-9]+$ ]]; then
+      echo "Invalid option."
+      continue
+    fi
+    if (( choice >= 1 && choice <= count )); then
+      TARGET_DIR="${PROJ_PATHS[$((choice - 1))]}"
+      return 0
+    elif (( choice == custom_opt )); then
+      if prompt_custom_project; then
+        return 0
+      fi
+    elif (( choice == quit_opt )); then
+      return 1
+    else
+      echo "Invalid option."
+    fi
+  done
+}
+
+model_menu() {
   local count="${#LOCAL_MODELS[@]}"
-  local settings_opt=$((count + 1))
-  local quit_opt=$((count + 2))
+  local back_opt=$((count + 1))
+  local settings_opt=$((count + 2))
+  local quit_opt=$((count + 3))
   local choice i entry id label single parallel single_ctx parallel_ctx speed reasoning orch review extra_flags selected_id ctx_label rc
 
   while true; do
     print_banner
+    echo ""
+    echo "Project: $(basename "$TARGET_DIR") ($TARGET_DIR)"
     echo ""
     echo "Select a local model:"
     echo ""
@@ -555,7 +791,8 @@ main_menu() {
       i=$((i + 1))
     done
     echo ""
-    printf "  %2d) Settings (API key, Base URL, default local model)\n" "$settings_opt"
+    printf "  %2d) Back (pick another project)\n" "$back_opt"
+    printf "  %2d) Settings (API key, Base URL, default local model, projects folder)\n" "$settings_opt"
     printf "  %2d) Quit\n" "$quit_opt"
     read -rp "Choose [1-$quit_opt]: " choice
 
@@ -570,8 +807,13 @@ main_menu() {
       harness_menu || rc=$?
       if (( rc == 2 )); then
         continue
+      elif (( rc == 3 )); then
+        return 2
       fi
       return "$rc"
+    elif (( choice == back_opt )); then
+      TARGET_DIR=""
+      return 2
     elif (( choice == settings_opt )); then
       settings_menu
     elif (( choice == quit_opt )); then
@@ -582,10 +824,84 @@ main_menu() {
   done
 }
 
+project_menu() {
+  local projects_root count custom_opt settings_opt quit_opt choice i rc
+  while true; do
+    discover_projects
+    projects_root="${PROJECTS_DIR:-$DEFAULT_PROJECTS_DIR}"
+    count="${#PROJ_PATHS[@]}"
+    custom_opt=$((count + 1))
+    settings_opt=$((count + 2))
+    quit_opt=$((count + 3))
+
+    print_banner
+    echo ""
+    echo "Select a project to work on ($projects_root):"
+    echo ""
+    i=1
+    while (( i <= count )); do
+      printf "  %2d) %-42s %s\n" "$i" "${PROJ_LABELS[$((i - 1))]}" "${PROJ_PATHS[$((i - 1))]}"
+      i=$((i + 1))
+    done
+    echo ""
+    printf "  %2d) Custom directory path...\n" "$custom_opt"
+    printf "  %2d) Settings (API key, Base URL, default local model, projects folder)\n" "$settings_opt"
+    printf "  %2d) Quit\n" "$quit_opt"
+    read -rp "Choose [1-$quit_opt]: " choice
+
+    if [[ ! "$choice" =~ ^[0-9]+$ ]]; then
+      echo "Invalid option."
+      continue
+    fi
+    if (( choice >= 1 && choice <= count )); then
+      TARGET_DIR="${PROJ_PATHS[$((choice - 1))]}"
+    elif (( choice == custom_opt )); then
+      if ! prompt_custom_project; then
+        continue
+      fi
+    elif (( choice == settings_opt )); then
+      settings_menu
+      continue
+    elif (( choice == quit_opt )); then
+      return 0
+    else
+      echo "Invalid option."
+      continue
+    fi
+
+    rc=0
+    if [[ -n "$CLI_LOCAL_MODEL" ]]; then
+      init_active_model
+      harness_menu || rc=$?
+      if (( rc == 2 )); then
+        CLI_LOCAL_MODEL=""
+        rc=0
+        model_menu || rc=$?
+      elif (( rc == 3 )); then
+        continue
+      fi
+    else
+      model_menu || rc=$?
+    fi
+    if (( rc == 2 )); then
+      continue
+    fi
+    return "$rc"
+  done
+}
+
 # Parse arguments
 CMD=""
 while (( $# > 0 )); do
   case "$1" in
+    --dir|--project)
+      if (( $# < 2 )); then
+        echo "ERROR: $1 requires a directory path." >&2
+        exit 1
+      fi
+      CLI_TARGET_DIR="$2"
+      shift 2
+      ;;
     --local-model)
       if (( $# < 2 )); then
         echo "ERROR: --local-model requires an argument." >&2
@@ -620,18 +936,40 @@ done
 
 case "$CMD" in
   "")
-    if [[ -n "$CLI_LOCAL_MODEL" ]]; then
-      init_active_model
-      rc=0
-      harness_menu || rc=$?
-      if (( rc == 2 )); then
-        CLI_LOCAL_MODEL=""
-        main_menu
+    if [[ -n "$CLI_TARGET_DIR" ]]; then
+      resolve_target_dir "$CLI_TARGET_DIR" || exit 1
+      if [[ -n "$CLI_LOCAL_MODEL" ]]; then
+        init_active_model
+        rc=0
+        harness_menu || rc=$?
+        if (( rc == 2 )); then
+          CLI_LOCAL_MODEL=""
+          rc=0
+          model_menu || rc=$?
+          if (( rc == 2 )); then
+            CLI_TARGET_DIR=""
+            project_menu
+          else
+            exit "$rc"
+          fi
+        elif (( rc == 3 )); then
+          CLI_TARGET_DIR=""
+          project_menu
+        else
+          exit "$rc"
+        fi
       else
-        exit "$rc"
+        rc=0
+        model_menu || rc=$?
+        if (( rc == 2 )); then
+          CLI_TARGET_DIR=""
+          project_menu
+        else
+          exit "$rc"
+        fi
       fi
     else
-      main_menu
+      project_menu
     fi
     ;;
   local) launch_local ;;

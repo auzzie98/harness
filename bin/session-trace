@@ -11,6 +11,7 @@ import sys
 
 DEFAULT_DB = os.path.expanduser("~/.local/share/opencode/opencode.db")
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+DEFAULT_DIR = os.path.realpath(os.getcwd())
 
 REDACT_PATTERNS = [
     (re.compile(r"(CLOUD_CODER_API_KEY\s*=\s*)([^\s'\"`]+)"), r"\1[REDACTED]"),
@@ -106,9 +107,10 @@ def collect_descendants(conn, parent_id):
 def cmd_list(conn, args):
     clauses = ["parent_id IS NULL"]
     params = []
+    target_dir = os.path.realpath(args.dir)
     if not args.all:
         clauses.append("directory = ?")
-        params.append(REPO_ROOT)
+        params.append(target_dir)
         clauses.append("COALESCE(agent, '') != 'prompter'")
 
     where = " AND ".join(clauses)
@@ -156,7 +158,7 @@ def cmd_list(conn, args):
         )
 
 
-def resolve_session(conn, target):
+def resolve_session(conn, target, target_dir):
     if target == "latest":
         row = conn.execute(
             """
@@ -170,10 +172,10 @@ def resolve_session(conn, target):
             ORDER BY time_updated DESC
             LIMIT 1
             """,
-            (REPO_ROOT,),
+            (target_dir,),
         ).fetchone()
         if not row:
-            raise SystemExit(f"ERROR: No non-prompter top-level session found for {REPO_ROOT}")
+            raise SystemExit(f"ERROR: No non-prompter top-level session found for {target_dir}")
         return row
 
     exact = conn.execute(
@@ -328,7 +330,7 @@ def render_session(conn, row, max_tool_chars, full_reads=False, is_child=False):
 
 
 def cmd_show(conn, args):
-    root = resolve_session(conn, args.session)
+    root = resolve_session(conn, args.session, os.path.realpath(args.dir))
     render_session(conn, root, args.max_tool_chars, full_reads=args.full_reads, is_child=False)
     if not args.no_children:
         for child in collect_descendants(conn, root["id"]):
@@ -341,6 +343,7 @@ def main():
         description="Read-only OpenCode session trace viewer (prompts, thinking, tools, models).",
     )
     parser.add_argument("--db", default=DEFAULT_DB, help="Path to opencode.db")
+    parser.add_argument("--dir", default=DEFAULT_DIR, help="Project directory to filter (default: current directory)")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p_list = sub.add_parser("list", help="List recent top-level sessions")
