@@ -1,0 +1,580 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+export PATH="$HOME/.local/bin:$HOME/.opencode/bin:$PATH"
+
+# Modular local model registry.
+# Format: "id|label|single_launcher|parallel_launcher|single_ctx|parallel_ctx"
+# To add another local model, append one line here. Harness automatically
+# lists it in the startup menu and configures all agents in .opencode/agents/.
+LOCAL_MODELS=(
+  "qwen4-35b|Qwen4-35B-A3B Q4_K_M|$HOME/.local/bin/qwen-server|$HOME/.local/bin/qwen-parallel|65536|32768"
+)
+
+WORKSPACE="/home/auzzie98/Desktop/Agent Harness/qwen-team"
+OPENCODE_BIN="$HOME/.opencode/bin/opencode"
+ENV_FILE="$HOME/.config/opencode/cloud-coder.env"
+SERVER_MODELS_URL="http://127.0.0.1:8080/v1/models"
+SERVER_LOG="/tmp/harness-server.log"
+
+DEFAULT_LOCAL_MODEL="qwen4-35b"
+DEFAULT_BASE_URL="https://api.tokenlab.amd.com/v1"
+DEEPSEEK_MODEL="DeepSeek-V4.1-Flash"
+GEMMA_MODEL="Gemma-4-31B-IT"
+
+SERVER_PID=""
+PAUSE_ON_ERROR=0
+ACTIVE_ID=""
+ACTIVE_LABEL=""
+ACTIVE_SINGLE=""
+ACTIVE_PARALLEL=""
+ACTIVE_SINGLE_CTX=""
+ACTIVE_PAR_CTX=""
+CLI_LOCAL_MODEL=""
+
+CLOUD_CODER_API_KEY=""
+CLOUD_CODER_BASE_URL=""
+LOCAL_MODEL_ID=""
+
+usage() {
+  cat <<'EOF'
+Usage: harness [--local-model <id>] [--pause-on-error] [local|api|gemma|settings|-h|--help]
+
+Commands:
+  (no args)   Open interactive menu (pick local model, then harness mode)
+  local       Launch 100% local harness (parallel slots, API disabled)
+  api         Launch API coder harness (DeepSeek-V4.1-Flash + local team)
+  gemma       Launch API coder harness (Gemma-4-31B-IT + local team)
+  settings    Manage API key, API Base URL, and default local model
+  -h, --help  Show this help message
+
+Options:
+  --local-model <id>  Override the active local model for this run
+  --pause-on-error    Wait for Enter before closing on non-zero exit (TTY only)
+EOF
+}
+
+shell_quote() {
+  local val="$1"
+  printf "'%s'" "${val//\'/\'\\\'\'}"
+}
+
+load_env_vars() {
+  CLOUD_CODER_API_KEY=""
+  CLOUD_CODER_BASE_URL=""
+  LOCAL_MODEL_ID=""
+  if [[ -f "$ENV_FILE" ]]; then
+    # shellcheck disable=SC1090
+    source "$ENV_FILE"
+  fi
+}
+
+save_env_vars() {
+  local env_dir tmp
+  env_dir="$(dirname "$ENV_FILE")"
+  mkdir -p "$env_dir"
+  (
+    umask 077
+    tmp="$(mktemp "$env_dir/.cloud-coder.env.XXXXXX")"
+    {
+      echo "export CLOUD_CODER_API_KEY=$(shell_quote "${CLOUD_CODER_API_KEY:-}")"
+      echo "export CLOUD_CODER_BASE_URL=$(shell_quote "${CLOUD_CODER_BASE_URL:-$DEFAULT_BASE_URL}")"
+      echo "export LOCAL_MODEL_ID=$(shell_quote "${LOCAL_MODEL_ID:-$DEFAULT_LOCAL_MODEL}")"
+    } >"$tmp"
+    chmod 600 "$tmp"
+    mv -f "$tmp" "$ENV_FILE"
+    chmod 600 "$ENV_FILE"
+  )
+}
+
+resolve_local_model() {
+  local target="$1"
+  local entry id label single parallel single_ctx parallel_ctx
+  for entry in "${LOCAL_MODELS[@]}"; do
+    IFS='|' read -r id label single parallel single_ctx parallel_ctx <<<"$entry"
+    if [[ "$id" == "$target" ]]; then
+      ACTIVE_ID="$id"
+      ACTIVE_LABEL="$label"
+      ACTIVE_SINGLE="$single"
+      ACTIVE_PARALLEL="$parallel"
+      ACTIVE_SINGLE_CTX="$single_ctx"
+      ACTIVE_PAR_CTX="$parallel_ctx"
+      return 0
+    fi
+  done
+  echo "ERROR: Unknown local model id: $target" >&2
+  echo "Available local models:" >&2
+  for entry in "${LOCAL_MODELS[@]}"; do
+    IFS='|' read -r id label _ _ _ _ <<<"$entry"
+    echo "  - $id ($label)" >&2
+  done
+  return 1
+}
+
+init_active_model() {
+  load_env_vars
+  local chosen="${CLI_LOCAL_MODEL:-${LOCAL_MODEL_ID:-$DEFAULT_LOCAL_MODEL}}"
+  if [[ -z "$chosen" ]]; then
+    chosen="$DEFAULT_LOCAL_MODEL"
+  fi
+  resolve_local_model "$chosen"
+}
+
+api_key_is_set() {
+  [[ -n "${CLOUD_CODER_API_KEY:-}" && "$CLOUD_CODER_API_KEY" != "PASTE_YOUR_KEY_HERE" ]]
+}
+
+cleanup_server() {
+  if [[ -n "$SERVER_PID" ]]; then
+    if kill -0 "$SERVER_PID" >/dev/null 2>&1; then
+      echo ""
+      echo "Stopping local model server (PID $SERVER_PID) to free VRAM..."
+      kill "$SERVER_PID" >/dev/null 2>&1 || true
+      local i
+      for i in $(seq 1 15); do
+        if ! kill -0 "$SERVER_PID" >/dev/null 2>&1; then
+          break
+        fi
+        sleep 1
+      done
+    fi
+    SERVER_PID=""
+  fi
+}
+
+on_exit() {
+  local exit_code=$?
+  cleanup_server
+  if (( PAUSE_ON_ERROR == 1 && exit_code != 0 && exit_code != 129 && exit_code != 130 && exit_code != 143 )) && [[ -t 0 ]]; then
+    echo ""
+    read -rp "Exited with error (code $exit_code). Press Enter to close..." _ || true
+  fi
+}
+
+trap 'cleanup_server; exit 129' HUP
+trap 'cleanup_server; exit 130' INT
+trap 'cleanup_server; exit 143' TERM
+trap on_exit EXIT
+
+get_running_model_ids() {
+  local body
+  if ! body="$(curl -fsS --max-time 2 "$SERVER_MODELS_URL" 2>/dev/null)"; then
+    return 1
+  fi
+  python3 - "$body" <<'PY'
+import json, sys
+try:
+    payload = json.loads(sys.argv[1])
+except Exception:
+    sys.exit(0)
+
+ids = []
+for item in payload.get("data", []) if isinstance(payload, dict) else []:
+    if isinstance(item, dict) and item.get("id"):
+        ids.append(str(item["id"]))
+for item in payload.get("models", []) if isinstance(payload, dict) else []:
+    if isinstance(item, dict):
+        for key in ("model", "name", "id"):
+            val = item.get(key)
+            if val:
+                ids.append(str(val))
+seen = []
+for mid in ids:
+    if mid not in seen:
+        seen.append(mid)
+for mid in seen:
+    print(mid)
+PY
+}
+
+ensure_local_server() {
+  local launcher="$1"
+
+  local running_ids=""
+  if running_ids="$(get_running_model_ids)"; then
+    if [[ -n "$running_ids" ]] && grep -Fxq "$ACTIVE_ID" <<<"$running_ids"; then
+      echo "Reusing already-running local model server ($ACTIVE_ID) on http://127.0.0.1:8080"
+      return 0
+    fi
+    local served_summary
+    served_summary="$(paste -sd ', ' <<<"$running_ids")"
+    if [[ -z "$served_summary" ]]; then
+      served_summary="unknown"
+    fi
+    echo "ERROR: Port 8080 is already serving a different model ($served_summary); cannot launch '$ACTIVE_ID'." >&2
+    echo "Stop the running llama-server first, then retry." >&2
+    exit 1
+  fi
+
+  if pgrep -x llama-server >/dev/null 2>&1; then
+    echo "Detected llama-server already running/starting; waiting for http://127.0.0.1:8080..."
+  else
+    if [[ ! -x "$launcher" ]]; then
+      echo "ERROR: Launcher is missing or not executable: $launcher" >&2
+      exit 1
+    fi
+    echo "Starting local model server ($ACTIVE_LABEL) via $launcher ..."
+    "$launcher" >"$SERVER_LOG" 2>&1 &
+    SERVER_PID=$!
+    echo "Server log: $SERVER_LOG (PID $SERVER_PID)"
+  fi
+
+  local waited=0
+  local max_wait=120
+  while (( waited < max_wait )); do
+    if curl -fsS --max-time 2 "$SERVER_MODELS_URL" >/dev/null 2>&1; then
+      echo "Local model server is ready on http://127.0.0.1:8080 (${waited}s)."
+      return 0
+    fi
+    if [[ -n "$SERVER_PID" ]] && ! kill -0 "$SERVER_PID" >/dev/null 2>&1; then
+      echo "ERROR: Local model server exited before becoming ready. Last 20 lines of $SERVER_LOG:" >&2
+      tail -n 20 "$SERVER_LOG" >&2 || true
+      SERVER_PID=""
+      exit 1
+    fi
+    if (( waited == 0 || waited % 10 == 0 )); then
+      echo "Waiting for local model server... (${waited}s/${max_wait}s)"
+    fi
+    sleep 1
+    waited=$((waited + 1))
+  done
+
+  echo "ERROR: Timed out after ${max_wait}s waiting for http://127.0.0.1:8080." >&2
+  if [[ -f "$SERVER_LOG" ]]; then
+    echo "Last 20 lines of $SERVER_LOG:" >&2
+    tail -n 20 "$SERVER_LOG" >&2 || true
+  fi
+  exit 1
+}
+
+build_local_config() {
+  python3 - "$WORKSPACE" "$ACTIVE_ID" "$ACTIVE_LABEL" "$ACTIVE_PAR_CTX" <<'PY'
+import glob, json, os, sys
+workspace, model_id, label, ctx = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
+local_ref = f"local/{model_id}"
+agent_paths = sorted(glob.glob(os.path.join(workspace, ".opencode", "agents", "*.md")))
+agent_names = [os.path.splitext(os.path.basename(p))[0] for p in agent_paths]
+if not agent_names:
+    agent_names = ["chief-of-staff", "developer", "reviewer", "researcher"]
+cfg = {
+    "model": {"providerID": "local", "model": model_id},
+    "providers": {
+        "local": {
+            "models": {
+                model_id: {
+                    "modelID": model_id,
+                    "name": label,
+                    "capabilities": {"tools": True, "input": ["text"], "output": ["text"]},
+                    "limit": {"context": ctx, "output": 8192},
+                }
+            }
+        }
+    },
+    "agents": {name: {"model": local_ref} for name in agent_names},
+}
+print(json.dumps(cfg))
+PY
+}
+
+build_api_config() {
+  local api_model="$1"
+  local base_url="$2"
+  python3 - "$WORKSPACE" "$ACTIVE_ID" "$ACTIVE_LABEL" "$ACTIVE_SINGLE_CTX" "$api_model" "$base_url" <<'PY'
+import glob, json, os, sys
+workspace, local_id, label, ctx, api_model, base_url = (
+    sys.argv[1],
+    sys.argv[2],
+    sys.argv[3],
+    int(sys.argv[4]),
+    sys.argv[5],
+    sys.argv[6],
+)
+local_ref = f"local/{local_id}"
+agent_paths = sorted(glob.glob(os.path.join(workspace, ".opencode", "agents", "*.md")))
+agent_names = [os.path.splitext(os.path.basename(p))[0] for p in agent_paths]
+if not agent_names:
+    agent_names = ["chief-of-staff", "developer", "reviewer", "researcher"]
+agents = {
+    name: {"model": f"tokenlab/{api_model}" if name == "developer" else local_ref}
+    for name in agent_names
+}
+cfg = {
+    "model": {"providerID": "local", "model": local_id},
+    "providers": {
+        "local": {
+            "models": {
+                local_id: {
+                    "modelID": local_id,
+                    "name": label,
+                    "capabilities": {"tools": True, "input": ["text"], "output": ["text"]},
+                    "limit": {"context": ctx, "output": 8192},
+                }
+            }
+        },
+        "tokenlab": {
+            "settings": {"baseURL": base_url}
+        },
+    },
+    "agents": agents,
+}
+print(json.dumps(cfg))
+PY
+}
+
+launch_local() {
+  if [[ -z "$ACTIVE_ID" ]]; then
+    init_active_model
+  fi
+  ensure_local_server "$ACTIVE_PARALLEL"
+  local cfg_json status=0
+  cfg_json="$(build_local_config)"
+  echo "Launching OpenCode in 100% LOCAL mode ($ACTIVE_ID, ctx $ACTIVE_PAR_CTX/slot)..."
+  (
+    cd "$WORKSPACE"
+    CLOUD_CODER_API_KEY="" OPENCODE_CONFIG_CONTENT="$cfg_json" "$OPENCODE_BIN" --standalone
+  ) || status=$?
+  return "$status"
+}
+
+launch_api() {
+  local api_model="$1"
+  if [[ -z "$ACTIVE_ID" ]]; then
+    init_active_model
+  else
+    load_env_vars
+  fi
+
+  # Fail fast before loading the local model if API key is missing.
+  if [[ ! -f "$ENV_FILE" ]]; then
+    echo "ERROR: Missing $ENV_FILE. Run 'harness settings' to configure your API key." >&2
+    exit 1
+  fi
+  if ! api_key_is_set; then
+    echo "ERROR: CLOUD_CODER_API_KEY is not set in $ENV_FILE. Run 'harness settings' to set it." >&2
+    exit 1
+  fi
+
+  local base_url="${CLOUD_CODER_BASE_URL:-$DEFAULT_BASE_URL}"
+  ensure_local_server "$ACTIVE_SINGLE"
+
+  local cfg_json status=0
+  cfg_json="$(build_api_config "$api_model" "$base_url")"
+  echo "Launching OpenCode in API mode (developer: tokenlab/$api_model, local team: $ACTIVE_ID)..."
+  (
+    cd "$WORKSPACE"
+    CLOUD_CODER_API_KEY="$CLOUD_CODER_API_KEY" OPENCODE_CONFIG_CONTENT="$cfg_json" "$OPENCODE_BIN" --standalone
+  ) || status=$?
+  return "$status"
+}
+
+change_api_key() {
+  local new_key=""
+  read -rsp "Enter new API key (input hidden): " new_key
+  echo ""
+  if [[ -z "$new_key" ]]; then
+    echo "API key cannot be empty. No change made."
+    return 0
+  fi
+  load_env_vars
+  CLOUD_CODER_API_KEY="$new_key"
+  CLOUD_CODER_BASE_URL="${CLOUD_CODER_BASE_URL:-$DEFAULT_BASE_URL}"
+  LOCAL_MODEL_ID="${LOCAL_MODEL_ID:-$DEFAULT_LOCAL_MODEL}"
+  save_env_vars
+  echo "API key updated in $ENV_FILE (chmod 600)."
+}
+
+change_api_url() {
+  local new_url=""
+  read -rp "Enter new API Base URL (e.g. $DEFAULT_BASE_URL): " new_url
+  if [[ ! "$new_url" =~ ^https?://[^[:space:]\"\'\\\`]+$ ]]; then
+    echo "Invalid URL. Must start with http:// or https:// and contain no spaces or quotes."
+    return 0
+  fi
+  load_env_vars
+  CLOUD_CODER_BASE_URL="$new_url"
+  LOCAL_MODEL_ID="${LOCAL_MODEL_ID:-$DEFAULT_LOCAL_MODEL}"
+  save_env_vars
+  echo "API Base URL updated to: $CLOUD_CODER_BASE_URL"
+}
+
+change_local_model() {
+  local count="${#LOCAL_MODELS[@]}"
+  local i=1 entry id label choice selected_id
+  echo ""
+  echo "Available local models:"
+  for entry in "${LOCAL_MODELS[@]}"; do
+    IFS='|' read -r id label _ _ _ _ <<<"$entry"
+    echo "  $i) $id — $label"
+    i=$((i + 1))
+  done
+  read -rp "Select default local model [1-$count]: " choice
+  if [[ ! "$choice" =~ ^[0-9]+$ ]] || (( choice < 1 || choice > count )); then
+    echo "Invalid selection. No change made."
+    return 0
+  fi
+  IFS='|' read -r selected_id _ _ _ _ _ <<<"${LOCAL_MODELS[$((choice - 1))]}"
+  load_env_vars
+  LOCAL_MODEL_ID="$selected_id"
+  CLOUD_CODER_BASE_URL="${CLOUD_CODER_BASE_URL:-$DEFAULT_BASE_URL}"
+  save_env_vars
+  resolve_local_model "$selected_id"
+  echo "Default local model updated to: $ACTIVE_ID ($ACTIVE_LABEL)"
+}
+
+settings_menu() {
+  local choice key_status current_url current_local
+  while true; do
+    load_env_vars
+    if api_key_is_set; then
+      key_status="SET"
+    else
+      key_status="NOT SET"
+    fi
+    current_url="${CLOUD_CODER_BASE_URL:-$DEFAULT_BASE_URL}"
+    current_local="${LOCAL_MODEL_ID:-$DEFAULT_LOCAL_MODEL}"
+
+    echo ""
+    echo "=== Harness Settings ==="
+    echo "API Key:       $key_status"
+    echo "API Base URL:  $current_url"
+    echo "Local Model:   $current_local"
+    echo ""
+    echo "  1) Change API key"
+    echo "  2) Change API Base URL"
+    echo "  3) Change default local model"
+    echo "  4) Back to main menu"
+    read -rp "Choose [1-4]: " choice
+    case "$choice" in
+      1) change_api_key ;;
+      2) change_api_url ;;
+      3) change_local_model ;;
+      4) return 0 ;;
+      *) echo "Invalid option." ;;
+    esac
+  done
+}
+
+harness_menu() {
+  local choice
+  while true; do
+    echo ""
+    echo "=== Harness — $ACTIVE_LABEL ($ACTIVE_ID) ==="
+    echo ""
+    echo "  1) Local harness (all agents on local/$ACTIVE_ID, API disabled)"
+    echo "  2) DeepSeek harness ($DEEPSEEK_MODEL + local/$ACTIVE_ID team)"
+    echo "  3) Gemma harness ($GEMMA_MODEL + local/$ACTIVE_ID team)"
+    echo "  4) Back (pick another local model)"
+    echo "  5) Quit"
+    read -rp "Choose [1-5]: " choice
+    case "$choice" in
+      1) launch_local; return $? ;;
+      2) launch_api "$DEEPSEEK_MODEL"; return $? ;;
+      3) launch_api "$GEMMA_MODEL"; return $? ;;
+      4) ACTIVE_ID=""; return 2 ;;
+      5) return 0 ;;
+      *) echo "Invalid option." ;;
+    esac
+  done
+}
+
+main_menu() {
+  local count="${#LOCAL_MODELS[@]}"
+  local settings_opt=$((count + 1))
+  local quit_opt=$((count + 2))
+  local choice i entry id label selected_id rc
+
+  while true; do
+    echo ""
+    echo "=== Harness ==="
+    echo "Select a local model:"
+    echo ""
+    i=1
+    for entry in "${LOCAL_MODELS[@]}"; do
+      IFS='|' read -r id label _ _ _ _ <<<"$entry"
+      echo "  $i) $label ($id)"
+      i=$((i + 1))
+    done
+    echo "  $settings_opt) Settings (API key, Base URL, default local model)"
+    echo "  $quit_opt) Quit"
+    read -rp "Choose [1-$quit_opt]: " choice
+
+    if [[ ! "$choice" =~ ^[0-9]+$ ]]; then
+      echo "Invalid option."
+      continue
+    fi
+    if (( choice >= 1 && choice <= count )); then
+      IFS='|' read -r selected_id _ _ _ _ _ <<<"${LOCAL_MODELS[$((choice - 1))]}"
+      resolve_local_model "$selected_id"
+      rc=0
+      harness_menu || rc=$?
+      if (( rc == 2 )); then
+        continue
+      fi
+      return "$rc"
+    elif (( choice == settings_opt )); then
+      settings_menu
+    elif (( choice == quit_opt )); then
+      return 0
+    else
+      echo "Invalid option."
+    fi
+  done
+}
+
+# Parse arguments
+CMD=""
+while (( $# > 0 )); do
+  case "$1" in
+    --local-model)
+      if (( $# < 2 )); then
+        echo "ERROR: --local-model requires an argument." >&2
+        exit 1
+      fi
+      CLI_LOCAL_MODEL="$2"
+      shift 2
+      ;;
+    --pause-on-error)
+      PAUSE_ON_ERROR=1
+      shift
+      ;;
+    local|api|gemma|settings)
+      if [[ -n "$CMD" ]]; then
+        echo "ERROR: Unexpected extra command: $1" >&2
+        exit 1
+      fi
+      CMD="$1"
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "ERROR: Unknown option or command: $1" >&2
+      usage >&2
+      exit 1
+      ;;
+  esac
+done
+
+case "$CMD" in
+  "")
+    if [[ -n "$CLI_LOCAL_MODEL" ]]; then
+      init_active_model
+      rc=0
+      harness_menu || rc=$?
+      if (( rc == 2 )); then
+        CLI_LOCAL_MODEL=""
+        main_menu
+      else
+        exit "$rc"
+      fi
+    else
+      main_menu
+    fi
+    ;;
+  local) launch_local ;;
+  api) launch_api "$DEEPSEEK_MODEL" ;;
+  gemma) launch_api "$GEMMA_MODEL" ;;
+  settings) settings_menu ;;
+esac

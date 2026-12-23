@@ -1,4 +1,4 @@
-# Agent Harness — Multi-Agent Hierarchy (OpenCode)
+# Harness — Multi-Agent Hierarchy (OpenCode)
 
 **Workspace:** `/home/auzzie98/Desktop/Agent Harness/qwen-team/`  
 **Platform:** **OpenCode** (single platform to manage all agents, tools, permissions, and sessions).  
@@ -19,18 +19,18 @@ Build a practical **multi-agent hierarchy of command** managed on one platform (
 Owner (Austin)
       │
       ▼
-Chief of Staff  [primary · POC: local qwen4-35b (temp 0.4) · Phase 2: optional subscription]
-  ├── delegates web research ─► Researcher [subagent · read-only · local qwen4-35b · temp 0.5]
+Chief of Staff  [primary · POC: active local model (default qwen4-35b, temp 0.4) · Phase 2: optional subscription]
+  ├── delegates web research ─► Researcher [subagent · read-only · active local model · temp 0.5]
   │                               └── keyless duckduckgo + fetch MCP + webfetch
-  ├── delegates scoped task ──► Developer  [subagent · local qwen4-35b or TokenLab API · temp 0.6]
+  ├── delegates scoped task ──► Developer  [subagent · active local model or TokenLab API · temp 0.6]
   │       ▲                       └── autonomous inside scope · NO TESTS
   │       └── escalates UP only for out-of-scope work (e.g. new product features)
-  └── delegates diff check ───► Reviewer   [subagent · read-only · local qwen4-35b · temp 0.2]
+  └── delegates diff check ───► Reviewer   [subagent · read-only · active local model · temp 0.2]
                                   └── reports concrete defects or "no blocking issue found"
                                         │
                                         ▼
                     Single llama.cpp Server (http://127.0.0.1:8080/v1)
-                  Shared Qwen4-35B-A3B Weights · Parallel Slots (2–3)
+                    Shared Active Model Weights · Parallel Slots (2–3)
 ```
 
 ## Roles & Per-Agent Permissions
@@ -40,9 +40,9 @@ All 4 roles enforce **deny-all-first (`* -> deny`) + explicit whitelists** (with
 | Role | Mode | Temp | Max Out | Responsibility & Boundaries |
 | :--- | :--- | :---: | :---: | :--- |
 | **Chief of Staff** (`.opencode/agents/chief-of-staff.md`) | `primary` | `0.4` | `4096` | Single owner interface. Whitelist: `read`, `glob`, `grep`, `subagent` (`developer`, `reviewer`, `researcher` only — built-in `general`/`explore` blocked), `question`, `edit` on `TASKS.md` only. Audits permissions when adding new agents/tools and resolves blocked-capability escalations. |
-| **Developer** (`.opencode/agents/developer.md`) | `subagent` | `0.6` | `8192` | **Autonomous inside scope.** Whitelist: `read`, `glob`, `grep`, `edit`, `shell` (no `subagent`, no web/MCP). Runs on `local/qwen4-35b` or TokenLab API (`DeepSeek-V4.1-Flash` / `Gemma-4-31B-IT`). Escalates out-of-scope features or blocked capabilities up to Chief of Staff. |
+| **Developer** (`.opencode/agents/developer.md`) | `subagent` | `0.6` | `8192` | **Autonomous inside scope.** Whitelist: `read`, `glob`, `grep`, `edit`, `shell` (no `subagent`, no web/MCP). Runs on the active local model (default `local/qwen4-35b`) or TokenLab API (`DeepSeek-V4.1-Flash` / `Gemma-4-31B-IT`). Escalates out-of-scope features or blocked capabilities up to Chief of Staff. |
 | **Reviewer** (`.opencode/agents/reviewer.md`) | `subagent` | `0.2` | `4096` | **Fresh read-only session.** Whitelist: `read`, `glob`, `grep` only (no edits, shell, subagents, web, or MCP). Reports concrete defects (`file`, `location`, `consequence`) or `no blocking issue found`. Escalates denied-capability needs up to Chief of Staff. |
-| **Researcher** (`.opencode/agents/researcher.md`) | `subagent` | `0.5` | `8192` | **Local read-only web/doc researcher.** Whitelist: `read`, `glob`, `grep`, `websearch`, `webfetch`, `duckduckgo_*`, `fetch_*` (no edits, shell, or subagents). Local `qwen4-35b` lookup returning concise findings with source URLs. |
+| **Researcher** (`.opencode/agents/researcher.md`) | `subagent` | `0.5` | `8192` | **Local read-only web/doc researcher.** Whitelist: `read`, `glob`, `grep`, `websearch`, `webfetch`, `duckduckgo_*`, `fetch_*` (no edits, shell, or subagents). Active local model lookup returning concise findings with source URLs. |
 
 ## Hardware & Local Parallel Inference
 
@@ -65,14 +65,14 @@ All 4 roles enforce **deny-all-first (`* -> deny`) + explicit whitelists** (with
 ## Launch & Usage
 
 - **Workspace:** `/home/auzzie98/Desktop/Agent Harness/qwen-team/`
-- **Single-command launcher (`qwen-harness`):** Automatically starts the right local model server if none is running, waits until `127.0.0.1:8080` is ready, launches OpenCode in `--standalone` mode, and stops any server it spawned on exit to free GPU VRAM (reuses an already-running server without stopping it).
-  - Interactive menu: `qwen-harness`
-  - 100% local mode (parallel slots, API disabled): `qwen-harness local`
-  - API coder mode (`DeepSeek-V4.1-Flash` + local team): `qwen-harness api`
-  - API coder mode (`Gemma-4-31B-IT` + local team): `qwen-harness gemma`
-  - Settings (API key, Base URL, active local model — saved atomically with `chmod 600` in `~/.config/opencode/cloud-coder.env`): `qwen-harness settings`
-  - Override local model for one run: `qwen-harness --local-model <id> [local|api|gemma]`
-- **Adding future local models:** Append one `id|label|single_launcher|parallel_launcher|parallel_ctx` entry to `LOCAL_MODELS` at the top of `~/.local/bin/qwen-harness` (and register its model ID under `providers.local.models` if not already present).
+- **Single-command launcher (`harness`, symlinked from `bin/harness`; `qwen-harness` kept as a compatibility symlink):** Starts the selected local model server if none is running, refuses to reuse port `8080` if a different model is loaded, waits until `127.0.0.1:8080` is ready, dynamically applies the selected local model across all agents in `.opencode/agents/*.md`, launches OpenCode in `--standalone` mode, and stops any server it spawned on exit to free GPU VRAM.
+  - Interactive two-step menu (pick local model → pick Local / DeepSeek / Gemma harness): `harness`
+  - 100% local mode (parallel slots, API disabled): `harness local`
+  - API coder mode (`DeepSeek-V4.1-Flash` + local team): `harness api`
+  - API coder mode (`Gemma-4-31B-IT` + local team): `harness gemma`
+  - Settings (API key, Base URL, default local model — saved atomically with `chmod 600` in `~/.config/opencode/cloud-coder.env`): `harness settings`
+  - Override local model for one run: `harness --local-model <id> [local|api|gemma]`
+- **Adding future local models:** Append one `id|label|single_launcher|parallel_launcher|single_ctx|parallel_ctx` entry to `LOCAL_MODELS` at the top of `bin/harness`. Harness automatically lists it in the startup menu and configures every agent in `.opencode/agents/*.md` for it.
 - **Manual two-terminal option (still available):**
   - Terminal 1: `~/.local/bin/qwen-parallel` (2 slots × 32K) or `~/.local/bin/qwen-server` (1 slot × 64K)
   - Terminal 2: `cd "/home/auzzie98/Desktop/Agent Harness/qwen-team" && ~/.opencode/bin/opencode`
