@@ -19,6 +19,9 @@ Build a practical **multi-agent hierarchy of command** managed on one platform (
 Owner (Austin)
       │
       ▼
+Prompter       [primary · read-only · active local model · temp 0.3]
+      │ drafts short prompt
+      ▼
 Chief of Staff  [primary · POC: active local model (default qwen4-35b, temp 0.4) · Phase 2: optional subscription]
   ├── delegates web research ─► Researcher [subagent · read-only · active local model · temp 0.5]
   │                               └── keyless duckduckgo + fetch MCP + webfetch
@@ -35,10 +38,11 @@ Chief of Staff  [primary · POC: active local model (default qwen4-35b, temp 0.4
 
 ## Roles & Per-Agent Permissions
 
-All 4 roles enforce **deny-all-first (`* -> deny`) + explicit whitelists** (with `*.env` and `*.env.*` denied and OpenCode's built-in `general`/`explore` subagents blocked):
+All 5 roles enforce **deny-all-first (`* -> deny`) + explicit whitelists** (with `*.env` and `*.env.*` denied and OpenCode's built-in `general`/`explore` subagents blocked):
 
 | Role | Mode | Temp | Max Out | Responsibility & Boundaries |
 | :--- | :--- | :---: | :---: | :--- |
+| **Prompter** (`.opencode/agents/prompter.md`) | `primary` | `0.3` | `4096` | **Read-only prompt writer.** Whitelist: `read`, `glob`, `grep`, `question` only (no edits, shell, subagents, web, or MCP). Reads repo files first, asks 1–2 short clarifying questions only when a key choice is unclear, then drafts a short, plain prompt for Chief of Staff. |
 | **Chief of Staff** (`.opencode/agents/chief-of-staff.md`) | `primary` | `0.4` | `4096` | Single owner interface. Whitelist: `read`, `glob`, `grep`, `subagent` (`developer`, `reviewer`, `researcher` only — built-in `general`/`explore` blocked), `question`, `edit` on `TASKS.md` only. Audits permissions when adding new agents/tools and resolves blocked-capability escalations. |
 | **Developer** (`.opencode/agents/developer.md`) | `subagent` | `0.6` | `8192` | **Autonomous inside scope.** Whitelist: `read`, `glob`, `grep`, `edit`, `shell` (no `subagent`, no web/MCP). Runs on the active local model (default `local/qwen4-35b`) or TokenLab API (`DeepSeek-V4.1-Flash` / `Gemma-4-31B-IT`). Escalates out-of-scope features or blocked capabilities up to Chief of Staff. |
 | **Reviewer** (`.opencode/agents/reviewer.md`) | `subagent` | `0.2` | `4096` | **Fresh read-only session.** Whitelist: `read`, `glob`, `grep` only (no edits, shell, subagents, web, or MCP). Reports concrete defects (`file`, `location`, `consequence`) or `no blocking issue found`. Escalates denied-capability needs up to Chief of Staff. |
