@@ -19,7 +19,8 @@ LOCAL_MODELS=(
   "qwen3.8-27b-q4|Qwen3.8-27B Q4_K_M|$HOME/AI/models/Qwen3.8-27B-UD-Q4_K_M/Qwen3.8-27B-UD-Q4_K_M.gguf|$HOME/AI/models/Qwen3.8-27B-UD-Q4_K_M/Qwen3.8-27B-UD-Q4_K_M.gguf|65536|32768|Slow|Excellent|Very Good|Excellent|--top-p 0.95 --top-k 20 --min-p 0.0 --repeat-penalty 1.0"
 )
 
-WORKSPACE="/home/auzzie98/Desktop/Agent Harness/qwen-team"
+SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+WORKSPACE="$(dirname "$SCRIPT_DIR")"
 LLAMA_SERVE="$WORKSPACE/bin/llama-serve"
 OPENCODE_BIN="$HOME/.opencode/bin/opencode"
 ENV_FILE="$HOME/.config/opencode/cloud-coder.env"

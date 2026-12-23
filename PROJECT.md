@@ -1,6 +1,6 @@
 # Harness — Multi-Agent Hierarchy (OpenCode)
 
-**Workspace:** `/home/auzzie98/Desktop/Agent Harness/qwen-team/`  
+**Workspace:** `/home/auzzie98/Desktop/projects/Agent Harness/qwen-team/`  
 **Platform:** **OpenCode** (single platform to manage all agents, tools, permissions, and sessions).  
 **Philosophy:** Minimal config and Markdown roles only. No over-engineered frameworks, no custom orchestration slop, **no unnecessary tests**.
 
@@ -68,7 +68,7 @@ All 5 roles enforce **deny-all-first (`* -> deny`) + explicit whitelists** (with
 
 ## Launch & Usage
 
-- **Workspace:** `/home/auzzie98/Desktop/Agent Harness/qwen-team/`
+- **Workspace:** `/home/auzzie98/Desktop/projects/Agent Harness/qwen-team/`
 - **Single-command launcher (`harness`, symlinked from `bin/harness`; `qwen-harness` kept as a compatibility symlink):** Starts the selected local model server if none is running, refuses to reuse port `8080` if a different model is loaded, waits until `127.0.0.1:8080` is ready, dynamically applies the selected local model across all agents in `.opencode/agents/*.md`, launches OpenCode in `--standalone` mode, and stops any server it spawned on exit to free GPU VRAM.
   - Interactive two-step menu (pick local model → pick Local / DeepSeek / Gemma harness): `harness`
   - 100% local mode (parallel slots, API disabled): `harness local`
@@ -93,4 +93,4 @@ All 5 roles enforce **deny-all-first (`* -> deny`) + explicit whitelists** (with
   - Durable notes: `brain/index.md`, `brain/gotchas.md`, and `brain/models.md` (observed per-model behavior).
 - **Manual two-terminal option (still available):**
   - Terminal 1: `~/.local/bin/qwen-parallel` (2 slots × 32K) or `~/.local/bin/qwen-server` (1 slot × 64K)
-  - Terminal 2: `cd "/home/auzzie98/Desktop/Agent Harness/qwen-team" && ~/.opencode/bin/opencode`
+  - Terminal 2: `cd "/home/auzzie98/Desktop/projects/Agent Harness/qwen-team" && ~/.opencode/bin/opencode`
