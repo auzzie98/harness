@@ -1,0 +1,74 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "default_agent": "chief-of-staff",
+  "model": {
+    "providerID": "local",
+    "model": "qwen4-35b"
+  },
+  "providers": {
+    "local": {
+      "settings": {
+        "headerTimeout": false,
+        "chunkTimeout": 1800000
+      }
+    },
+    "tokenlab": {
+      "name": "AMD TokenLab",
+      "package": "@opencode/ai/providers/openai-compatible",
+      "env": ["CLOUD_CODER_API_KEY"],
+      "settings": {
+        "baseURL": "https://api.tokenlab.amd.com/v1",
+        "headerTimeout": 300000,
+        "chunkTimeout": 600000
+      },
+      "models": {
+        "DeepSeek-V4.1-Flash": {
+          "modelID": "DeepSeek-V4.1-Flash",
+          "name": "DeepSeek V4.1 Flash",
+          "capabilities": {
+            "tools": true,
+            "input": ["text"],
+            "output": ["text"]
+          },
+          "limit": {
+            "context": 131072,
+            "output": 8192
+          }
+        },
+        "Gemma-4-31B-IT": {
+          "modelID": "Gemma-4-31B-IT",
+          "name": "Gemma 4 31B IT",
+          "capabilities": {
+            "tools": true,
+            "input": ["text"],
+            "output": ["text"]
+          },
+          "limit": {
+            "context": 131072,
+            "output": 8192
+          }
+        }
+      }
+    }
+  },
+  "mcp": {
+    "servers": {
+      "duckduckgo": {
+        "type": "local",
+        "command": [
+          "/home/auzzie98/.local/bin/uvx",
+          "--with",
+          "duckduckgo-mcp-server[browser]",
+          "duckduckgo-mcp-server"
+        ]
+      },
+      "fetch": {
+        "type": "local",
+        "command": [
+          "/home/auzzie98/.local/bin/uvx",
+          "mcp-server-fetch"
+        ]
+      }
+    }
+  }
+}

@@ -1,0 +1,12 @@
+# Secrets and local env files
+*.env
+*.env.*
+!*.env.example
+
+# Logs, caches, and temporary review staging files
+*.log
+*.review
+.qwen-harness-review.sh
+__pycache__/
+*.pyc
+.DS_Store
