@@ -19,8 +19,8 @@ Build a practical **multi-agent hierarchy of command** managed on one platform (
 Owner (Austin)
       │
       ▼
-Prompter       [primary · read-only · active local model · temp 0.3]
-      │ drafts short prompt
+Prompter       [primary · draft + session audit · active local model · temp 0.3]
+      │ drafts short prompt / audits past runs via bin/session-trace + brain/
       ▼
 Chief of Staff  [primary · POC: active local model (default qwen4-35b, temp 0.4) · Phase 2: optional subscription]
   ├── delegates web research ─► Researcher [subagent · read-only · active local model · temp 0.5]
@@ -42,7 +42,7 @@ All 5 roles enforce **deny-all-first (`* -> deny`) + explicit whitelists** (with
 
 | Role | Mode | Temp | Max Out | Responsibility & Boundaries |
 | :--- | :--- | :---: | :---: | :--- |
-| **Prompter** (`.opencode/agents/prompter.md`) | `primary` | `0.3` | `4096` | **Read-only prompt writer.** Whitelist: `read`, `glob`, `grep`, `question` only (no edits, shell, subagents, web, or MCP). Reads repo files first, asks 1–2 short clarifying questions only when a key choice is unclear, then drafts a short, plain prompt for Chief of Staff. |
+| **Prompter** (`.opencode/agents/prompter.md`) | `primary` | `0.3` | `4096` | **Draft + session audit/reflect.** Whitelist: `read`, `glob`, `grep`, `question`, `shell` on `bin/session-trace` only, and `edit` on `brain/*.md` only (no code edits, arbitrary shell, subagents, web, or MCP). Reads repo + `brain/` notes before drafting short prompts, and audits `opencode.db` traces by `provider/model`. |
 | **Chief of Staff** (`.opencode/agents/chief-of-staff.md`) | `primary` | `0.4` | `4096` | Single owner interface. Whitelist: `read`, `glob`, `grep`, `subagent` (`developer`, `reviewer`, `researcher` only — built-in `general`/`explore` blocked), `question`, `edit` on `TASKS.md` only. Audits permissions when adding new agents/tools and resolves blocked-capability escalations. |
 | **Developer** (`.opencode/agents/developer.md`) | `subagent` | `0.6` | `8192` | **Autonomous inside scope.** Whitelist: `read`, `glob`, `grep`, `edit`, `shell` (no `subagent`, no web/MCP). Runs on the active local model (default `local/qwen4-35b`) or TokenLab API (`DeepSeek-V4.1-Flash` / `Gemma-4-31B-IT`). Escalates out-of-scope features or blocked capabilities up to Chief of Staff. |
 | **Reviewer** (`.opencode/agents/reviewer.md`) | `subagent` | `0.2` | `4096` | **Fresh read-only session.** Whitelist: `read`, `glob`, `grep` only (no edits, shell, subagents, web, or MCP). Reports concrete defects (`file`, `location`, `consequence`) or `no blocking issue found`. Escalates denied-capability needs up to Chief of Staff. |
@@ -84,6 +84,10 @@ All 5 roles enforce **deny-all-first (`* -> deny`) + explicit whitelists** (with
   - `qwen3.8-27b-q4` — `Qwen3.8-27B UD-Q4_K_M` (15.43 GiB GGUF, ~10.4 GiB VRAM + partial RAM offload, ~25s load)
   - `muse-glimmer-1.5-30b` — `Muse-Glimmer-1.5-30B INT4-Q4_K` (14.61 GiB GGUF, ~10.6 GiB VRAM + partial RAM offload, ~27s load)
 - **Adding future local models:** Append one `id|label|single_launcher|parallel_launcher|single_ctx|parallel_ctx` entry to `LOCAL_MODELS` at the top of `bin/harness` (either launcher scripts or `.gguf` paths, which automatically use `bin/llama-serve`). Harness automatically lists it in the startup menu and configures every agent in `.opencode/agents/*.md` for it.
+- **Session trace & memory (`bin/session-trace`, `brain/`):** Read-only stdlib Python reader over `~/.local/share/opencode/opencode.db` used by `prompter` to audit past prompts, `[THINKING]`, tool calls/errors, and child subagents tagged by `provider/model`:
+  - List recent sessions (optionally filtered by model): `bin/session-trace list [--limit N] [--model <substr>] [--all]`
+  - Inspect full trace: `bin/session-trace show <session_id|latest> [--no-children] [--max-tool-chars 1500]`
+  - Durable notes: `brain/index.md`, `brain/gotchas.md`, and `brain/models.md` (observed per-model behavior).
 - **Manual two-terminal option (still available):**
   - Terminal 1: `~/.local/bin/qwen-parallel` (2 slots × 32K) or `~/.local/bin/qwen-server` (1 slot × 64K)
   - Terminal 2: `cd "/home/auzzie98/Desktop/Agent Harness/qwen-team" && ~/.opencode/bin/opencode`

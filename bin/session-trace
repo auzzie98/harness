@@ -1,0 +1,370 @@
+#!/usr/bin/env python3
+"""Read-only SQLite session trace viewer for OpenCode v2.6.7."""
+
+import argparse
+import datetime
+import json
+import os
+import re
+import sqlite3
+import sys
+
+DEFAULT_DB = os.path.expanduser("~/.local/share/opencode/opencode.db")
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+REDACT_PATTERNS = [
+    (re.compile(r"(CLOUD_CODER_API_KEY\s*=\s*)([^\s'\"`]+)"), r"\1[REDACTED]"),
+    (re.compile(r"(CLOUD_CODER_API_KEY\s*=\s*['\"])([^'\"]+)(['\"])"), r"\1[REDACTED]\3"),
+    (re.compile(r"(Bearer\s+)[A-Za-z0-9._~+/=-]+", re.IGNORECASE), r"\1[REDACTED]"),
+    (re.compile(r"\bsk-[A-Za-z0-9_-]{16,}\b"), "[REDACTED]"),
+]
+
+
+def redact(text):
+    if not text:
+        return ""
+    out = str(text)
+    for pat, repl in REDACT_PATTERNS:
+        out = pat.sub(repl, out)
+    return out
+
+
+def parse_json(raw):
+    if isinstance(raw, (dict, list)):
+        return raw
+    if not raw:
+        return {}
+    try:
+        return json.loads(raw)
+    except Exception:
+        return {}
+
+
+def format_model(raw):
+    if not raw:
+        return "unknown"
+    if isinstance(raw, str):
+        stripped = raw.strip()
+        if not stripped.startswith("{"):
+            return stripped or "unknown"
+        obj = parse_json(stripped)
+    elif isinstance(raw, dict):
+        obj = raw
+    else:
+        return str(raw)
+    if not isinstance(obj, dict):
+        return "unknown"
+    provider = obj.get("providerID") or obj.get("provider") or ""
+    mid = obj.get("id") or obj.get("modelID") or obj.get("model") or ""
+    if provider and mid:
+        return f"{provider}/{mid}"
+    return str(mid or provider or "unknown")
+
+
+def fmt_ts(ms):
+    if not ms:
+        return "?"
+    try:
+        dt = datetime.datetime.fromtimestamp(float(ms) / 1000.0)
+        return dt.strftime("%Y-%m-%d %H:%M")
+    except Exception:
+        return str(ms)
+
+
+def open_ro(db_path):
+    if not os.path.exists(db_path):
+        raise SystemExit(f"ERROR: OpenCode database not found: {db_path}")
+    uri = f"file:{db_path}?mode=ro"
+    conn = sqlite3.connect(uri, uri=True, timeout=5.0)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA query_only = ON;")
+    return conn
+
+
+def get_children(conn, parent_id):
+    return conn.execute(
+        """
+        SELECT id, parent_id, directory, title, agent, model,
+               tokens_input, tokens_output, tokens_reasoning,
+               time_created, time_updated
+        FROM session_v2
+        WHERE parent_id = ?
+        ORDER BY time_created ASC
+        """,
+        (parent_id,),
+    ).fetchall()
+
+
+def collect_descendants(conn, parent_id):
+    out = []
+    for child in get_children(conn, parent_id):
+        out.append(child)
+        out.extend(collect_descendants(conn, child["id"]))
+    return out
+
+
+def cmd_list(conn, args):
+    clauses = ["parent_id IS NULL"]
+    params = []
+    if not args.all:
+        clauses.append("directory = ?")
+        params.append(REPO_ROOT)
+        clauses.append("COALESCE(agent, '') != 'prompter'")
+
+    where = " AND ".join(clauses)
+    rows = conn.execute(
+        f"""
+        SELECT id, parent_id, directory, title, agent, model,
+               tokens_input, tokens_output, tokens_reasoning,
+               time_created, time_updated
+        FROM session_v2
+        WHERE {where}
+        ORDER BY time_updated DESC
+        """,
+        params,
+    ).fetchall()
+
+    needle = (args.model or "").strip().lower()
+    matched = []
+    for row in rows:
+        parent_model = format_model(row["model"])
+        children = collect_descendants(conn, row["id"])
+        child_models = [format_model(c["model"]) for c in children]
+        if needle:
+            if needle not in parent_model.lower() and not any(needle in cm.lower() for cm in child_models):
+                continue
+        matched.append((row, parent_model, children))
+        if len(matched) >= args.limit:
+            break
+
+    if not matched:
+        print("No matching sessions found.")
+        return
+
+    print("| Session ID | Updated | Agent | Model | Children | Title |")
+    print("| :--- | :--- | :--- | :--- | :--- | :--- |")
+    for row, parent_model, children in matched:
+        if children:
+            parts = [f"{c['agent'] or '?'}:{format_model(c['model'])}" for c in children]
+            child_str = f"{len(children)} ({', '.join(parts)})"
+        else:
+            child_str = "0"
+        title = (row["title"] or "(untitled)").replace("|", "\\|").replace("\n", " ")
+        print(
+            f"| `{row['id']}` | {fmt_ts(row['time_updated'])} | {row['agent'] or '?'} "
+            f"| `{parent_model}` | {child_str} | {title} |"
+        )
+
+
+def resolve_session(conn, target):
+    if target == "latest":
+        row = conn.execute(
+            """
+            SELECT id, parent_id, directory, title, agent, model,
+                   tokens_input, tokens_output, tokens_reasoning,
+                   time_created, time_updated
+            FROM session_v2
+            WHERE parent_id IS NULL
+              AND directory = ?
+              AND COALESCE(agent, '') != 'prompter'
+            ORDER BY time_updated DESC
+            LIMIT 1
+            """,
+            (REPO_ROOT,),
+        ).fetchone()
+        if not row:
+            raise SystemExit(f"ERROR: No non-prompter top-level session found for {REPO_ROOT}")
+        return row
+
+    exact = conn.execute(
+        """
+        SELECT id, parent_id, directory, title, agent, model,
+               tokens_input, tokens_output, tokens_reasoning,
+               time_created, time_updated
+        FROM session_v2
+        WHERE id = ?
+        """,
+        (target,),
+    ).fetchone()
+    if exact:
+        return exact
+
+    matches = conn.execute(
+        """
+        SELECT id, parent_id, directory, title, agent, model,
+               tokens_input, tokens_output, tokens_reasoning,
+               time_created, time_updated
+        FROM session_v2
+        WHERE id LIKE ?
+        ORDER BY time_updated DESC
+        LIMIT 5
+        """,
+        (target + "%",),
+    ).fetchall()
+    if len(matches) == 1:
+        return matches[0]
+    if len(matches) > 1:
+        ids = ", ".join(m["id"] for m in matches)
+        raise SystemExit(f"ERROR: Ambiguous session prefix '{target}'. Matches: {ids}")
+    raise SystemExit(f"ERROR: Session not found: {target}")
+
+
+def extract_tool_content(content):
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        chunks = []
+        for item in content:
+            if isinstance(item, dict):
+                if item.get("text") is not None:
+                    chunks.append(str(item["text"]))
+                else:
+                    chunks.append(json.dumps(item, ensure_ascii=False))
+            else:
+                chunks.append(str(item))
+        return "\n".join(chunks)
+    return json.dumps(content, ensure_ascii=False)
+
+
+def render_session(conn, row, max_tool_chars, is_child=False):
+    sid = row["id"]
+    sess_agent = row["agent"] or "?"
+    sess_model = format_model(row["model"])
+    title = row["title"] or "(untitled)"
+    if is_child:
+        print(f"\n---\n\n## Subagent Session `{sid}` (parent: `{row['parent_id']}`)")
+    else:
+        print(f"# Session `{sid}`")
+    print(f"- **Title:** {title}")
+    print(f"- **Agent:** `{sess_agent}` | **Model:** `{sess_model}`")
+    print(f"- **Created:** {fmt_ts(row['time_created'])} | **Updated:** {fmt_ts(row['time_updated'])}")
+    print(
+        f"- **Tokens (in/out/reasoning):** "
+        f"{row['tokens_input'] or 0} / {row['tokens_output'] or 0} / {row['tokens_reasoning'] or 0}"
+    )
+
+    messages = conn.execute(
+        """
+        SELECT id, type, seq, data
+        FROM session_message
+        WHERE session_id = ?
+        ORDER BY seq ASC
+        """,
+        (sid,),
+    ).fetchall()
+
+    for msg in messages:
+        mtype = msg["type"]
+        mdata = parse_json(msg["data"])
+        if mtype == "user":
+            text = redact((mdata.get("text") or "").strip())
+            print("\n### [USER]")
+            print(text if text else "(empty)")
+            files = mdata.get("files")
+            if files:
+                print(f"- Files: `{json.dumps(files, ensure_ascii=False)}`")
+        elif mtype == "assistant":
+            m_agent = mdata.get("agent") or sess_agent
+            m_model = format_model(mdata.get("model")) if mdata.get("model") else sess_model
+            parts = conn.execute(
+                """
+                SELECT ordinal, type, data
+                FROM session_part
+                WHERE message_id = ?
+                ORDER BY ordinal ASC
+                """,
+                (msg["id"],),
+            ).fetchall()
+            if not parts:
+                continue
+            print(f"\n### [ASSISTANT · {m_agent} · {m_model}]")
+            for part in parts:
+                ptype = part["type"]
+                pdata = parse_json(part["data"])
+                if ptype == "reasoning":
+                    rtext = redact((pdata.get("text") or "").strip())
+                    if rtext:
+                        print("\n**[THINKING]**")
+                        print(rtext)
+                elif ptype == "tool":
+                    tname = pdata.get("name") or "tool"
+                    state = pdata.get("state") or {}
+                    status = state.get("status") or "unknown"
+                    print(f"\n**[TOOL · {tname} · {status}]**")
+                    tinput = state.get("input")
+                    if tinput is not None:
+                        if tname in ("shell", "bash") and isinstance(tinput, dict) and tinput.get("command"):
+                            print("```sh")
+                            print(redact(tinput["command"]))
+                            print("```")
+                        else:
+                            print(f"- Input: `{redact(json.dumps(tinput, ensure_ascii=False))}`")
+                    err = state.get("error")
+                    if err:
+                        if isinstance(err, dict):
+                            emsg = err.get("message") or json.dumps(err, ensure_ascii=False)
+                        else:
+                            emsg = str(err)
+                        print(f"- Error: {redact(emsg)}")
+                    raw_out = extract_tool_content(state.get("content"))
+                    if raw_out:
+                        clean_out = redact(raw_out.strip())
+                        if max_tool_chars > 0 and len(clean_out) > max_tool_chars:
+                            omitted = len(clean_out) - max_tool_chars
+                            clean_out = clean_out[:max_tool_chars] + f"\n[...truncated {omitted} chars]"
+                        print("```text")
+                        print(clean_out)
+                        print("```")
+                elif ptype == "text":
+                    ttext = redact((pdata.get("text") or "").strip())
+                    if ttext:
+                        print("\n**[REPLY]**")
+                        print(ttext)
+
+
+def cmd_show(conn, args):
+    root = resolve_session(conn, args.session)
+    render_session(conn, root, args.max_tool_chars, is_child=False)
+    if not args.no_children:
+        for child in collect_descendants(conn, root["id"]):
+            render_session(conn, child, args.max_tool_chars, is_child=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        prog="session-trace",
+        description="Read-only OpenCode session trace viewer (prompts, thinking, tools, models).",
+    )
+    parser.add_argument("--db", default=DEFAULT_DB, help="Path to opencode.db")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_list = sub.add_parser("list", help="List recent top-level sessions")
+    p_list.add_argument("--limit", type=int, default=15, help="Max sessions to show (default: 15)")
+    p_list.add_argument("--model", default="", help="Filter by model substring (parent or child)")
+    p_list.add_argument("--all", action="store_true", help="Include other directories and prompter sessions")
+
+    p_show = sub.add_parser("show", help="Show full trace for a session or 'latest'")
+    p_show.add_argument("session", help="Session ID, unique prefix, or 'latest'")
+    p_show.add_argument("--no-children", action="store_true", help="Do not include child subagent sessions")
+    p_show.add_argument(
+        "--max-tool-chars",
+        type=int,
+        default=1500,
+        help="Max chars per tool output (0 for unlimited; thinking is never truncated)",
+    )
+
+    args = parser.parse_args()
+    conn = open_ro(args.db)
+    try:
+        if args.cmd == "list":
+            cmd_list(conn, args)
+        elif args.cmd == "show":
+            cmd_show(conn, args)
+    finally:
+        conn.close()
+
+
+if __name__ == "__main__":
+    main()
