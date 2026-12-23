@@ -9,9 +9,15 @@ export PATH="$HOME/.local/bin:$HOME/.opencode/bin:$PATH"
 # lists it in the startup menu and configures all agents in .opencode/agents/.
 LOCAL_MODELS=(
   "qwen4-35b|Qwen4-35B-A3B Q4_K_M|$HOME/.local/bin/qwen-server|$HOME/.local/bin/qwen-parallel|65536|32768"
+  "gemma-4-12b|Gemma-4-12B QAT UD-Q4_K_XL|$HOME/AI/models/Gemma-4-12B-QAT-UD-Q4_K_XL/gemma-4-12B-it-qat-UD-Q4_K_XL.gguf|$HOME/AI/models/Gemma-4-12B-QAT-UD-Q4_K_XL/gemma-4-12B-it-qat-UD-Q4_K_XL.gguf|65536|32768"
+  "devstral-small-2-24b|Devstral-Small-2-24B UD-IQ3_XXS|$HOME/AI/models/Devstral-Small-2-24B-UD-IQ3_XXS/Devstral-Small-2-24B-Instruct-2512-UD-IQ3_XXS.gguf|$HOME/AI/models/Devstral-Small-2-24B-UD-IQ3_XXS/Devstral-Small-2-24B-Instruct-2512-UD-IQ3_XXS.gguf|65536|32768"
+  "qwen3.8-27b-iq3|Qwen3.8-27B UD-IQ3_XXS|$HOME/AI/models/Qwen3.8-27B-UD-IQ3_XXS/Qwen3.8-27B-UD-IQ3_XXS.gguf|$HOME/AI/models/Qwen3.8-27B-UD-IQ3_XXS/Qwen3.8-27B-UD-IQ3_XXS.gguf|65536|32768"
+  "qwen3.8-27b-q4|Qwen3.8-27B UD-Q4_K_M|$HOME/AI/models/Qwen3.8-27B-UD-Q4_K_M/Qwen3.8-27B-UD-Q4_K_M.gguf|$HOME/AI/models/Qwen3.8-27B-UD-Q4_K_M/Qwen3.8-27B-UD-Q4_K_M.gguf|65536|32768"
+  "muse-glimmer-1.5-30b|Muse-Glimmer-1.5-30B INT4-Q4_K|$HOME/AI/models/Muse-Glimmer-1.5-30B-INT4-Q4_K/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf|$HOME/AI/models/Muse-Glimmer-1.5-30B-INT4-Q4_K/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf|65536|32768"
 )
 
 WORKSPACE="/home/auzzie98/Desktop/Agent Harness/qwen-team"
+LLAMA_SERVE="$WORKSPACE/bin/llama-serve"
 OPENCODE_BIN="$HOME/.opencode/bin/opencode"
 ENV_FILE="$HOME/.config/opencode/cloud-coder.env"
 SERVER_MODELS_URL="http://127.0.0.1:8080/v1/models"
@@ -189,6 +195,7 @@ PY
 
 ensure_local_server() {
   local launcher="$1"
+  local slots="$2"
 
   local running_ids=""
   if running_ids="$(get_running_model_ids)"; then
@@ -208,6 +215,25 @@ ensure_local_server() {
 
   if pgrep -x llama-server >/dev/null 2>&1; then
     echo "Detected llama-server already running/starting; waiting for http://127.0.0.1:8080..."
+  elif [[ "$launcher" == *.gguf ]]; then
+    if [[ ! -x "$LLAMA_SERVE" ]]; then
+      echo "ERROR: Shared launcher is missing or not executable: $LLAMA_SERVE" >&2
+      exit 1
+    fi
+    if [[ ! -s "$launcher" ]]; then
+      echo "ERROR: Model file is missing or empty: $launcher" >&2
+      exit 1
+    fi
+    local ctx_total
+    if (( slots == 1 )); then
+      ctx_total="$ACTIVE_SINGLE_CTX"
+    else
+      ctx_total=$((ACTIVE_PAR_CTX * slots))
+    fi
+    echo "Starting local model server ($ACTIVE_LABEL, ctx $ctx_total, slots $slots) via $LLAMA_SERVE ..."
+    "$LLAMA_SERVE" "$launcher" "$ACTIVE_ID" "$ctx_total" "$slots" >"$SERVER_LOG" 2>&1 &
+    SERVER_PID=$!
+    echo "Server log: $SERVER_LOG (PID $SERVER_PID)"
   else
     if [[ ! -x "$launcher" ]]; then
       echo "ERROR: Launcher is missing or not executable: $launcher" >&2
@@ -325,7 +351,7 @@ launch_local() {
   if [[ -z "$ACTIVE_ID" ]]; then
     init_active_model
   fi
-  ensure_local_server "$ACTIVE_PARALLEL"
+  ensure_local_server "$ACTIVE_PARALLEL" 2
   local cfg_json status=0
   cfg_json="$(build_local_config)"
   echo "Launching OpenCode in 100% LOCAL mode ($ACTIVE_ID, ctx $ACTIVE_PAR_CTX/slot)..."
@@ -355,7 +381,7 @@ launch_api() {
   fi
 
   local base_url="${CLOUD_CODER_BASE_URL:-$DEFAULT_BASE_URL}"
-  ensure_local_server "$ACTIVE_SINGLE"
+  ensure_local_server "$ACTIVE_SINGLE" 1
 
   local cfg_json status=0
   cfg_json="$(build_api_config "$api_model" "$base_url")"

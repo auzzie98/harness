@@ -1,0 +1,71 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if (( $# != 4 )); then
+    echo "Usage: $(basename "$0") <model_path> <alias> <ctx_total> <slots>" >&2
+    exit 1
+fi
+
+MODEL="$1"
+ALIAS="$2"
+CTX_TOTAL="$3"
+SLOTS="$4"
+
+if [[ ! "$CTX_TOTAL" =~ ^[1-9][0-9]*$ ]]; then
+    echo "ERROR: ctx_total must be a positive integer (got: '$CTX_TOTAL')." >&2
+    exit 1
+fi
+
+if [[ ! "$SLOTS" =~ ^[1-9][0-9]*$ ]]; then
+    echo "ERROR: slots must be a positive integer (got: '$SLOTS')." >&2
+    exit 1
+fi
+
+CTX_PER_SLOT=$((CTX_TOTAL / SLOTS))
+
+LLAMA_DIR="$HOME/AI/llama.cpp/llama-b13605"
+CUDA_DIR="$HOME/AI/llama.cpp/cudart-llama-b13605-bin-ubuntu-cuda-13.5-x64"
+
+export LD_LIBRARY_PATH="$LLAMA_DIR:$CUDA_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+
+if [[ ! -x "$LLAMA_DIR/llama-server" ]]; then
+    echo "ERROR: llama-server executable missing: $LLAMA_DIR/llama-server" >&2
+    exit 1
+fi
+
+if [[ ! -s "$MODEL" ]]; then
+    echo "ERROR: Model file missing or empty: $MODEL" >&2
+    exit 1
+fi
+
+echo "============================================"
+echo "          HARNESS LOCAL MODEL SERVER"
+echo "============================================"
+echo " Alias:       $ALIAS"
+echo " File:        $(basename "$MODEL")"
+echo " Context:     ${CTX_TOTAL} total (${SLOTS} slot(s) x ${CTX_PER_SLOT} tokens/slot)"
+echo " KV Cache:    Q8_0"
+echo " GPU:         CUDA / Automatic fitting"
+echo " CPU Threads: 8"
+echo " Web UI:      http://127.0.0.1:8080"
+echo " API:         http://127.0.0.1:8080/v1"
+echo "============================================"
+
+exec "$LLAMA_DIR/llama-server" \
+    --model "$MODEL" \
+    --alias "$ALIAS" \
+    --host 127.0.0.1 \
+    --port 8080 \
+    --ctx-size "$CTX_TOTAL" \
+    --threads 8 \
+    --threads-batch 8 \
+    --batch-size 512 \
+    --ubatch-size 256 \
+    --parallel "$SLOTS" \
+    --flash-attn on \
+    --cache-type-k q8_0 \
+    --cache-type-v q8_0 \
+    --fit on \
+    --fit-target 1024 \
+    --jinja \
+    --mcp-servers-config /home/auzzie98/AI/mcp/servers.json

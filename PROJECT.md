@@ -72,7 +72,14 @@ All 4 roles enforce **deny-all-first (`* -> deny`) + explicit whitelists** (with
   - API coder mode (`Gemma-4-31B-IT` + local team): `harness gemma`
   - Settings (API key, Base URL, default local model — saved atomically with `chmod 600` in `~/.config/opencode/cloud-coder.env`): `harness settings`
   - Override local model for one run: `harness --local-model <id> [local|api|gemma]`
-- **Adding future local models:** Append one `id|label|single_launcher|parallel_launcher|single_ctx|parallel_ctx` entry to `LOCAL_MODELS` at the top of `bin/harness`. Harness automatically lists it in the startup menu and configures every agent in `.opencode/agents/*.md` for it.
+- **Installed local models (all verified at 65,536 total context / 2 slots × 32,768 tokens via `bin/llama-serve` or `qwen-parallel`):**
+  - `qwen4-35b` — `Qwen4-35B-A3B Q4_K_M` (default; `qwen-server` / `qwen-parallel`, ~10.3 GiB VRAM)
+  - `gemma-4-12b` — `Gemma-4-12B QAT UD-Q4_K_XL` (6.26 GiB GGUF, ~7.9 GiB VRAM, ~14s load)
+  - `devstral-small-2-24b` — `Devstral-Small-2-24B UD-IQ3_XXS` (8.76 GiB GGUF, ~10.4 GiB VRAM, ~16s load)
+  - `qwen3.8-27b-iq3` — `Qwen3.8-27B UD-IQ3_XXS` (10.18 GiB GGUF, ~10.5 GiB VRAM, ~23s load)
+  - `qwen3.8-27b-q4` — `Qwen3.8-27B UD-Q4_K_M` (15.43 GiB GGUF, ~10.4 GiB VRAM + partial RAM offload, ~25s load)
+  - `muse-glimmer-1.5-30b` — `Muse-Glimmer-1.5-30B INT4-Q4_K` (14.61 GiB GGUF, ~10.6 GiB VRAM + partial RAM offload, ~27s load)
+- **Adding future local models:** Append one `id|label|single_launcher|parallel_launcher|single_ctx|parallel_ctx` entry to `LOCAL_MODELS` at the top of `bin/harness` (either launcher scripts or `.gguf` paths, which automatically use `bin/llama-serve`). Harness automatically lists it in the startup menu and configures every agent in `.opencode/agents/*.md` for it.
 - **Manual two-terminal option (still available):**
   - Terminal 1: `~/.local/bin/qwen-parallel` (2 slots × 32K) or `~/.local/bin/qwen-server` (1 slot × 64K)
   - Terminal 2: `cd "/home/auzzie98/Desktop/Agent Harness/qwen-team" && ~/.opencode/bin/opencode`
