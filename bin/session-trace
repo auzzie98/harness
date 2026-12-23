@@ -228,7 +228,7 @@ def extract_tool_content(content):
     return json.dumps(content, ensure_ascii=False)
 
 
-def render_session(conn, row, max_tool_chars, is_child=False):
+def render_session(conn, row, max_tool_chars, full_reads=False, is_child=False):
     sid = row["id"]
     sess_agent = row["agent"] or "?"
     sess_model = format_model(row["model"])
@@ -310,13 +310,16 @@ def render_session(conn, row, max_tool_chars, is_child=False):
                         print(f"- Error: {redact(emsg)}")
                     raw_out = extract_tool_content(state.get("content"))
                     if raw_out:
-                        clean_out = redact(raw_out.strip())
-                        if max_tool_chars > 0 and len(clean_out) > max_tool_chars:
-                            omitted = len(clean_out) - max_tool_chars
-                            clean_out = clean_out[:max_tool_chars] + f"\n[...truncated {omitted} chars]"
-                        print("```text")
-                        print(clean_out)
-                        print("```")
+                        if tname == "read" and status == "completed" and not full_reads:
+                            print(f"- Output: [read ok: {len(raw_out)} chars — pass --full-reads to include]")
+                        else:
+                            clean_out = redact(raw_out.strip())
+                            if max_tool_chars > 0 and len(clean_out) > max_tool_chars:
+                                omitted = len(clean_out) - max_tool_chars
+                                clean_out = clean_out[:max_tool_chars] + f"\n[...truncated {omitted} chars]"
+                            print("```text")
+                            print(clean_out)
+                            print("```")
                 elif ptype == "text":
                     ttext = redact((pdata.get("text") or "").strip())
                     if ttext:
@@ -326,10 +329,10 @@ def render_session(conn, row, max_tool_chars, is_child=False):
 
 def cmd_show(conn, args):
     root = resolve_session(conn, args.session)
-    render_session(conn, root, args.max_tool_chars, is_child=False)
+    render_session(conn, root, args.max_tool_chars, full_reads=args.full_reads, is_child=False)
     if not args.no_children:
         for child in collect_descendants(conn, root["id"]):
-            render_session(conn, child, args.max_tool_chars, is_child=True)
+            render_session(conn, child, args.max_tool_chars, full_reads=args.full_reads, is_child=True)
 
 
 def main():
@@ -351,8 +354,13 @@ def main():
     p_show.add_argument(
         "--max-tool-chars",
         type=int,
-        default=1500,
-        help="Max chars per tool output (0 for unlimited; thinking is never truncated)",
+        default=300,
+        help="Max chars per tool output (default: 300; 0 for unlimited; thinking is never truncated)",
+    )
+    p_show.add_argument(
+        "--full-reads",
+        action="store_true",
+        help="Include full bodies of completed read tool calls",
     )
 
     args = parser.parse_args()
@@ -362,6 +370,11 @@ def main():
             cmd_list(conn, args)
         elif args.cmd == "show":
             cmd_show(conn, args)
+    except BrokenPipeError:
+        try:
+            sys.stdout.close()
+        except Exception:
+            pass
     finally:
         conn.close()
 

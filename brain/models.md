@@ -13,3 +13,23 @@ Keyed by exact `provider/model` ID from `bin/session-trace`. Only record behavio
 
 ## `local/qwen3.8-27b-q4`
 - Session `ses_d5c489540ffeDkL1bGzSgIbFyy`: appended `2>&1 | head -50` to `bin/session-trace list` (triggering OpenCode's pipeline permission denial), then second-guessed retrying the bare command and inspected `.opencode/agents/prompter.md` instead. Keep scoped shell instructions explicit about zero pipes/redirects.
+- Hardware audit (`bin/llama-serve`, `--kv-unified`): `64K` total ctx, ~10,845 MiB VRAM + partial RAM offload, ~26.1s load.
+
+## `local/qwen3.8-27b-iq3`
+- Session `ses_d5c412699ffeJ39QgLc9GCMdY7`: called `bin/session-trace` cleanly, but a 53 KB raw trace triggered compaction on a 32K local slot after ~4 min thinking. Fixed via tighter `bin/session-trace` defaults and `--kv-unified`.
+- Hardware audit (`bin/llama-serve`, `--kv-unified`): `64K` total ctx, ~10,887 MiB VRAM, ~18.0s load.
+
+## `local/gemma-4-e4b`
+- Hardware audit (`bin/llama-serve`, `--kv-unified`): `128K` total ctx cleanly in GPU VRAM (~6,339 MiB VRAM, ~11.2s load).
+
+## `local/qwen3.5-9b`
+- Hardware audit (`bin/llama-serve`, `--kv-unified`): `128K` total ctx cleanly in GPU VRAM (~8,381 MiB VRAM, ~8.2s load).
+
+## `local/gemma-4-12b`
+- Hardware audit (`bin/llama-serve`, `--kv-unified`): `128K` total ctx cleanly in GPU VRAM (~8,601 MiB VRAM, ~9.0s load).
+
+## `local/ministral-3-14b`
+- Hardware audit (`bin/llama-serve`, `--kv-unified`): capped at `64K` total ctx (~10,691 MiB VRAM, ~3.5 GiB RAM, ~5.0s load). Raising to `96K`/`128K` pushed RAM to ~5.4–7.4 GiB and slowed load to ~9–16s.
+
+## `local/devstral-small-2-24b`
+- Hardware audit (`bin/llama-serve`, `--kv-unified`): `64K` total ctx, ~10,867 MiB VRAM, ~14.2s load.

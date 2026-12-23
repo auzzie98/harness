@@ -4,16 +4,19 @@ set -euo pipefail
 export PATH="$HOME/.local/bin:$HOME/.opencode/bin:$PATH"
 
 # Modular local model registry.
-# Format: "id|label|single_launcher|parallel_launcher|single_ctx|parallel_ctx"
+# Format: "id|label|single_launcher|parallel_launcher|single_ctx|parallel_ctx|speed|reasoning|orch|review|extra_flags"
 # To add another local model, append one line here. Harness automatically
 # lists it in the startup menu and configures all agents in .opencode/agents/.
 LOCAL_MODELS=(
-  "qwen4-35b|Qwen4-35B-A3B Q4_K_M|$HOME/.local/bin/qwen-server|$HOME/.local/bin/qwen-parallel|65536|32768"
-  "gemma-4-12b|Gemma-4-12B QAT UD-Q4_K_XL|$HOME/AI/models/Gemma-4-12B-QAT-UD-Q4_K_XL/gemma-4-12B-it-qat-UD-Q4_K_XL.gguf|$HOME/AI/models/Gemma-4-12B-QAT-UD-Q4_K_XL/gemma-4-12B-it-qat-UD-Q4_K_XL.gguf|65536|32768"
-  "devstral-small-2-24b|Devstral-Small-2-24B UD-IQ3_XXS|$HOME/AI/models/Devstral-Small-2-24B-UD-IQ3_XXS/Devstral-Small-2-24B-Instruct-2512-UD-IQ3_XXS.gguf|$HOME/AI/models/Devstral-Small-2-24B-UD-IQ3_XXS/Devstral-Small-2-24B-Instruct-2512-UD-IQ3_XXS.gguf|65536|32768"
-  "qwen3.8-27b-iq3|Qwen3.8-27B UD-IQ3_XXS|$HOME/AI/models/Qwen3.8-27B-UD-IQ3_XXS/Qwen3.8-27B-UD-IQ3_XXS.gguf|$HOME/AI/models/Qwen3.8-27B-UD-IQ3_XXS/Qwen3.8-27B-UD-IQ3_XXS.gguf|65536|32768"
-  "qwen3.8-27b-q4|Qwen3.8-27B UD-Q4_K_M|$HOME/AI/models/Qwen3.8-27B-UD-Q4_K_M/Qwen3.8-27B-UD-Q4_K_M.gguf|$HOME/AI/models/Qwen3.8-27B-UD-Q4_K_M/Qwen3.8-27B-UD-Q4_K_M.gguf|65536|32768"
-  "muse-glimmer-1.5-30b|Muse-Glimmer-1.5-30B INT4-Q4_K|$HOME/AI/models/Muse-Glimmer-1.5-30B-INT4-Q4_K/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf|$HOME/AI/models/Muse-Glimmer-1.5-30B-INT4-Q4_K/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf|65536|32768"
+  "gemma-4-e4b|Gemma-4-E4B Q6|$HOME/AI/models/Gemma-4-E4B-UD-Q6_K_XL/gemma-4-E4B-it-UD-Q6_K_XL.gguf|$HOME/AI/models/Gemma-4-E4B-UD-Q6_K_XL/gemma-4-E4B-it-UD-Q6_K_XL.gguf|131072|65536|Very Fast|Moderate|Good|Moderate|--top-p 0.95 --top-k 64 --min-p 0.0"
+  "qwen3.5-9b|Qwen3.5-9B Q4|$HOME/AI/models/Qwen3.5-9B-UD-Q4_K_XL/Qwen3.5-9B-UD-Q4_K_XL.gguf|$HOME/AI/models/Qwen3.5-9B-UD-Q4_K_XL/Qwen3.5-9B-UD-Q4_K_XL.gguf|131072|65536|Very Fast|Very Good|Good|Very Good|--top-p 0.95 --top-k 20 --min-p 0.0 --repeat-penalty 1.0"
+  "gemma-4-12b|Gemma-4-12B QAT Q4|$HOME/AI/models/Gemma-4-12B-QAT-UD-Q4_K_XL/gemma-4-12B-it-qat-UD-Q4_K_XL.gguf|$HOME/AI/models/Gemma-4-12B-QAT-UD-Q4_K_XL/gemma-4-12B-it-qat-UD-Q4_K_XL.gguf|131072|65536|Fast|Excellent|Excellent|Very Good|--top-p 0.95 --top-k 64 --min-p 0.0"
+  "ministral-3-14b|Ministral-3-14B Q4|$HOME/AI/models/Ministral-3-14B-UD-Q4_K_XL/Ministral-3-14B-Instruct-2512-UD-Q4_K_XL.gguf|$HOME/AI/models/Ministral-3-14B-UD-Q4_K_XL/Ministral-3-14B-Instruct-2512-UD-Q4_K_XL.gguf|65536|32768|Fast|Good|Excellent|Good|--top-p 0.95 --min-p 0.01 --repeat-penalty 1.0"
+  "qwen4-35b|Qwen4-35B-A3B Q4_K_M|$HOME/.local/bin/qwen-server|$HOME/.local/bin/qwen-parallel|65536|32768|Medium|Excellent|Excellent|Very Good|"
+  "devstral-small-2-24b|Devstral-Small-2-24B IQ3|$HOME/AI/models/Devstral-Small-2-24B-UD-IQ3_XXS/Devstral-Small-2-24B-Instruct-2512-UD-IQ3_XXS.gguf|$HOME/AI/models/Devstral-Small-2-24B-UD-IQ3_XXS/Devstral-Small-2-24B-Instruct-2512-UD-IQ3_XXS.gguf|65536|32768|Medium|Very Good|Good|Excellent|--top-p 0.95 --min-p 0.01 --repeat-penalty 1.0"
+  "qwen3.8-27b-iq3|Qwen3.8-27B IQ3_XXS|$HOME/AI/models/Qwen3.8-27B-UD-IQ3_XXS/Qwen3.8-27B-UD-IQ3_XXS.gguf|$HOME/AI/models/Qwen3.8-27B-UD-IQ3_XXS/Qwen3.8-27B-UD-IQ3_XXS.gguf|65536|32768|Medium|Very Good|Good|Very Good|--top-p 0.95 --top-k 20 --min-p 0.0 --repeat-penalty 1.0"
+  "muse-glimmer-1.5-30b|Muse-Glimmer-1.5-30B Q4|$HOME/AI/models/Muse-Glimmer-1.5-30B-INT4-Q4_K/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf|$HOME/AI/models/Muse-Glimmer-1.5-30B-INT4-Q4_K/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf|65536|32768|Slow|Excellent|Very Good|Excellent|--reasoning-effort high"
+  "qwen3.8-27b-q4|Qwen3.8-27B Q4_K_M|$HOME/AI/models/Qwen3.8-27B-UD-Q4_K_M/Qwen3.8-27B-UD-Q4_K_M.gguf|$HOME/AI/models/Qwen3.8-27B-UD-Q4_K_M/Qwen3.8-27B-UD-Q4_K_M.gguf|65536|32768|Slow|Excellent|Very Good|Excellent|--top-p 0.95 --top-k 20 --min-p 0.0 --repeat-penalty 1.0"
 )
 
 WORKSPACE="/home/auzzie98/Desktop/Agent Harness/qwen-team"
@@ -36,6 +39,7 @@ ACTIVE_SINGLE=""
 ACTIVE_PARALLEL=""
 ACTIVE_SINGLE_CTX=""
 ACTIVE_PAR_CTX=""
+ACTIVE_EXTRA_FLAGS=""
 CLI_LOCAL_MODEL=""
 
 CLOUD_CODER_API_KEY=""
@@ -95,9 +99,9 @@ save_env_vars() {
 
 resolve_local_model() {
   local target="$1"
-  local entry id label single parallel single_ctx parallel_ctx
+  local entry id label single parallel single_ctx parallel_ctx speed reasoning orch review extra_flags
   for entry in "${LOCAL_MODELS[@]}"; do
-    IFS='|' read -r id label single parallel single_ctx parallel_ctx <<<"$entry"
+    IFS='|' read -r id label single parallel single_ctx parallel_ctx speed reasoning orch review extra_flags <<<"$entry"
     if [[ "$id" == "$target" ]]; then
       ACTIVE_ID="$id"
       ACTIVE_LABEL="$label"
@@ -105,13 +109,14 @@ resolve_local_model() {
       ACTIVE_PARALLEL="$parallel"
       ACTIVE_SINGLE_CTX="$single_ctx"
       ACTIVE_PAR_CTX="$parallel_ctx"
+      ACTIVE_EXTRA_FLAGS="$extra_flags"
       return 0
     fi
   done
   echo "ERROR: Unknown local model id: $target" >&2
   echo "Available local models:" >&2
   for entry in "${LOCAL_MODELS[@]}"; do
-    IFS='|' read -r id label _ _ _ _ <<<"$entry"
+    IFS='|' read -r id label _ <<<"$entry"
     echo "  - $id ($label)" >&2
   done
   return 1
@@ -225,13 +230,17 @@ ensure_local_server() {
       exit 1
     fi
     local ctx_total
+    local -a extra_args=()
     if (( slots == 1 )); then
       ctx_total="$ACTIVE_SINGLE_CTX"
     else
       ctx_total=$((ACTIVE_PAR_CTX * slots))
     fi
+    if [[ -n "$ACTIVE_EXTRA_FLAGS" ]]; then
+      read -ra extra_args <<<"$ACTIVE_EXTRA_FLAGS"
+    fi
     echo "Starting local model server ($ACTIVE_LABEL, ctx $ctx_total, slots $slots) via $LLAMA_SERVE ..."
-    "$LLAMA_SERVE" "$launcher" "$ACTIVE_ID" "$ctx_total" "$slots" >"$SERVER_LOG" 2>&1 &
+    "$LLAMA_SERVE" "$launcher" "$ACTIVE_ID" "$ctx_total" "$slots" "${extra_args[@]}" >"$SERVER_LOG" 2>&1 &
     SERVER_PID=$!
     echo "Server log: $SERVER_LOG (PID $SERVER_PID)"
   else
@@ -429,7 +438,7 @@ change_local_model() {
   echo ""
   echo "Available local models:"
   for entry in "${LOCAL_MODELS[@]}"; do
-    IFS='|' read -r id label _ _ _ _ <<<"$entry"
+    IFS='|' read -r id label _ <<<"$entry"
     echo "  $i) $id — $label"
     i=$((i + 1))
   done
@@ -438,7 +447,7 @@ change_local_model() {
     echo "Invalid selection. No change made."
     return 0
   fi
-  IFS='|' read -r selected_id _ _ _ _ _ <<<"${LOCAL_MODELS[$((choice - 1))]}"
+  IFS='|' read -r selected_id _ <<<"${LOCAL_MODELS[$((choice - 1))]}"
   load_env_vars
   LOCAL_MODEL_ID="$selected_id"
   CLOUD_CODER_BASE_URL="${CLOUD_CODER_BASE_URL:-$DEFAULT_BASE_URL}"
@@ -515,25 +524,38 @@ print_banner() {
 EOF
 }
 
+format_ctx() {
+  local ctx="$1"
+  if (( ctx % 1024 == 0 )); then
+    printf "%dK" $((ctx / 1024))
+  else
+    printf "%s" "$ctx"
+  fi
+}
+
 main_menu() {
   local count="${#LOCAL_MODELS[@]}"
   local settings_opt=$((count + 1))
   local quit_opt=$((count + 2))
-  local choice i entry id label selected_id rc
+  local choice i entry id label single parallel single_ctx parallel_ctx speed reasoning orch review extra_flags selected_id ctx_label rc
 
   while true; do
     print_banner
     echo ""
     echo "Select a local model:"
     echo ""
+    printf "  %-3s %-26s %-10s %-10s %-10s %-11s %s\n" "#" "Model" "Speed" "Reasoning" "Orch" "Code Review" "Ctx"
+    printf "  -----------------------------------------------------------------------------------\n"
     i=1
     for entry in "${LOCAL_MODELS[@]}"; do
-      IFS='|' read -r id label _ _ _ _ <<<"$entry"
-      echo "  $i) $label ($id)"
+      IFS='|' read -r id label single parallel single_ctx parallel_ctx speed reasoning orch review extra_flags <<<"$entry"
+      ctx_label="$(format_ctx "$single_ctx")"
+      printf "  %2d) %-26s %-10s %-10s %-10s %-11s %s\n" "$i" "$label" "$speed" "$reasoning" "$orch" "$review" "$ctx_label"
       i=$((i + 1))
     done
-    echo "  $settings_opt) Settings (API key, Base URL, default local model)"
-    echo "  $quit_opt) Quit"
+    echo ""
+    printf "  %2d) Settings (API key, Base URL, default local model)\n" "$settings_opt"
+    printf "  %2d) Quit\n" "$quit_opt"
     read -rp "Choose [1-$quit_opt]: " choice
 
     if [[ ! "$choice" =~ ^[0-9]+$ ]]; then
@@ -541,7 +563,7 @@ main_menu() {
       continue
     fi
     if (( choice >= 1 && choice <= count )); then
-      IFS='|' read -r selected_id _ _ _ _ _ <<<"${LOCAL_MODELS[$((choice - 1))]}"
+      IFS='|' read -r selected_id _ <<<"${LOCAL_MODELS[$((choice - 1))]}"
       resolve_local_model "$selected_id"
       rc=0
       harness_menu || rc=$?

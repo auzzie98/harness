@@ -76,17 +76,20 @@ All 5 roles enforce **deny-all-first (`* -> deny`) + explicit whitelists** (with
   - API coder mode (`Gemma-4-31B-IT` + local team): `harness gemma`
   - Settings (API key, Base URL, default local model — saved atomically with `chmod 600` in `~/.config/opencode/cloud-coder.env`): `harness settings`
   - Override local model for one run: `harness --local-model <id> [local|api|gemma]`
-- **Installed local models (all verified at 65,536 total context / 2 slots × 32,768 tokens via `bin/llama-serve` or `qwen-parallel`):**
-  - `qwen4-35b` — `Qwen4-35B-A3B Q4_K_M` (default; `qwen-server` / `qwen-parallel`, ~10.3 GiB VRAM)
-  - `gemma-4-12b` — `Gemma-4-12B QAT UD-Q4_K_XL` (6.26 GiB GGUF, ~7.9 GiB VRAM, ~14s load)
-  - `devstral-small-2-24b` — `Devstral-Small-2-24B UD-IQ3_XXS` (8.76 GiB GGUF, ~10.4 GiB VRAM, ~16s load)
-  - `qwen3.8-27b-iq3` — `Qwen3.8-27B UD-IQ3_XXS` (10.18 GiB GGUF, ~10.5 GiB VRAM, ~23s load)
-  - `qwen3.8-27b-q4` — `Qwen3.8-27B UD-Q4_K_M` (15.43 GiB GGUF, ~10.4 GiB VRAM + partial RAM offload, ~25s load)
-  - `muse-glimmer-1.5-30b` — `Muse-Glimmer-1.5-30B INT4-Q4_K` (14.61 GiB GGUF, ~10.6 GiB VRAM + partial RAM offload, ~27s load)
-- **Adding future local models:** Append one `id|label|single_launcher|parallel_launcher|single_ctx|parallel_ctx` entry to `LOCAL_MODELS` at the top of `bin/harness` (either launcher scripts or `.gguf` paths, which automatically use `bin/llama-serve`). Harness automatically lists it in the startup menu and configures every agent in `.opencode/agents/*.md` for it.
+- **Installed local models (managed models run via `bin/llama-serve` with `--kv-unified --slot-prompt-similarity 0.5` and per-family sampling flags; `qwen4-35b` keeps `qwen-server` / `qwen-parallel`):**
+  - `gemma-4-e4b` — `Gemma-4-E4B Q6` (6.95 GiB, `128K` ctx, ~6.2 GiB VRAM, ~11s load; `--top-p 0.95 --top-k 64 --min-p 0.0`)
+  - `qwen3.5-9b` — `Qwen3.5-9B Q4` (5.56 GiB, `128K` ctx, ~8.2 GiB VRAM, ~8s load; `--top-p 0.95 --top-k 20 --min-p 0.0 --repeat-penalty 1.0`)
+  - `gemma-4-12b` — `Gemma-4-12B QAT Q4` (6.26 GiB, `128K` ctx, ~8.4 GiB VRAM, ~9s load; `--top-p 0.95 --top-k 64 --min-p 0.0`)
+  - `ministral-3-14b` — `Ministral-3-14B Q4` (7.79 GiB, `64K` ctx, ~10.4 GiB VRAM, ~5s load; `--top-p 0.95 --min-p 0.01 --repeat-penalty 1.0`; capped at 64K to avoid RAM spill)
+  - `qwen4-35b` — `Qwen4-35B-A3B Q4_K_M` (default; `qwen-server` / `qwen-parallel`, `64K` ctx, ~10.3 GiB VRAM)
+  - `devstral-small-2-24b` — `Devstral-Small-2-24B IQ3` (8.76 GiB, `64K` ctx, ~10.6 GiB VRAM, ~14s load; `--top-p 0.95 --min-p 0.01 --repeat-penalty 1.0`)
+  - `qwen3.8-27b-iq3` — `Qwen3.8-27B IQ3_XXS` (10.18 GiB, `64K` ctx, ~10.6 GiB VRAM, ~18s load; `--top-p 0.95 --top-k 20 --min-p 0.0 --repeat-penalty 1.0`)
+  - `muse-glimmer-1.5-30b` — `Muse-Glimmer-1.5-30B Q4` (14.61 GiB, `64K` ctx, ~10.5 GiB VRAM + partial RAM offload, ~27s load; `--reasoning-effort high`)
+  - `qwen3.8-27b-q4` — `Qwen3.8-27B Q4_K_M` (15.43 GiB, `64K` ctx, ~10.6 GiB VRAM + partial RAM offload, ~26s load; `--top-p 0.95 --top-k 20 --min-p 0.0 --repeat-penalty 1.0`)
+- **Adding future local models:** Append one `id|label|single_launcher|parallel_launcher|single_ctx|parallel_ctx|speed|reasoning|orch|review|extra_flags` entry to `LOCAL_MODELS` at the top of `bin/harness` (either launcher scripts or `.gguf` paths, which automatically use `bin/llama-serve`). Harness automatically displays it in the menu table and configures every agent in `.opencode/agents/*.md` for it.
 - **Session trace & memory (`bin/session-trace`, `brain/`):** Read-only stdlib Python reader over `~/.local/share/opencode/opencode.db` used by `prompter` to audit past prompts, `[THINKING]`, tool calls/errors, and child subagents tagged by `provider/model`:
   - List recent sessions (optionally filtered by model): `bin/session-trace list [--limit N] [--model <substr>] [--all]`
-  - Inspect full trace: `bin/session-trace show <session_id|latest> [--no-children] [--max-tool-chars 1500]`
+  - Inspect full trace: `bin/session-trace show <session_id|latest> [--no-children] [--max-tool-chars 300] [--full-reads]` (completed `read` bodies are summarized by default to prevent 32K compaction)
   - Durable notes: `brain/index.md`, `brain/gotchas.md`, and `brain/models.md` (observed per-model behavior).
 - **Manual two-terminal option (still available):**
   - Terminal 1: `~/.local/bin/qwen-parallel` (2 slots × 32K) or `~/.local/bin/qwen-server` (1 slot × 64K)

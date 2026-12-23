@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if (( $# != 4 )); then
-    echo "Usage: $(basename "$0") <model_path> <alias> <ctx_total> <slots>" >&2
+if (( $# < 4 )); then
+    echo "Usage: $(basename "$0") <model_path> <alias> <ctx_total> <slots> [extra_llama_args...]" >&2
     exit 1
 fi
 
@@ -10,6 +10,7 @@ MODEL="$1"
 ALIAS="$2"
 CTX_TOTAL="$3"
 SLOTS="$4"
+shift 4
 
 if [[ ! "$CTX_TOTAL" =~ ^[1-9][0-9]*$ ]]; then
     echo "ERROR: ctx_total must be a positive integer (got: '$CTX_TOTAL')." >&2
@@ -44,9 +45,12 @@ echo "============================================"
 echo " Alias:       $ALIAS"
 echo " File:        $(basename "$MODEL")"
 echo " Context:     ${CTX_TOTAL} total (${SLOTS} slot(s) x ${CTX_PER_SLOT} tokens/slot)"
-echo " KV Cache:    Q8_0"
+echo " KV Cache:    Q8_0 (unified, prompt-similarity 0.5)"
 echo " GPU:         CUDA / Automatic fitting"
 echo " CPU Threads: 8"
+if (( $# > 0 )); then
+    echo " Extra Flags: $*"
+fi
 echo " Web UI:      http://127.0.0.1:8080"
 echo " API:         http://127.0.0.1:8080/v1"
 echo "============================================"
@@ -62,10 +66,13 @@ exec "$LLAMA_DIR/llama-server" \
     --batch-size 512 \
     --ubatch-size 256 \
     --parallel "$SLOTS" \
+    --kv-unified \
+    --slot-prompt-similarity 0.5 \
     --flash-attn on \
     --cache-type-k q8_0 \
     --cache-type-v q8_0 \
     --fit on \
     --fit-target 1024 \
     --jinja \
-    --mcp-servers-config /home/auzzie98/AI/mcp/servers.json
+    --mcp-servers-config /home/auzzie98/AI/mcp/servers.json \
+    "$@"
