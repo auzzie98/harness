@@ -21,6 +21,7 @@ Keyed by exact `provider/model` ID from `bin/session-trace`. Only record behavio
 
 ## `local/gemma-4-e4b`
 - Hardware audit (`bin/llama-serve`, `--kv-unified`): `128K` total ctx cleanly in GPU VRAM (~6,339 MiB VRAM, ~11.2s load).
+- Session `ses_d5b750bebffe6CuVypEO6twOxz`: ran `session-trace show latest` and `session-trace list` literally even when given an explicit Session ID (`ses_d5bbc8c6fffe4V2fwsjlH9xFp1`). Mitigated via explicit ID-first lookup order in `prompter.md` and `--reasoning-budget 2048` in `bin/harness_setup.py`.
 
 ## `local/qwen3.5-9b`
 - Hardware audit (`bin/llama-serve`, `--kv-unified`): `128K` total ctx cleanly in GPU VRAM (~8,381 MiB VRAM, ~8.2s load).
@@ -28,6 +29,8 @@ Keyed by exact `provider/model` ID from `bin/session-trace`. Only record behavio
 
 ## `local/gemma-4-12b`
 - Hardware audit (`bin/llama-serve`, `--kv-unified`): `128K` total ctx cleanly in GPU VRAM (~8,601 MiB VRAM, ~9.0s load).
+- Session `ses_d5bbc8c6fffe4V2fwsjlH9xFp1` (`pip`): entered 8,192-token thinking loops (`finish: 'length'`, 5× in Subagent 3 until `output-limit`, 1× in Subagent 5) when brief line numbers/premises contradicted code; showed confirmation bias under leading prompts (force-fitted downstream `arbiter.py` checks onto `router.py` without checking event direction); skipped `glob("scripts/*")` and grepped with `.py` suffixes on dead-code checks, missing 14/23 scripts and stem imports/launchers. Mitigated via `--reasoning-budget 2048` in `bin/harness_setup.py` and anti-loop/hypothesis-framing rules in `reviewer.md` and `chief-of-staff.md`.
+- Session `ses_d5b7808e8ffeeFfC2m7h9h0gkN` (`pip`): typed `session_trace` (underscore) instead of `session-trace` (hyphen), triggering `Permission denied: shell` on every attempt. Mitigated via explicit hyphen rule and retry hint in `prompter.md`.
 
 ## `local/ministral-3-14b`
 - Hardware audit (`bin/llama-serve`, `--kv-unified`): capped at `64K` total ctx (~10,691 MiB VRAM, ~3.5 GiB RAM, ~5.0s load). Raising to `96K`/`128K` pushed RAM to ~5.4–7.4 GiB and slowed load to ~9–16s.

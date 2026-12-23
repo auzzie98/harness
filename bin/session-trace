@@ -121,14 +121,82 @@ def collect_descendants(conn, parent_id):
     return out
 
 
+def get_assistant_agents(conn, session_id):
+    rows = conn.execute(
+        """
+        SELECT data
+        FROM session_message
+        WHERE session_id = ? AND type = 'assistant'
+        ORDER BY seq ASC
+        """,
+        (session_id,),
+    ).fetchall()
+    seen = []
+    for row in rows:
+        mdata = parse_json(row["data"])
+        agent = (mdata.get("agent") or "").strip() if isinstance(mdata, dict) else ""
+        if agent and agent not in seen:
+            seen.append(agent)
+    return seen
+
+
+def is_pure_prompter(conn, row, children):
+    if children or (row["agent"] or "") != "prompter":
+        return False
+    agents = get_assistant_agents(conn, row["id"])
+    return not any(a != "prompter" for a in agents)
+
+
+def display_agent(conn, row, children):
+    if (row["agent"] or "") == "prompter" and not is_pure_prompter(conn, row, children):
+        agents = get_assistant_agents(conn, row["id"])
+        if agents:
+            return "+".join(agents)
+    return row["agent"] or "?"
+
+
+def total_tokens(row, children):
+    total = (row["tokens_input"] or 0) + (row["tokens_output"] or 0)
+    for child in children:
+        total += (child["tokens_input"] or 0) + (child["tokens_output"] or 0)
+    return total
+
+
+def fmt_tokens(n):
+    if n >= 10000:
+        return f"{round(n / 1000)}k"
+    if n >= 1000:
+        return f"{n / 1000:.1f}k"
+    return str(n)
+
+
+def project_name(directory):
+    return os.path.basename((directory or "").rstrip("/\\")) or directory or "?"
+
+
+def print_session_table(conn, items):
+    print("| Session ID | Updated | Project | Agent | Model | Tokens | Children | Title |")
+    print("| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |")
+    for row, parent_model, children in items:
+        if children:
+            parts = [f"{c['agent'] or '?'}:{format_model(c['model'])}" for c in children]
+            child_str = f"{len(children)} ({', '.join(parts)})"
+        else:
+            child_str = "0"
+        title = (row["title"] or "(untitled)").replace("|", "\\|").replace("\n", " ")
+        print(
+            f"| `{row['id']}` | {fmt_ts(row['time_updated'])} | {project_name(row['directory'])} "
+            f"| {display_agent(conn, row, children)} | `{parent_model}` | {fmt_tokens(total_tokens(row, children))} "
+            f"| {child_str} | {title} |"
+        )
+
+
 def cmd_list(conn, args):
     clauses = ["parent_id IS NULL"]
     params = []
-    target_dir = os.path.realpath(args.dir)
     if not args.all:
         clauses.append("directory = ?")
-        params.append(target_dir)
-        clauses.append("COALESCE(agent, '') != 'prompter'")
+        params.append(os.path.realpath(args.dir or DEFAULT_DIR))
 
     where = " AND ".join(clauses)
     rows = conn.execute(
@@ -148,6 +216,8 @@ def cmd_list(conn, args):
     for row in rows:
         parent_model = format_model(row["model"])
         children = collect_descendants(conn, row["id"])
+        if not args.all and is_pure_prompter(conn, row, children):
+            continue
         child_models = [format_model(c["model"]) for c in children]
         if needle:
             if needle not in parent_model.lower() and not any(needle in cm.lower() for cm in child_models):
@@ -157,27 +227,103 @@ def cmd_list(conn, args):
             break
 
     if not matched:
+        print("No matching sessions found. Try 'session-trace list --all' or 'session-trace search <keywords>'.")
+        return
+
+    print_session_table(conn, matched)
+
+
+def cmd_search(conn, args):
+    raw_query = " ".join(args.query).lower().strip()
+    raw_tokens = re.findall(r"[a-z0-9_.-]+", raw_query)
+    seen = []
+    for tok in raw_tokens:
+        if tok not in seen:
+            seen.append(tok)
+    tokens = [tok for tok in seen if len(tok) > 1]
+    if not tokens:
+        tokens = seen
+    if not tokens:
+        print("No search keywords provided.")
+        return
+
+    clauses = ["parent_id IS NULL"]
+    params = []
+    if args.dir is not None:
+        clauses.append("directory = ?")
+        params.append(os.path.realpath(args.dir))
+
+    where = " AND ".join(clauses)
+    rows = conn.execute(
+        f"""
+        SELECT id, parent_id, directory, title, agent, model,
+               tokens_input, tokens_output, tokens_reasoning,
+               time_created, time_updated
+        FROM session_v2
+        WHERE {where}
+        ORDER BY time_updated DESC
+        """,
+        params,
+    ).fetchall()
+
+    user_texts = {}
+    for urow in conn.execute("SELECT session_id, data FROM session_message WHERE type = 'user'"):
+        mdata = parse_json(urow["data"])
+        text = (mdata.get("text") or "") if isinstance(mdata, dict) else ""
+        if text:
+            sid = urow["session_id"]
+            if sid in user_texts:
+                user_texts[sid] += " " + text.lower()
+            else:
+                user_texts[sid] = text.lower()
+
+    needle = (args.model or "").strip().lower()
+    scored = []
+    for row in rows:
+        children = collect_descendants(conn, row["id"])
+        if not args.all and is_pure_prompter(conn, row, children):
+            continue
+        parent_model = format_model(row["model"])
+        child_models = [format_model(c["model"]) for c in children]
+        if needle:
+            if needle not in parent_model.lower() and not any(needle in cm.lower() for cm in child_models):
+                continue
+
+        agent_str = display_agent(conn, row, children)
+        child_titles = " ".join(c["title"] or "" for c in children)
+        child_models_str = " ".join(child_models)
+        meta_text = " ".join(
+            [
+                row["id"] or "",
+                row["directory"] or "",
+                row["title"] or "",
+                parent_model,
+                agent_str,
+                child_titles,
+                child_models_str,
+            ]
+        ).lower()
+        user_text = user_texts.get(row["id"], "")
+
+        any_hits = sum(1 for tok in tokens if tok in meta_text or tok in user_text)
+        if any_hits == 0:
+            continue
+        meta_hits = sum(1 for tok in tokens if tok in meta_text)
+        phrase_hit = 1 if (len(tokens) > 1 and raw_query in (meta_text + " " + user_text)) else 0
+        scored.append(((phrase_hit, any_hits, meta_hits, row["time_updated"] or 0), (row, parent_model, children)))
+
+    if not scored:
         print("No matching sessions found.")
         return
 
-    print("| Session ID | Updated | Agent | Model | Children | Title |")
-    print("| :--- | :--- | :--- | :--- | :--- | :--- |")
-    for row, parent_model, children in matched:
-        if children:
-            parts = [f"{c['agent'] or '?'}:{format_model(c['model'])}" for c in children]
-            child_str = f"{len(children)} ({', '.join(parts)})"
-        else:
-            child_str = "0"
-        title = (row["title"] or "(untitled)").replace("|", "\\|").replace("\n", " ")
-        print(
-            f"| `{row['id']}` | {fmt_ts(row['time_updated'])} | {row['agent'] or '?'} "
-            f"| `{parent_model}` | {child_str} | {title} |"
-        )
+    scored.sort(key=lambda item: item[0], reverse=True)
+    matched = [item[1] for item in scored[: args.limit]]
+    print_session_table(conn, matched)
 
 
 def resolve_session(conn, target, target_dir):
     if target == "latest":
-        row = conn.execute(
+        rows = conn.execute(
             """
             SELECT id, parent_id, directory, title, agent, model,
                    tokens_input, tokens_output, tokens_reasoning,
@@ -185,15 +331,17 @@ def resolve_session(conn, target, target_dir):
             FROM session_v2
             WHERE parent_id IS NULL
               AND directory = ?
-              AND COALESCE(agent, '') != 'prompter'
             ORDER BY time_updated DESC
-            LIMIT 1
             """,
             (target_dir,),
-        ).fetchone()
-        if not row:
-            raise SystemExit(f"ERROR: No non-prompter top-level session found for {target_dir}")
-        return row
+        ).fetchall()
+        for row in rows:
+            if not is_pure_prompter(conn, row, collect_descendants(conn, row["id"])):
+                return row
+        raise SystemExit(
+            f"ERROR: No non-prompter top-level session found for {target_dir}. "
+            "Try 'session-trace list --all' or 'session-trace search <keywords>'."
+        )
 
     exact = conn.execute(
         """
@@ -347,10 +495,24 @@ def render_session(conn, row, max_tool_chars, full_reads=False, is_child=False):
 
 
 def cmd_show(conn, args):
-    root = resolve_session(conn, args.session, os.path.realpath(args.dir))
+    target_dir = os.path.realpath(args.dir or DEFAULT_DIR)
+    root = resolve_session(conn, args.session, target_dir)
     render_session(conn, root, args.max_tool_chars, full_reads=args.full_reads, is_child=False)
-    if not args.no_children:
-        for child in collect_descendants(conn, root["id"]):
+    children = collect_descendants(conn, root["id"])
+    if args.no_children:
+        if children:
+            print("\n## Child Subagent Sessions (omitted — run `session-trace show <id>` to inspect)")
+            print("| Subagent ID | Agent | Model | Tokens | Title |")
+            print("| :--- | :--- | :--- | :--- | :--- |")
+            for child in children:
+                ctok = (child["tokens_input"] or 0) + (child["tokens_output"] or 0)
+                ctitle = (child["title"] or "(untitled)").replace("|", "\\|").replace("\n", " ")
+                print(
+                    f"| `{child['id']}` | {child['agent'] or '?'} | `{format_model(child['model'])}` "
+                    f"| {fmt_tokens(ctok)} | {ctitle} |"
+                )
+    else:
+        for child in children:
             render_session(conn, child, args.max_tool_chars, full_reads=args.full_reads, is_child=True)
 
 
@@ -360,13 +522,27 @@ def main():
         description="Read-only OpenCode session trace viewer (prompts, thinking, tools, models).",
     )
     parser.add_argument("--db", default=DEFAULT_DB, help="Path to opencode.db")
-    parser.add_argument("--dir", default=DEFAULT_DIR, help="Project directory to filter (default: current directory)")
+    parser.add_argument(
+        "--dir",
+        default=None,
+        help="Project directory to filter (default: current directory for list/latest; all directories for search)",
+    )
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p_list = sub.add_parser("list", help="List recent top-level sessions")
     p_list.add_argument("--limit", type=int, default=15, help="Max sessions to show (default: 15)")
     p_list.add_argument("--model", default="", help="Filter by model substring (parent or child)")
-    p_list.add_argument("--all", action="store_true", help="Include other directories and prompter sessions")
+    p_list.add_argument("--all", action="store_true", help="Include other directories and pure prompter sessions")
+
+    p_search = sub.add_parser("search", help="Search sessions across projects by keywords")
+    p_search.add_argument(
+        "query",
+        nargs="+",
+        help="Keywords to match against titles, project names, models, and user prompts",
+    )
+    p_search.add_argument("--limit", type=int, default=15, help="Max sessions to show (default: 15)")
+    p_search.add_argument("--model", default="", help="Filter by model substring (parent or child)")
+    p_search.add_argument("--all", action="store_true", help="Include pure prompter sessions")
 
     p_show = sub.add_parser("show", help="Show full trace for a session or 'latest'")
     p_show.add_argument("session", help="Session ID, unique prefix, or 'latest'")
@@ -388,6 +564,8 @@ def main():
     try:
         if args.cmd == "list":
             cmd_list(conn, args)
+        elif args.cmd == "search":
+            cmd_search(conn, args)
         elif args.cmd == "show":
             cmd_show(conn, args)
     except BrokenPipeError:

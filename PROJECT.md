@@ -85,9 +85,10 @@ All 5 roles enforce **deny-all-first (`* -> deny`) + explicit whitelists** (with
 - **Additional auto-detected local models (shown automatically when already installed locally):**
   - `ministral-3-14b`, `qwen4-35b` (`qwen-server` / `qwen-parallel`), `devstral-small-2-24b`, `qwen3.8-27b-iq3`, `muse-glimmer-1.5-30b`, `qwen3.8-27b-q4`
 - **Adding future local models:** Append one entry to `LOCAL_MODELS` in `bin/harness_setup.py`. Harness automatically detects it when installed (and offers Hugging Face download when `starter: True` with `hf_repo`/`hf_file`) and configures every agent in `.opencode/agents/*.md` for it.
-- **Session trace & memory (`bin/session-trace`, `brain/`):** Read-only stdlib Python reader over `~/.local/share/opencode/opencode.db` used by `prompter` to audit past prompts, `[THINKING]`, tool calls/errors, and child subagents tagged by `provider/model` (filters to the active project directory by default via `--dir`):
+- **Session trace & memory (`bin/session-trace`, `brain/`):** Read-only stdlib Python reader over `~/.local/share/opencode/opencode.db` used by `prompter` to audit past prompts, `[THINKING]`, tool calls/errors, and child subagents tagged by `provider/model` (`list` and `show latest` filter to `--dir`/cwd by default; `search` scans all directories by default):
   - List recent sessions (optionally filtered by model): `session-trace list [--dir <path>] [--limit N] [--model <substr>] [--all]`
-  - Inspect full trace: `session-trace show <session_id|latest> [--dir <path>] [--no-children] [--max-tool-chars 300] [--full-reads]` (completed `read` bodies are summarized by default to prevent 32K compaction)
+  - Search sessions across projects by keywords (titles, project names, models, user prompts): `session-trace search <keywords...> [--dir <path>] [--limit N] [--model <substr>] [--all]`
+  - Inspect full trace: `session-trace show <session_id|latest> [--dir <path>] [--no-children] [--max-tool-chars 300] [--full-reads]` (completed `read` bodies are summarized by default to prevent 32K compaction; `--no-children` prints a child subagent summary table)
   - Durable notes: `brain/index.md`, `brain/gotchas.md`, and `brain/models.md` (observed per-model behavior).
 - **Manual two-terminal option (still available):**
   - Terminal 1: `~/.local/bin/qwen-parallel` (2 slots × 32K) or `~/.local/bin/qwen-server` (1 slot × 64K)
