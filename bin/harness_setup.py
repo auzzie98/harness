@@ -9,16 +9,25 @@ from __future__ import annotations
 import json
 import os
 import platform
+import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
 from pathlib import Path
 from typing import Callable, Optional
+
+_SCRIPT_DIR = Path(__file__).resolve().parent
+if str(_SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPT_DIR))
+
+import harness_hw as hhw  # noqa: E402
 
 IS_WINDOWS = os.name == "nt"
 IS_MACOS = sys.platform == "darwin"
@@ -29,10 +38,238 @@ MIN_DOWNLOAD_GGUF_BYTES = 50 * 1024 * 1024
 DOWNLOAD_CHUNK_BYTES = 1024 * 1024
 USER_AGENT = "harness-installer/1.0"
 
-# Unified local model registry (order preserved from legacy bin/harness).
-# The 3 lightest Qwen & Gemma models have starter=True and include verified
-# Hugging Face GGUF sources for direct beta download.
+DEFAULT_QUANT_PREFS = [
+    "UD-Q4_K_XL",
+    "MXFP4",
+    "Q4_K_M",
+    "IQ4_XS",
+    "Q4_K_S",
+    "Q4_0",
+    "Q5_K_M",
+    "Q6_K",
+]
+
+TIER_LABELS = {
+    "1-Tiny": "Tiny (1B–2B)",
+    "2-Small": "Small (3B–4B)",
+    "3-Medium": "Medium (7B–8B)",
+    "4-Mid": "Mid (9B–16B)",
+    "5-Large": "Large (20B–35B)",
+}
+
+# Unified local model catalog (all 9 existing model IDs and rel_paths preserved).
+# Every model includes verified Hugging Face GGUF source info for on-demand download.
 LOCAL_MODELS: list[dict] = [
+    # --- Tier 1: Tiny (1B–2B) ---
+    {
+        "id": "llama-3.2-1b",
+        "label": "Llama-3.2-1B Instruct",
+        "kind": "gguf",
+        "rel_path": "Llama-3.2-1B-Instruct-Q4_K_M/Llama-3.2-1B-Instruct-Q4_K_M.gguf",
+        "single_launcher": None,
+        "parallel_launcher": None,
+        "single_ctx": 65536,
+        "parallel_ctx": 32768,
+        "params_b": 1.2,
+        "active_b": 1.2,
+        "tier": "1-Tiny",
+        "role": "Quick rewrites, extraction, routing",
+        "speed": "Fastest",
+        "reasoning": "Basic",
+        "orch": "Basic",
+        "review": "Basic",
+        "extra_flags": ["--top-p", "0.9", "--repeat-penalty", "1.05"],
+        "starter": False,
+        "hf_repo": "unsloth/Llama-3.2-1B-Instruct-GGUF",
+        "hf_fallback_repos": ["bartowski/Llama-3.2-1B-Instruct-GGUF"],
+        "hf_file": "Llama-3.2-1B-Instruct-Q4_K_M.gguf",
+        "size_gib": 0.81,
+        "vram_hint": "~1.3 GiB",
+        "starter_blurb": "Tiny 1B · ultra-fast on CPU laptops · extraction & routing",
+    },
+    {
+        "id": "lfm2-1.2b",
+        "label": "LFM2-1.2B Q4",
+        "kind": "gguf",
+        "rel_path": "LFM2-1.2B-Q4_K_M/LFM2-1.2B-Q4_K_M.gguf",
+        "single_launcher": None,
+        "parallel_launcher": None,
+        "single_ctx": 32768,
+        "parallel_ctx": 16384,
+        "params_b": 1.2,
+        "active_b": 1.2,
+        "tier": "1-Tiny",
+        "role": "Ultra-fast local edge & routing",
+        "speed": "Fastest",
+        "reasoning": "Basic",
+        "orch": "Basic",
+        "review": "Basic",
+        "extra_flags": ["--top-p", "0.9", "--repeat-penalty", "1.05"],
+        "starter": False,
+        "hf_repo": "unsloth/LFM2-1.2B-GGUF",
+        "hf_fallback_repos": [],
+        "hf_file": "LFM2-1.2B-Q4_K_M.gguf",
+        "size_gib": 0.75,
+        "vram_hint": "~1.2 GiB",
+        "starter_blurb": "Compact Liquid AI hybrid · smallest footprint in catalog",
+    },
+    {
+        "id": "qwen3-1.7b",
+        "label": "Qwen3-1.7B Q4",
+        "kind": "gguf",
+        "rel_path": "Qwen3-1.7B-UD-Q4_K_XL/Qwen3-1.7B-UD-Q4_K_XL.gguf",
+        "single_launcher": None,
+        "parallel_launcher": None,
+        "single_ctx": 65536,
+        "parallel_ctx": 32768,
+        "params_b": 1.7,
+        "active_b": 1.7,
+        "tier": "1-Tiny",
+        "role": "Fast drafts, rewrites, simple code",
+        "speed": "Fastest",
+        "reasoning": "Moderate",
+        "orch": "Basic",
+        "review": "Basic",
+        "extra_flags": ["--top-p", "0.95", "--top-k", "20", "--min-p", "0.0"],
+        "starter": False,
+        "hf_repo": "unsloth/Qwen3-1.7B-GGUF",
+        "hf_fallback_repos": ["bartowski/Qwen_Qwen3-1.7B-GGUF"],
+        "hf_file": "Qwen3-1.7B-UD-Q4_K_XL.gguf",
+        "size_gib": 1.15,
+        "vram_hint": "~1.8 GiB",
+        "starter_blurb": "Snappy tiny Qwen3 · strong for its size on CPU laptops",
+    },
+    {
+        "id": "aion-1.0-instruct",
+        "label": "Aion-1.0-Instruct (2.3B)",
+        "kind": "gguf",
+        "rel_path": "Aion-1.0-Instruct-2.3B-Q4_K_M/Aion-1.0-Instruct-2.3B-Q4_K_M.gguf",
+        "single_launcher": None,
+        "parallel_launcher": None,
+        "single_ctx": 32768,
+        "parallel_ctx": 16384,
+        "params_b": 2.3,
+        "active_b": 2.3,
+        "tier": "1-Tiny",
+        "role": "Fast edge assistant (note: 2.3B)",
+        "speed": "Fastest",
+        "reasoning": "Basic",
+        "orch": "Basic",
+        "review": "Basic",
+        "extra_flags": ["--top-p", "0.95", "--min-p", "0.01"],
+        "starter": False,
+        "hf_repo": "AtomicChat/Aion-1.0-Instruct-2.3B-GGUF",
+        "hf_fallback_repos": ["mradermacher/Aion-1.0-Instruct-2.3B-GGUF"],
+        "hf_file": "Aion-1.0-Instruct-2.3B-Q4_K_M.gguf",
+        "size_gib": 1.60,
+        "vram_hint": "~2.2 GiB",
+        "starter_blurb": "Microsoft Aion-1.0-Instruct (2.3B release) · compact edge model",
+    },
+    # --- Tier 2: Small (3B–4B) ---
+    {
+        "id": "qwen2.5-coder-3b",
+        "label": "Qwen2.5-Coder-3B Q4",
+        "kind": "gguf",
+        "rel_path": "Qwen2.5-Coder-3B-Instruct-Q4_K_M/Qwen2.5-Coder-3B-Instruct-Q4_K_M.gguf",
+        "single_launcher": None,
+        "parallel_launcher": None,
+        "single_ctx": 32768,
+        "parallel_ctx": 16384,
+        "params_b": 3.1,
+        "active_b": 3.1,
+        "tier": "2-Small",
+        "role": "Small scripts, autocomplete, edits",
+        "speed": "Fast",
+        "reasoning": "Moderate",
+        "orch": "Moderate",
+        "review": "Moderate",
+        "extra_flags": ["--top-p", "0.95", "--min-p", "0.01"],
+        "starter": False,
+        "hf_repo": "bartowski/Qwen2.5-Coder-3B-Instruct-GGUF",
+        "hf_fallback_repos": ["Qwen/Qwen2.5-Coder-3B-Instruct-GGUF"],
+        "hf_file": "Qwen2.5-Coder-3B-Instruct-Q4_K_M.gguf",
+        "size_gib": 1.93,
+        "vram_hint": "~2.9 GiB",
+        "starter_blurb": "Compact coder · great balance for CPU-only / 4 GB GPU laptops",
+    },
+    {
+        "id": "gemma-4-e2b",
+        "label": "Gemma-4-E2B Q4",
+        "kind": "gguf",
+        "rel_path": "Gemma-4-E2B-UD-Q4_K_XL/gemma-4-E2B-it-UD-Q4_K_XL.gguf",
+        "single_launcher": None,
+        "parallel_launcher": None,
+        "single_ctx": 65536,
+        "parallel_ctx": 32768,
+        "params_b": 2.3,
+        "active_b": 2.3,
+        "tier": "2-Small",
+        "role": "Daily chat, lightweight tasks",
+        "speed": "Fast",
+        "reasoning": "Moderate",
+        "orch": "Moderate",
+        "review": "Moderate",
+        "extra_flags": ["--top-p", "0.95", "--top-k", "64", "--min-p", "0.0", "--reasoning-budget", "1024"],
+        "starter": False,
+        "hf_repo": "unsloth/gemma-4-E2B-it-GGUF",
+        "hf_fallback_repos": ["bartowski/google_gemma-4-E2B-it-GGUF"],
+        "hf_file": "gemma-4-E2B-it-UD-Q4_K_XL.gguf",
+        "size_gib": 3.10,
+        "vram_hint": "~4.0 GiB",
+        "starter_blurb": "Compact Gemma 4 · fast daily driver on small GPUs / CPU",
+    },
+    {
+        "id": "phi-4-mini",
+        "label": "Phi-4-Mini (3.8B) Q4",
+        "kind": "gguf",
+        "rel_path": "Phi-4-mini-instruct-Q4_K_M/Phi-4-mini-instruct-Q4_K_M.gguf",
+        "single_launcher": None,
+        "parallel_launcher": None,
+        "single_ctx": 65536,
+        "parallel_ctx": 32768,
+        "params_b": 3.8,
+        "active_b": 3.8,
+        "tier": "2-Small",
+        "role": "Compact reasoning & code helper",
+        "speed": "Fast",
+        "reasoning": "Good",
+        "orch": "Moderate",
+        "review": "Moderate",
+        "extra_flags": ["--top-p", "0.95", "--min-p", "0.01"],
+        "starter": False,
+        "hf_repo": "unsloth/Phi-4-mini-instruct-GGUF",
+        "hf_fallback_repos": ["bartowski/microsoft_Phi-4-mini-instruct-GGUF"],
+        "hf_file": "Phi-4-mini-instruct-Q4_K_M.gguf",
+        "size_gib": 2.49,
+        "vram_hint": "~3.5 GiB",
+        "starter_blurb": "Microsoft 3.8B · sharp logic in a tiny 2.5 GiB download",
+    },
+    {
+        "id": "qwen3-4b",
+        "label": "Qwen3-4B Q4",
+        "kind": "gguf",
+        "rel_path": "Qwen3-4B-UD-Q4_K_XL/Qwen3-4B-UD-Q4_K_XL.gguf",
+        "single_launcher": None,
+        "parallel_launcher": None,
+        "single_ctx": 65536,
+        "parallel_ctx": 32768,
+        "params_b": 4.0,
+        "active_b": 4.0,
+        "tier": "2-Small",
+        "role": "Daily chat, small scripts, balanced",
+        "speed": "Fast",
+        "reasoning": "Good",
+        "orch": "Good",
+        "review": "Moderate",
+        "extra_flags": ["--top-p", "0.95", "--top-k", "20", "--min-p", "0.0"],
+        "starter": True,
+        "hf_repo": "unsloth/Qwen3-4B-GGUF",
+        "hf_fallback_repos": ["bartowski/Qwen_Qwen3-4B-GGUF"],
+        "hf_file": "Qwen3-4B-UD-Q4_K_XL.gguf",
+        "size_gib": 2.50,
+        "vram_hint": "~3.6 GiB",
+        "starter_blurb": "Top laptop starter · 2.5 GiB · best speed/quality on CPU & 4 GB GPUs",
+    },
     {
         "id": "gemma-4-e4b",
         "label": "Gemma-4-E4B Q6",
@@ -42,6 +279,10 @@ LOCAL_MODELS: list[dict] = [
         "parallel_launcher": None,
         "single_ctx": 131072,
         "parallel_ctx": 65536,
+        "params_b": 4.5,
+        "active_b": 4.5,
+        "tier": "2-Small",
+        "role": "Fast daily chat & 128K context",
         "speed": "Very Fast",
         "reasoning": "Moderate",
         "orch": "Good",
@@ -49,11 +290,172 @@ LOCAL_MODELS: list[dict] = [
         "extra_flags": ["--top-p", "0.95", "--top-k", "64", "--min-p", "0.0", "--reasoning-budget", "2048"],
         "starter": True,
         "hf_repo": "unsloth/gemma-4-E4B-it-GGUF",
+        "hf_fallback_repos": ["bartowski/google_gemma-4-E4B-it-GGUF"],
         "hf_file": "gemma-4-E4B-it-UD-Q6_K_XL.gguf",
         "size_gib": 6.95,
         "vram_hint": "~6.2 GiB VRAM",
         "starter_blurb": "Lightest Gemma · 128K ctx · fastest on laptops / 8 GB GPUs",
     },
+    # --- Tier 3: Medium (7B–8B) ---
+    {
+        "id": "qwen2.5-coder-7b",
+        "label": "Qwen2.5-Coder-7B Q4",
+        "kind": "gguf",
+        "rel_path": "Qwen2.5-Coder-7B-Instruct-Q4_K_M/Qwen2.5-Coder-7B-Instruct-Q4_K_M.gguf",
+        "single_launcher": None,
+        "parallel_launcher": None,
+        "single_ctx": 65536,
+        "parallel_ctx": 32768,
+        "params_b": 7.6,
+        "active_b": 7.6,
+        "tier": "3-Medium",
+        "role": "Refactoring, coding, debugging",
+        "speed": "Fast",
+        "reasoning": "Good",
+        "orch": "Good",
+        "review": "Good",
+        "extra_flags": ["--top-p", "0.95", "--min-p", "0.01"],
+        "starter": False,
+        "hf_repo": "bartowski/Qwen2.5-Coder-7B-Instruct-GGUF",
+        "hf_fallback_repos": [],
+        "hf_file": "Qwen2.5-Coder-7B-Instruct-Q4_K_M.gguf",
+        "size_gib": 4.68,
+        "vram_hint": "~6.0 GiB",
+        "starter_blurb": "Strong 7B coder · sweet spot for 6–8 GB GPUs",
+    },
+    {
+        "id": "deepseek-r1-qwen-7b",
+        "label": "DeepSeek-R1-Qwen-7B Q4",
+        "kind": "gguf",
+        "rel_path": "DeepSeek-R1-Distill-Qwen-7B-Q4_K_M/DeepSeek-R1-Distill-Qwen-7B-Q4_K_M.gguf",
+        "single_launcher": None,
+        "parallel_launcher": None,
+        "single_ctx": 65536,
+        "parallel_ctx": 32768,
+        "params_b": 7.6,
+        "active_b": 7.6,
+        "tier": "3-Medium",
+        "role": "Step-by-step reasoning & math",
+        "speed": "Fast",
+        "reasoning": "Very Good",
+        "orch": "No Tools",
+        "review": "Good",
+        "tools": False,
+        "extra_flags": ["--top-p", "0.95", "--min-p", "0.0"],
+        "starter": False,
+        "hf_repo": "unsloth/DeepSeek-R1-Distill-Qwen-7B-GGUF",
+        "hf_fallback_repos": ["bartowski/DeepSeek-R1-Distill-Qwen-7B-GGUF"],
+        "hf_file": "DeepSeek-R1-Distill-Qwen-7B-Q4_K_M.gguf",
+        "size_gib": 4.68,
+        "vram_hint": "~6.0 GiB",
+        "starter_blurb": "Compact R1 reasoning distill · strong chain-of-thought",
+    },
+    {
+        "id": "deepseek-r1-0528-qwen3-8b",
+        "label": "DeepSeek-R1-0528-Qwen3-8B",
+        "kind": "gguf",
+        "rel_path": "DeepSeek-R1-0528-Qwen3-8B-UD-Q4_K_XL/DeepSeek-R1-0528-Qwen3-8B-UD-Q4_K_XL.gguf",
+        "single_launcher": None,
+        "parallel_launcher": None,
+        "single_ctx": 131072,
+        "parallel_ctx": 65536,
+        "params_b": 8.2,
+        "active_b": 8.2,
+        "tier": "3-Medium",
+        "role": "Fast updated R1 reasoning & long ctx",
+        "speed": "Very Fast",
+        "reasoning": "Excellent",
+        "orch": "Good",
+        "review": "Very Good",
+        "extra_flags": ["--top-p", "0.95", "--top-k", "20", "--min-p", "0.0"],
+        "starter": False,
+        "hf_repo": "unsloth/DeepSeek-R1-0528-Qwen3-8B-GGUF",
+        "hf_fallback_repos": ["bartowski/deepseek-ai_DeepSeek-R1-0528-Qwen3-8B-GGUF"],
+        "hf_file": "DeepSeek-R1-0528-Qwen3-8B-UD-Q4_K_XL.gguf",
+        "size_gib": 5.03,
+        "vram_hint": "~6.5 GiB",
+        "starter_blurb": "Updated R1-0528 Qwen3 8B · very fast with huge context headroom",
+    },
+    {
+        "id": "deepseek-r1-llama-8b",
+        "label": "DeepSeek-R1-Llama-8B Q4",
+        "kind": "gguf",
+        "rel_path": "DeepSeek-R1-Distill-Llama-8B-Q4_K_M/DeepSeek-R1-Distill-Llama-8B-Q4_K_M.gguf",
+        "single_launcher": None,
+        "parallel_launcher": None,
+        "single_ctx": 131072,
+        "parallel_ctx": 65536,
+        "params_b": 8.0,
+        "active_b": 8.0,
+        "tier": "3-Medium",
+        "role": "Fast R1 reasoning & big context",
+        "speed": "Very Fast",
+        "reasoning": "Very Good",
+        "orch": "No Tools",
+        "review": "Good",
+        "tools": False,
+        "extra_flags": ["--top-p", "0.95", "--min-p", "0.0"],
+        "starter": False,
+        "hf_repo": "unsloth/DeepSeek-R1-Distill-Llama-8B-GGUF",
+        "hf_fallback_repos": ["bartowski/DeepSeek-R1-Distill-Llama-8B-GGUF"],
+        "hf_file": "DeepSeek-R1-Distill-Llama-8B-Q4_K_M.gguf",
+        "size_gib": 4.92,
+        "vram_hint": "~6.4 GiB",
+        "starter_blurb": "Llama-3.1 8B R1 distill · fast & roomy for long context",
+    },
+    {
+        "id": "llama-3.1-8b",
+        "label": "Llama-3.1-8B Instruct",
+        "kind": "gguf",
+        "rel_path": "Meta-Llama-3.1-8B-Instruct-Q4_K_M/Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf",
+        "single_launcher": None,
+        "parallel_launcher": None,
+        "single_ctx": 65536,
+        "parallel_ctx": 32768,
+        "params_b": 8.0,
+        "active_b": 8.0,
+        "tier": "3-Medium",
+        "role": "General instruct, local RAG, chat",
+        "speed": "Fast",
+        "reasoning": "Good",
+        "orch": "Good",
+        "review": "Good",
+        "extra_flags": ["--top-p", "0.9", "--repeat-penalty", "1.05"],
+        "starter": False,
+        "hf_repo": "bartowski/Meta-Llama-3.1-8B-Instruct-GGUF",
+        "hf_fallback_repos": [],
+        "hf_file": "Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf",
+        "size_gib": 4.92,
+        "vram_hint": "~6.4 GiB",
+        "starter_blurb": "Reliable 8B workhorse · solid general assistant",
+    },
+    {
+        "id": "qwen3-8b",
+        "label": "Qwen3-8B Q4",
+        "kind": "gguf",
+        "rel_path": "Qwen3-8B-UD-Q4_K_XL/Qwen3-8B-UD-Q4_K_XL.gguf",
+        "single_launcher": None,
+        "parallel_launcher": None,
+        "single_ctx": 65536,
+        "parallel_ctx": 32768,
+        "params_b": 8.2,
+        "active_b": 8.2,
+        "tier": "3-Medium",
+        "role": "Refactoring, reasoning, general",
+        "speed": "Fast",
+        "reasoning": "Very Good",
+        "orch": "Good",
+        "review": "Good",
+        "extra_flags": ["--top-p", "0.95", "--top-k", "20", "--min-p", "0.0"],
+        "starter": False,
+        "hf_repo": "unsloth/Qwen3-8B-GGUF",
+        "hf_fallback_repos": ["bartowski/Qwen_Qwen3-8B-GGUF"],
+        "hf_file": "Qwen3-8B-UD-Q4_K_XL.gguf",
+        "size_gib": 5.03,
+        "vram_hint": "~6.5 GiB",
+        "starter_blurb": "Strong modern 8B · balanced coding & reasoning",
+    },
+    # --- Tier 4: Mid (9B–16B) ---
     {
         "id": "qwen3.5-9b",
         "label": "Qwen3.5-9B Q4",
@@ -63,6 +465,10 @@ LOCAL_MODELS: list[dict] = [
         "parallel_launcher": None,
         "single_ctx": 131072,
         "parallel_ctx": 65536,
+        "params_b": 9.0,
+        "active_b": 9.0,
+        "tier": "4-Mid",
+        "role": "Strong coding, review, 128K ctx",
         "speed": "Very Fast",
         "reasoning": "Very Good",
         "orch": "Good",
@@ -70,10 +476,63 @@ LOCAL_MODELS: list[dict] = [
         "extra_flags": ["--top-p", "0.95", "--top-k", "20", "--min-p", "0.0", "--repeat-penalty", "1.0"],
         "starter": True,
         "hf_repo": "unsloth/Qwen3.5-9B-GGUF",
+        "hf_fallback_repos": [],
         "hf_file": "Qwen3.5-9B-UD-Q4_K_XL.gguf",
         "size_gib": 5.56,
         "vram_hint": "~8.2 GiB VRAM",
-        "starter_blurb": "Lightest Qwen · smallest download · strong code & reasoning",
+        "starter_blurb": "Lightest Qwen3.5 · small download · strong code & reasoning",
+    },
+    {
+        "id": "ornith-1.5-9b",
+        "label": "Ornith-1.5-9B Q4",
+        "kind": "gguf",
+        "rel_path": "Ornith-1.5-9B-Q4_K_M/Ornith-1.5-9B-Q4_K_M.gguf",
+        "single_launcher": None,
+        "parallel_launcher": None,
+        "single_ctx": 65536,
+        "parallel_ctx": 32768,
+        "params_b": 9.0,
+        "active_b": 9.0,
+        "tier": "4-Mid",
+        "role": "General instruct & coding drafts",
+        "speed": "Fast",
+        "reasoning": "Very Good",
+        "orch": "Good",
+        "review": "Good",
+        "extra_flags": ["--top-p", "0.95", "--min-p", "0.01"],
+        "starter": False,
+        "hf_repo": "ornith-ai/Ornith-1.5-9B-GGUF",
+        "hf_fallback_repos": ["ornith-ai/Ornith-1.0-9B-GGUF", "AtomicChat/Ornith-9B-GGUF"],
+        "hf_file": "Ornith-1.5-9B-Q4_K_M.gguf",
+        "size_gib": 5.60,
+        "vram_hint": "~7.2 GiB",
+        "starter_blurb": "Ornith 1.5 9B · strong mid-size reasoning & chat",
+    },
+    {
+        "id": "mimo-v2.6-9b",
+        "label": "MiMo-V2.6-9B Q4",
+        "kind": "gguf",
+        "rel_path": "MiMo-V2.6-Distill-Qwen-9B-Q4_K_M/MiMo-V2.6-Distill-Qwen-9B-Q4_K_M.gguf",
+        "single_launcher": None,
+        "parallel_launcher": None,
+        "single_ctx": 65536,
+        "parallel_ctx": 32768,
+        "params_b": 9.0,
+        "active_b": 9.0,
+        "tier": "4-Mid",
+        "role": "Distilled reasoning & coding",
+        "speed": "Fast",
+        "reasoning": "Very Good",
+        "orch": "Good",
+        "review": "Good",
+        "extra_flags": ["--top-p", "0.95", "--min-p", "0.0"],
+        "starter": False,
+        "hf_repo": "ggml-org/MiMo-V2.6-Distill-Qwen-9B-GGUF",
+        "hf_fallback_repos": ["bartowski/MiMo-V2.6-Distill-Qwen-9B-GGUF"],
+        "hf_file": "MiMo-V2.6-Distill-Qwen-9B-Q4_K_M.gguf",
+        "size_gib": 5.60,
+        "vram_hint": "~7.2 GiB",
+        "starter_blurb": "MiMo-V2.6 9B Qwen distill · compact reasoning model",
     },
     {
         "id": "gemma-4-12b",
@@ -84,6 +543,10 @@ LOCAL_MODELS: list[dict] = [
         "parallel_launcher": None,
         "single_ctx": 131072,
         "parallel_ctx": 65536,
+        "params_b": 12.0,
+        "active_b": 12.0,
+        "tier": "4-Mid",
+        "role": "Best all-around 12B coordinator",
         "speed": "Fast",
         "reasoning": "Excellent",
         "orch": "Excellent",
@@ -91,10 +554,64 @@ LOCAL_MODELS: list[dict] = [
         "extra_flags": ["--top-p", "0.95", "--top-k", "64", "--min-p", "0.0", "--reasoning-budget", "2048"],
         "starter": True,
         "hf_repo": "unsloth/gemma-4-12B-it-qat-GGUF",
+        "hf_fallback_repos": [],
         "hf_file": "gemma-4-12B-it-qat-UD-Q4_K_XL.gguf",
         "size_gib": 6.26,
         "vram_hint": "~8.4 GiB VRAM",
         "starter_blurb": "Recommended starter · 128K ctx · best all-around quality",
+    },
+    {
+        "id": "gemma-3-12b",
+        "label": "Gemma-3-12B Q4",
+        "kind": "gguf",
+        "rel_path": "Gemma-3-12B-UD-Q4_K_XL/gemma-3-12b-it-UD-Q4_K_XL.gguf",
+        "single_launcher": None,
+        "parallel_launcher": None,
+        "single_ctx": 65536,
+        "parallel_ctx": 32768,
+        "params_b": 12.2,
+        "active_b": 12.2,
+        "tier": "4-Mid",
+        "role": "Strong general drafting & review",
+        "speed": "Fast",
+        "reasoning": "Very Good",
+        "orch": "No Tools",
+        "review": "Very Good",
+        "tools": False,
+        "extra_flags": ["--top-p", "0.95", "--top-k", "64", "--min-p", "0.0"],
+        "starter": False,
+        "hf_repo": "unsloth/gemma-3-12b-it-GGUF",
+        "hf_fallback_repos": ["bartowski/google_gemma-3-12b-it-GGUF"],
+        "hf_file": "gemma-3-12b-it-UD-Q4_K_XL.gguf",
+        "size_gib": 7.30,
+        "vram_hint": "~9.2 GiB",
+        "starter_blurb": "Gemma 3 12B instruct · proven solid mid-size model",
+    },
+    {
+        "id": "mistral-nemo-12b",
+        "label": "Mistral-Nemo-12B Q4",
+        "kind": "gguf",
+        "rel_path": "Mistral-Nemo-Instruct-2407-Q4_K_M/Mistral-Nemo-Instruct-2407-Q4_K_M.gguf",
+        "single_launcher": None,
+        "parallel_launcher": None,
+        "single_ctx": 65536,
+        "parallel_ctx": 32768,
+        "params_b": 12.2,
+        "active_b": 12.2,
+        "tier": "4-Mid",
+        "role": "Reliable instruction following",
+        "speed": "Fast",
+        "reasoning": "Good",
+        "orch": "Good",
+        "review": "Good",
+        "extra_flags": ["--top-p", "0.95", "--min-p", "0.01"],
+        "starter": False,
+        "hf_repo": "bartowski/Mistral-Nemo-Instruct-2407-GGUF",
+        "hf_fallback_repos": [],
+        "hf_file": "Mistral-Nemo-Instruct-2407-Q4_K_M.gguf",
+        "size_gib": 7.48,
+        "vram_hint": "~9.3 GiB",
+        "starter_blurb": "Mistral Nemo 12B · clean tool-use & long context",
     },
     {
         "id": "ministral-3-14b",
@@ -105,38 +622,209 @@ LOCAL_MODELS: list[dict] = [
         "parallel_launcher": None,
         "single_ctx": 65536,
         "parallel_ctx": 32768,
+        "params_b": 13.9,
+        "active_b": 13.9,
+        "tier": "4-Mid",
+        "role": "Fast orchestration & tool calls",
         "speed": "Fast",
         "reasoning": "Good",
         "orch": "Excellent",
         "review": "Good",
         "extra_flags": ["--top-p", "0.95", "--min-p", "0.01", "--repeat-penalty", "1.0"],
         "starter": False,
-        "hf_repo": None,
-        "hf_file": None,
+        "hf_repo": "unsloth/Ministral-3-14B-Instruct-2512-GGUF",
+        "hf_fallback_repos": [],
+        "hf_file": "Ministral-3-14B-Instruct-2512-UD-Q4_K_XL.gguf",
         "size_gib": 7.79,
         "vram_hint": "~10.4 GiB VRAM",
-        "starter_blurb": "",
+        "starter_blurb": "Mistral 14B edge model · strong tool-calling",
     },
     {
-        "id": "qwen4-35b",
-        "label": "Qwen4-35B-A3B Q4_K_M",
-        "kind": "launcher",
-        "rel_path": None,
-        "single_launcher": "~/.local/bin/qwen-server",
-        "parallel_launcher": "~/.local/bin/qwen-parallel",
+        "id": "qwen2.5-coder-14b",
+        "label": "Qwen2.5-Coder-14B Q4",
+        "kind": "gguf",
+        "rel_path": "Qwen2.5-Coder-14B-Instruct-Q4_K_M/Qwen2.5-Coder-14B-Instruct-Q4_K_M.gguf",
+        "single_launcher": None,
+        "parallel_launcher": None,
         "single_ctx": 65536,
         "parallel_ctx": 32768,
-        "speed": "Medium",
-        "reasoning": "Excellent",
-        "orch": "Excellent",
+        "params_b": 14.8,
+        "active_b": 14.8,
+        "tier": "4-Mid",
+        "role": "Dedicated coding & refactoring",
+        "speed": "Fast",
+        "reasoning": "Very Good",
+        "orch": "Good",
         "review": "Very Good",
-        "extra_flags": [],
+        "extra_flags": ["--top-p", "0.95", "--min-p", "0.01"],
         "starter": False,
-        "hf_repo": None,
-        "hf_file": None,
-        "size_gib": None,
-        "vram_hint": "~10.3 GiB VRAM",
-        "starter_blurb": "",
+        "hf_repo": "bartowski/Qwen2.5-Coder-14B-Instruct-GGUF",
+        "hf_fallback_repos": [],
+        "hf_file": "Qwen2.5-Coder-14B-Instruct-Q4_K_M.gguf",
+        "size_gib": 8.99,
+        "vram_hint": "~10.9 GiB",
+        "starter_blurb": "Classic 14B coding specialist · great on 12 GB GPUs",
+    },
+    {
+        "id": "qwen3-14b",
+        "label": "Qwen3-14B Q4",
+        "kind": "gguf",
+        "rel_path": "Qwen3-14B-UD-Q4_K_XL/Qwen3-14B-UD-Q4_K_XL.gguf",
+        "single_launcher": None,
+        "parallel_launcher": None,
+        "single_ctx": 65536,
+        "parallel_ctx": 32768,
+        "params_b": 14.8,
+        "active_b": 14.8,
+        "tier": "4-Mid",
+        "role": "All-around coding, planning, review",
+        "speed": "Fast",
+        "reasoning": "Excellent",
+        "orch": "Very Good",
+        "review": "Very Good",
+        "extra_flags": ["--top-p", "0.95", "--top-k", "20", "--min-p", "0.0"],
+        "starter": False,
+        "hf_repo": "unsloth/Qwen3-14B-GGUF",
+        "hf_fallback_repos": ["bartowski/Qwen_Qwen3-14B-GGUF"],
+        "hf_file": "Qwen3-14B-UD-Q4_K_XL.gguf",
+        "size_gib": 9.00,
+        "vram_hint": "~10.9 GiB",
+        "starter_blurb": "Strong dense 14B · top fit on 12 GB VRAM GPUs",
+    },
+    {
+        "id": "phi-4-14b",
+        "label": "Phi-4 (14B) Q4",
+        "kind": "gguf",
+        "rel_path": "phi-4-Q4_K_M/phi-4-Q4_K_M.gguf",
+        "single_launcher": None,
+        "parallel_launcher": None,
+        "single_ctx": 32768,
+        "parallel_ctx": 16384,
+        "params_b": 14.7,
+        "active_b": 14.7,
+        "tier": "4-Mid",
+        "role": "STEM reasoning & concise answers",
+        "speed": "Fast",
+        "reasoning": "Excellent",
+        "orch": "No Tools",
+        "review": "Very Good",
+        "tools": False,
+        "extra_flags": ["--top-p", "0.95", "--min-p", "0.01"],
+        "starter": False,
+        "hf_repo": "unsloth/phi-4-GGUF",
+        "hf_fallback_repos": ["bartowski/phi-4-GGUF"],
+        "hf_file": "phi-4-Q4_K_M.gguf",
+        "size_gib": 9.05,
+        "vram_hint": "~11.0 GiB",
+        "starter_blurb": "Microsoft Phi-4 14B · strong math & reasoning quality",
+    },
+    {
+        "id": "deepseek-r1-qwen-14b",
+        "label": "DeepSeek-R1-Qwen-14B Q4",
+        "kind": "gguf",
+        "rel_path": "DeepSeek-R1-Distill-Qwen-14B-Q4_K_M/DeepSeek-R1-Distill-Qwen-14B-Q4_K_M.gguf",
+        "single_launcher": None,
+        "parallel_launcher": None,
+        "single_ctx": 65536,
+        "parallel_ctx": 32768,
+        "params_b": 14.8,
+        "active_b": 14.8,
+        "tier": "4-Mid",
+        "role": "Deep reasoning & complex debugging",
+        "speed": "Fast",
+        "reasoning": "Excellent",
+        "orch": "No Tools",
+        "review": "Very Good",
+        "tools": False,
+        "extra_flags": ["--top-p", "0.95", "--min-p", "0.0"],
+        "starter": False,
+        "hf_repo": "unsloth/DeepSeek-R1-Distill-Qwen-14B-GGUF",
+        "hf_fallback_repos": ["bartowski/DeepSeek-R1-Distill-Qwen-14B-GGUF"],
+        "hf_file": "DeepSeek-R1-Distill-Qwen-14B-Q4_K_M.gguf",
+        "size_gib": 8.99,
+        "vram_hint": "~10.9 GiB",
+        "starter_blurb": "R1 14B reasoning distill · sharp debugging & logic",
+    },
+    {
+        "id": "deepseek-coder-v2-lite",
+        "label": "DeepSeek-Coder-V2-Lite",
+        "kind": "gguf",
+        "rel_path": "DeepSeek-Coder-V2-Lite-Instruct-Q4_K_M/DeepSeek-Coder-V2-Lite-Instruct-Q4_K_M.gguf",
+        "single_launcher": None,
+        "parallel_launcher": None,
+        "single_ctx": 65536,
+        "parallel_ctx": 32768,
+        "params_b": 15.7,
+        "active_b": 2.4,
+        "tier": "4-Mid",
+        "role": "Fast MoE coder (2.4B active)",
+        "speed": "Very Fast",
+        "reasoning": "Good",
+        "orch": "No Tools",
+        "review": "Good",
+        "tools": False,
+        "extra_flags": ["--top-p", "0.95", "--min-p", "0.01"],
+        "starter": False,
+        "hf_repo": "bartowski/DeepSeek-Coder-V2-Lite-Instruct-GGUF",
+        "hf_fallback_repos": [],
+        "hf_file": "DeepSeek-Coder-V2-Lite-Instruct-Q4_K_M.gguf",
+        "size_gib": 10.36,
+        "vram_hint": "~12.0 GiB",
+        "starter_blurb": "MoE 16B (2.4B active) · very fast decode when loaded",
+    },
+    # --- Tier 5: Large (20B–35B) ---
+    {
+        "id": "gpt-oss-20b",
+        "label": "gpt-oss-20b (MXFP4)",
+        "kind": "gguf",
+        "rel_path": "gpt-oss-20b-MXFP4/gpt-oss-20b-MXFP4.gguf",
+        "single_launcher": None,
+        "parallel_launcher": None,
+        "single_ctx": 65536,
+        "parallel_ctx": 32768,
+        "params_b": 21.0,
+        "active_b": 3.6,
+        "tier": "5-Large",
+        "role": "Fast MoE reasoning & coding",
+        "speed": "Fast",
+        "reasoning": "Excellent",
+        "orch": "Very Good",
+        "review": "Very Good",
+        "extra_flags": ["--top-p", "1.0", "--min-p", "0.0"],
+        "starter": False,
+        "hf_repo": "unsloth/gpt-oss-20b-GGUF",
+        "hf_fallback_repos": ["bartowski/openai_gpt-oss-20b-GGUF"],
+        "hf_file": "gpt-oss-20b-MXFP4.gguf",
+        "quant_prefs": ["MXFP4", "Q4_K_M", "UD-Q4_K_XL"],
+        "size_gib": 11.60,
+        "vram_hint": "~13.5 GiB",
+        "starter_blurb": "OpenAI open-weight 21B MoE (3.6B active) · native MXFP4",
+    },
+    {
+        "id": "codestral-22b",
+        "label": "Codestral-22B Q4",
+        "kind": "gguf",
+        "rel_path": "Codestral-22B-v0.1-Q4_K_M/Codestral-22B-v0.1-Q4_K_M.gguf",
+        "single_launcher": None,
+        "parallel_launcher": None,
+        "single_ctx": 32768,
+        "parallel_ctx": 16384,
+        "params_b": 22.2,
+        "active_b": 22.2,
+        "tier": "5-Large",
+        "role": "Dedicated code generation & edits",
+        "speed": "Medium",
+        "reasoning": "Very Good",
+        "orch": "Good",
+        "review": "Very Good",
+        "extra_flags": ["--top-p", "0.95", "--min-p", "0.01"],
+        "starter": False,
+        "hf_repo": "bartowski/Codestral-22B-v0.1-GGUF",
+        "hf_fallback_repos": [],
+        "hf_file": "Codestral-22B-v0.1-Q4_K_M.gguf",
+        "size_gib": 13.30,
+        "vram_hint": "~15.5 GiB",
+        "starter_blurb": "Mistral Codestral 22B · strong multi-language coding",
     },
     {
         "id": "devstral-small-2-24b",
@@ -147,17 +835,101 @@ LOCAL_MODELS: list[dict] = [
         "parallel_launcher": None,
         "single_ctx": 65536,
         "parallel_ctx": 32768,
+        "params_b": 24.0,
+        "active_b": 24.0,
+        "tier": "5-Large",
+        "role": "Code review & agentic engineering",
         "speed": "Medium",
         "reasoning": "Very Good",
         "orch": "Good",
         "review": "Excellent",
         "extra_flags": ["--top-p", "0.95", "--min-p", "0.01", "--repeat-penalty", "1.0"],
         "starter": False,
-        "hf_repo": None,
-        "hf_file": None,
+        "hf_repo": "unsloth/Devstral-Small-2-24B-Instruct-2512-GGUF",
+        "hf_fallback_repos": ["bartowski/mistralai_Devstral-Small-2-24B-Instruct-2512-GGUF"],
+        "hf_file": "Devstral-Small-2-24B-Instruct-2512-UD-IQ3_XXS.gguf",
+        "quant_prefs": ["UD-IQ3_XXS", "IQ3_XXS", "Q4_K_M"],
         "size_gib": 8.76,
         "vram_hint": "~10.6 GiB VRAM",
-        "starter_blurb": "",
+        "starter_blurb": "Agentic coding specialist · compressed IQ3 fits 12 GB GPUs",
+    },
+    {
+        "id": "mistral-small-3.1-24b",
+        "label": "Mistral-Small-3.1-24B Q4",
+        "kind": "gguf",
+        "rel_path": "Mistral-Small-3.1-24B-Instruct-2503-Q4_K_M/mistralai_Mistral-Small-3.1-24B-Instruct-2503-Q4_K_M.gguf",
+        "single_launcher": None,
+        "parallel_launcher": None,
+        "single_ctx": 65536,
+        "parallel_ctx": 32768,
+        "params_b": 24.0,
+        "active_b": 24.0,
+        "tier": "5-Large",
+        "role": "General instruct, synthesis, review",
+        "speed": "Slow",
+        "reasoning": "Very Good",
+        "orch": "Very Good",
+        "review": "Very Good",
+        "extra_flags": ["--top-p", "0.95", "--min-p", "0.01"],
+        "starter": False,
+        "hf_repo": "bartowski/mistralai_Mistral-Small-3.1-24B-Instruct-2503-GGUF",
+        "hf_fallback_repos": [],
+        "hf_file": "mistralai_Mistral-Small-3.1-24B-Instruct-2503-Q4_K_M.gguf",
+        "size_gib": 14.34,
+        "vram_hint": "~16.5 GiB",
+        "starter_blurb": "Dense 24B workhorse · best on 16–24 GB GPUs",
+    },
+    {
+        "id": "gemma-4-26b-a4b",
+        "label": "Gemma-4-26B-A4B QAT Q4",
+        "kind": "gguf",
+        "rel_path": "Gemma-4-26B-A4B-QAT-UD-Q4_K_XL/gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf",
+        "single_launcher": None,
+        "parallel_launcher": None,
+        "single_ctx": 65536,
+        "parallel_ctx": 32768,
+        "params_b": 26.0,
+        "active_b": 4.0,
+        "tier": "5-Large",
+        "role": "Fast MoE powerhouse (4B active)",
+        "speed": "Fast",
+        "reasoning": "Excellent",
+        "orch": "Excellent",
+        "review": "Very Good",
+        "extra_flags": ["--top-p", "0.95", "--top-k", "64", "--min-p", "0.0", "--reasoning-budget", "2048"],
+        "starter": False,
+        "hf_repo": "unsloth/gemma-4-26B-A4B-it-qat-GGUF",
+        "hf_fallback_repos": ["unsloth/gemma-4-26B-A4B-it-GGUF"],
+        "hf_file": "gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf",
+        "size_gib": 15.80,
+        "vram_hint": "~18 GiB (or GPU+RAM)",
+        "starter_blurb": "Gemma 4 MoE (4B active) · very fast per-token decode",
+    },
+    {
+        "id": "inkling-2-mini",
+        "label": "Inkling-2-Mini (26B-A5B)",
+        "kind": "gguf",
+        "rel_path": "Inkling-2-Mini-UD-Q4_K_XL/Inkling-2-Mini-UD-Q4_K_XL.gguf",
+        "single_launcher": None,
+        "parallel_launcher": None,
+        "single_ctx": 65536,
+        "parallel_ctx": 32768,
+        "params_b": 26.0,
+        "active_b": 5.0,
+        "tier": "5-Large",
+        "role": "Reasoning & coding MoE (5B active)",
+        "speed": "Fast",
+        "reasoning": "Excellent",
+        "orch": "Very Good",
+        "review": "Very Good",
+        "extra_flags": ["--top-p", "0.95", "--min-p", "0.0"],
+        "starter": False,
+        "hf_repo": "unsloth/Inkling-2-Mini-GGUF",
+        "hf_fallback_repos": ["ggml-org/Inkling-2-Mini-GGUF"],
+        "hf_file": "Inkling-2-Mini-UD-Q4_K_XL.gguf",
+        "size_gib": 15.50,
+        "vram_hint": "~18 GiB (or GPU+RAM)",
+        "starter_blurb": "26B MoE (5B active) · strong reasoning & fast generation",
     },
     {
         "id": "qwen3.8-27b-iq3",
@@ -168,38 +940,23 @@ LOCAL_MODELS: list[dict] = [
         "parallel_launcher": None,
         "single_ctx": 65536,
         "parallel_ctx": 32768,
+        "params_b": 27.0,
+        "active_b": 27.0,
+        "tier": "5-Large",
+        "role": "Heavy coding & review (compact IQ3)",
         "speed": "Medium",
         "reasoning": "Very Good",
         "orch": "Good",
         "review": "Very Good",
         "extra_flags": ["--top-p", "0.95", "--top-k", "20", "--min-p", "0.0", "--repeat-penalty", "1.0"],
         "starter": False,
-        "hf_repo": None,
-        "hf_file": None,
+        "hf_repo": "unsloth/Qwen3.8-27B-GGUF",
+        "hf_fallback_repos": ["bartowski/Qwen3.8-27B-GGUF", "ggml-org/Qwen3.8-27B-GGUF"],
+        "hf_file": "Qwen3.8-27B-UD-IQ3_XXS.gguf",
+        "quant_prefs": ["UD-IQ3_XXS", "IQ3_XXS", "Q3_K_S"],
         "size_gib": 10.18,
         "vram_hint": "~10.6 GiB VRAM",
-        "starter_blurb": "",
-    },
-    {
-        "id": "muse-glimmer-1.5-30b",
-        "label": "Muse-Glimmer-1.5-30B Q4",
-        "kind": "gguf",
-        "rel_path": "Muse-Glimmer-1.5-30B-INT4-Q4_K/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
-        "single_launcher": None,
-        "parallel_launcher": None,
-        "single_ctx": 65536,
-        "parallel_ctx": 32768,
-        "speed": "Slow",
-        "reasoning": "Excellent",
-        "orch": "Very Good",
-        "review": "Excellent",
-        "extra_flags": ["--reasoning-effort", "high"],
-        "starter": False,
-        "hf_repo": None,
-        "hf_file": None,
-        "size_gib": 14.61,
-        "vram_hint": "~10.5 GiB VRAM + RAM",
-        "starter_blurb": "",
+        "starter_blurb": "27B squeezed into 12 GB VRAM via dynamic IQ3_XXS",
     },
     {
         "id": "qwen3.8-27b-q4",
@@ -210,19 +967,168 @@ LOCAL_MODELS: list[dict] = [
         "parallel_launcher": None,
         "single_ctx": 65536,
         "parallel_ctx": 32768,
+        "params_b": 27.0,
+        "active_b": 27.0,
+        "tier": "5-Large",
+        "role": "Flagship dense quality & review",
         "speed": "Slow",
         "reasoning": "Excellent",
         "orch": "Very Good",
         "review": "Excellent",
         "extra_flags": ["--top-p", "0.95", "--top-k", "20", "--min-p", "0.0", "--repeat-penalty", "1.0"],
         "starter": False,
-        "hf_repo": None,
-        "hf_file": None,
+        "hf_repo": "unsloth/Qwen3.8-27B-GGUF",
+        "hf_fallback_repos": ["bartowski/Qwen3.8-27B-GGUF", "ggml-org/Qwen3.8-27B-GGUF"],
+        "hf_file": "Qwen3.8-27B-UD-Q4_K_M.gguf",
+        "quant_prefs": ["UD-Q4_K_M", "Q4_K_M", "UD-Q4_K_XL"],
         "size_gib": 15.43,
         "vram_hint": "~10.6 GiB VRAM + RAM",
-        "starter_blurb": "",
+        "starter_blurb": "High-quality 27B Q4 · best on 20–24 GB VRAM or combined",
+    },
+    {
+        "id": "qwen3-coder-30b-a3b",
+        "label": "Qwen3-Coder-30B-A3B Q4",
+        "kind": "gguf",
+        "rel_path": "Qwen3-Coder-30B-A3B-Instruct-UD-Q4_K_XL/Qwen3-Coder-30B-A3B-Instruct-UD-Q4_K_XL.gguf",
+        "single_launcher": None,
+        "parallel_launcher": None,
+        "single_ctx": 65536,
+        "parallel_ctx": 32768,
+        "params_b": 30.5,
+        "active_b": 3.3,
+        "tier": "5-Large",
+        "role": "Fast MoE coder (3.3B active)",
+        "speed": "Fast",
+        "reasoning": "Excellent",
+        "orch": "Very Good",
+        "review": "Excellent",
+        "extra_flags": ["--top-p", "0.95", "--top-k", "20", "--min-p", "0.0"],
+        "starter": False,
+        "hf_repo": "unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF",
+        "hf_fallback_repos": [],
+        "hf_file": "Qwen3-Coder-30B-A3B-Instruct-UD-Q4_K_XL.gguf",
+        "size_gib": 17.70,
+        "vram_hint": "~20 GiB (or GPU+RAM)",
+        "starter_blurb": "30B coding MoE (3.3B active) · flagship local coder",
+    },
+    {
+        "id": "muse-glimmer-1.5-30b",
+        "label": "Muse-Glimmer-1.5-30B Q4",
+        "kind": "gguf",
+        "rel_path": "Muse-Glimmer-1.5-30B-INT4-Q4_K/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+        "single_launcher": None,
+        "parallel_launcher": None,
+        "single_ctx": 65536,
+        "parallel_ctx": 32768,
+        "params_b": 30.0,
+        "active_b": 30.0,
+        "tier": "5-Large",
+        "role": "Deep reasoning, planning, review",
+        "speed": "Slow",
+        "reasoning": "Excellent",
+        "orch": "Very Good",
+        "review": "Excellent",
+        "extra_flags": ["--reasoning-effort", "high"],
+        "starter": False,
+        "hf_repo": "meta-models/Muse-Glimmer-1.5-30B-GGUF",
+        "hf_fallback_repos": ["unsloth/Muse-Glimmer-30B-GGUF"],
+        "hf_file": "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+        "size_gib": 14.61,
+        "vram_hint": "~10.5 GiB VRAM + RAM",
+        "starter_blurb": "Muse Glimmer 30B · strong coordinator & reviewer",
+    },
+    {
+        "id": "gemma-4-31b",
+        "label": "Gemma-4-31B Q4",
+        "kind": "gguf",
+        "rel_path": "Gemma-4-31B-UD-Q4_K_XL/gemma-4-31B-it-UD-Q4_K_XL.gguf",
+        "single_launcher": None,
+        "parallel_launcher": None,
+        "single_ctx": 65536,
+        "parallel_ctx": 32768,
+        "params_b": 31.0,
+        "active_b": 31.0,
+        "tier": "5-Large",
+        "role": "Heavyweight general & review",
+        "speed": "Slow",
+        "reasoning": "Excellent",
+        "orch": "Excellent",
+        "review": "Excellent",
+        "extra_flags": ["--top-p", "0.95", "--top-k", "64", "--min-p", "0.0", "--reasoning-budget", "2048"],
+        "starter": False,
+        "hf_repo": "unsloth/gemma-4-31B-it-GGUF",
+        "hf_fallback_repos": ["bartowski/google_gemma-4-31B-it-GGUF"],
+        "hf_file": "gemma-4-31B-it-UD-Q4_K_XL.gguf",
+        "size_gib": 18.60,
+        "vram_hint": "~21 GiB (or GPU+RAM)",
+        "starter_blurb": "Gemma 4 31B dense · max quality for 24 GB+ GPUs",
+    },
+    {
+        "id": "deepseek-r1-qwen-32b",
+        "label": "DeepSeek-R1-Qwen-32B Q4",
+        "kind": "gguf",
+        "rel_path": "DeepSeek-R1-Distill-Qwen-32B-Q4_K_M/DeepSeek-R1-Distill-Qwen-32B-Q4_K_M.gguf",
+        "single_launcher": None,
+        "parallel_launcher": None,
+        "single_ctx": 65536,
+        "parallel_ctx": 32768,
+        "params_b": 32.8,
+        "active_b": 32.8,
+        "tier": "5-Large",
+        "role": "Heavy one-off deep reasoning (hybrid)",
+        "speed": "Slow",
+        "reasoning": "Excellent",
+        "orch": "No Tools",
+        "review": "Excellent",
+        "tools": False,
+        "extra_flags": ["--top-p", "0.95", "--min-p", "0.0"],
+        "starter": False,
+        "hf_repo": "unsloth/DeepSeek-R1-Distill-Qwen-32B-GGUF",
+        "hf_fallback_repos": ["bartowski/DeepSeek-R1-Distill-Qwen-32B-GGUF"],
+        "hf_file": "DeepSeek-R1-Distill-Qwen-32B-Q4_K_M.gguf",
+        "size_gib": 19.85,
+        "vram_hint": "~22 GiB (or GPU+RAM)",
+        "starter_blurb": "Heavyweight 32B R1 distill · hybrid GPU+RAM for tough reasoning",
+    },
+    {
+        "id": "qwen4-35b",
+        "label": "Qwen4-35B-A3B Q4_K_M",
+        "kind": "launcher",
+        "rel_path": "Qwen4-35B-A3B-UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL.gguf",
+        "single_launcher": "~/.local/bin/qwen-server",
+        "parallel_launcher": "~/.local/bin/qwen-parallel",
+        "single_ctx": 65536,
+        "parallel_ctx": 32768,
+        "params_b": 35.0,
+        "active_b": 3.0,
+        "tier": "5-Large",
+        "role": "Flagship MoE team lead (3B active)",
+        "speed": "Medium",
+        "reasoning": "Excellent",
+        "orch": "Excellent",
+        "review": "Very Good",
+        "extra_flags": [],
+        "starter": False,
+        "hf_repo": "unsloth/Qwen4-35B-A3B-GGUF",
+        "hf_fallback_repos": ["ggml-org/Qwen4-35B-A3B-GGUF", "bartowski/Qwen4-35B-A3B-GGUF"],
+        "hf_file": "Qwen4-35B-A3B-UD-Q4_K_XL.gguf",
+        "size_gib": 19.80,
+        "vram_hint": "~10.3–21 GiB",
+        "starter_blurb": "Qwen4 35B MoE (3B active) · Harness default workstation model",
     },
 ]
+
+
+def print_banner() -> None:
+    print(
+        """
+ _  _   _   ___ _  _ ___ ___ ___
+| || | /_\\ | _ \\ \\| | __/ __/ __|
+| __ |/ _ \\|   / .` | _|\\__ \\__ \\
+|_||_/_/ \\_\\_|_\\_|\\_|___|___/___/
+
+     agentic terminal platform (beta)"""
+    )
 
 
 def get_workspace(script_file: str) -> Path:
@@ -291,10 +1197,15 @@ def get_starter_models() -> list[dict]:
     return [m for m in LOCAL_MODELS if m.get("starter")]
 
 
+def is_model_downloadable(model: dict) -> bool:
+    return bool(model.get("hf_repo"))
+
+
 def model_file_path(model: dict, models_dir: Path) -> Optional[Path]:
-    if model["kind"] != "gguf" or not model.get("rel_path"):
+    rel = model.get("rel_path")
+    if not rel:
         return None
-    return Path(models_dir) / Path(model["rel_path"])
+    return Path(models_dir) / Path(rel)
 
 
 def launcher_path(raw: Optional[str]) -> Optional[Path]:
@@ -303,26 +1214,30 @@ def launcher_path(raw: Optional[str]) -> Optional[Path]:
     return Path(os.path.expanduser(raw))
 
 
+def has_launcher_installed(model: dict) -> bool:
+    if IS_WINDOWS:
+        return False
+    s_path = launcher_path(model.get("single_launcher"))
+    p_path = launcher_path(model.get("parallel_launcher"))
+    return (
+        s_path is not None
+        and p_path is not None
+        and s_path.is_file()
+        and p_path.is_file()
+        and os.access(s_path, os.X_OK)
+        and os.access(p_path, os.X_OK)
+    )
+
+
 def is_model_installed(model: dict, models_dir: Path) -> bool:
-    if model["kind"] == "gguf":
-        p = model_file_path(model, models_dir)
+    if model.get("single_launcher") and model.get("parallel_launcher") and has_launcher_installed(model):
+        return True
+    p = model_file_path(model, models_dir)
+    if p is not None:
         try:
-            return p is not None and p.is_file() and p.stat().st_size > MIN_VALID_GGUF_BYTES
+            return p.is_file() and p.stat().st_size > MIN_VALID_GGUF_BYTES
         except OSError:
             return False
-    if model["kind"] == "launcher":
-        if IS_WINDOWS:
-            return False
-        s_path = launcher_path(model.get("single_launcher"))
-        p_path = launcher_path(model.get("parallel_launcher"))
-        return (
-            s_path is not None
-            and p_path is not None
-            and s_path.is_file()
-            and p_path.is_file()
-            and os.access(s_path, os.X_OK)
-            and os.access(p_path, os.X_OK)
-        )
     return False
 
 
@@ -330,12 +1245,180 @@ def get_installed_models(models_dir: Path) -> list[dict]:
     return [m for m in LOCAL_MODELS if is_model_installed(m, models_dir)]
 
 
-def get_hf_url(model: dict) -> Optional[str]:
-    repo = model.get("hf_repo")
-    filename = model.get("hf_file")
-    if not repo or not filename:
+def resolve_model_gguf_for_bench(model: dict, models_dir: Path) -> Optional[Path]:
+    """Return a valid GGUF path for benchmarking, including from local launcher scripts."""
+    direct = model_file_path(model, models_dir)
+    if direct is not None:
+        try:
+            if direct.is_file() and direct.stat().st_size > MIN_VALID_GGUF_BYTES:
+                return direct
+        except OSError:
+            pass
+
+    for key in ("single_launcher", "parallel_launcher"):
+        lpath = launcher_path(model.get(key))
+        if lpath is None or not lpath.is_file():
+            continue
+        try:
+            text = lpath.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for match in re.finditer(r'([~/$][^\s"\']+\.gguf)', text):
+            raw_path = match.group(1).replace("$HOME", str(Path.home())).replace("${HOME}", str(Path.home()))
+            cand = Path(os.path.expanduser(os.path.expandvars(raw_path)))
+            try:
+                if cand.is_file() and cand.stat().st_size > MIN_VALID_GGUF_BYTES:
+                    return cand
+            except OSError:
+                continue
+    return None
+
+
+_GGUF_TOOLS_CACHE: dict[tuple[str, int, int], Optional[bool]] = {}
+_GGUF_TEMPLATE_KEY = b"tokenizer.chat_template"
+_GGUF_TEMPLATE_SCAN_BYTES = 24 * 1024 * 1024
+
+
+def gguf_chat_template_supports_tools(gguf_path: Path) -> Optional[bool]:
+    """Return True/False if the GGUF's embedded chat_template references `tools`, or None if unreadable."""
+    try:
+        st = gguf_path.stat()
+    except OSError:
         return None
-    return f"https://huggingface.co/{repo}/resolve/main/{filename}"
+    cache_key = (str(gguf_path), int(st.st_mtime_ns), int(st.st_size))
+    if cache_key in _GGUF_TOOLS_CACHE:
+        return _GGUF_TOOLS_CACHE[cache_key]
+
+    result: Optional[bool] = None
+    try:
+        with open(gguf_path, "rb") as f:
+            head = f.read(_GGUF_TEMPLATE_SCAN_BYTES)
+        idx = head.find(_GGUF_TEMPLATE_KEY)
+        if idx != -1:
+            pos = idx + len(_GGUF_TEMPLATE_KEY)
+            if pos + 12 <= len(head):
+                vtype, vlen = struct.unpack("<IQ", head[pos : pos + 12])
+                if vtype == 8 and vlen <= 512 * 1024 and pos + 12 + vlen <= len(head):
+                    tmpl = head[pos + 12 : pos + 12 + vlen].decode("utf-8", errors="replace")
+                    result = "tools" in tmpl
+    except OSError:
+        result = None
+
+    _GGUF_TOOLS_CACHE[cache_key] = result
+    return result
+
+
+def model_supports_tools(model: dict, models_dir: Optional[Path] = None) -> bool:
+    """Return False when catalog metadata or an installed GGUF's chat_template lacks OpenAI tool support."""
+    if model.get("tools") is False:
+        return False
+    if models_dir is not None:
+        gguf = resolve_model_gguf_for_bench(model, models_dir)
+        if gguf is not None:
+            detected = gguf_chat_template_supports_tools(gguf)
+            if detected is False:
+                return False
+    return bool(model.get("tools", True))
+
+
+def get_hf_url(model: dict, repo: Optional[str] = None, filename: Optional[str] = None) -> Optional[str]:
+    use_repo = repo or model.get("hf_repo")
+    use_file = filename or model.get("hf_file")
+    if not use_repo or not use_file:
+        return None
+    encoded_file = urllib.parse.quote(str(use_file), safe="/")
+    return f"https://huggingface.co/{use_repo}/resolve/main/{encoded_file}"
+
+
+def _pick_hf_gguf_from_repo(
+    repo: str,
+    preferred_file: Optional[str],
+    quant_prefs: list[str],
+    hf_token: str = "",
+) -> Optional[tuple[str, str, str]]:
+    """Query Hugging Face tree API and pick the best matching GGUF file in repo."""
+    api_url = f"https://huggingface.co/api/models/{repo}/tree/main"
+    headers = {"User-Agent": USER_AGENT, "Accept": "application/json"}
+    if hf_token:
+        headers["Authorization"] = f"Bearer {hf_token}"
+    try:
+        req = urllib.request.Request(api_url, headers=headers)
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            entries = json.loads(resp.read().decode("utf-8", errors="replace"))
+    except Exception:
+        return None
+
+    if not isinstance(entries, list):
+        return None
+
+    ggufs: list[str] = []
+    split_ggufs: list[str] = []
+    for entry in entries:
+        if not isinstance(entry, dict) or entry.get("type") != "file":
+            continue
+        path = str(entry.get("path") or "")
+        low = path.lower()
+        if not low.endswith(".gguf"):
+            continue
+        if "mmproj" in low or "imatrix" in low:
+            continue
+        if re.search(r"-\d{5}-of-\d{5}\.gguf$", low):
+            split_ggufs.append(path)
+        else:
+            ggufs.append(path)
+
+    pool = ggufs if ggufs else split_ggufs
+    if not pool:
+        return None
+
+    # Exact case-insensitive filename match first.
+    if preferred_file:
+        pref_low = preferred_file.lower()
+        for fname in pool:
+            if fname.lower() == pref_low or Path(fname).name.lower() == Path(pref_low).name:
+                return (repo, fname, get_hf_url({}, repo=repo, filename=fname) or "")
+
+    # Otherwise match quant preference tokens in order.
+    prefs = quant_prefs or DEFAULT_QUANT_PREFS
+    for tok in prefs:
+        tok_low = tok.lower()
+        matches = [f for f in pool if tok_low in f.lower()]
+        if matches:
+            chosen = sorted(matches, key=len)[0]
+            return (repo, chosen, get_hf_url({}, repo=repo, filename=chosen) or "")
+
+    # Final fallback: smallest-name q4 file or first available GGUF.
+    q4_matches = [f for f in pool if "q4" in f.lower() or "mxfp4" in f.lower()]
+    chosen = sorted(q4_matches if q4_matches else pool, key=len)[0]
+    return (repo, chosen, get_hf_url({}, repo=repo, filename=chosen) or "")
+
+
+def resolve_hf_source(
+    model: dict,
+    hf_token: str = "",
+    skip_direct: bool = False,
+) -> Optional[tuple[str, str, str]]:
+    """Return (repo, filename, download_url) for a model, using HF tree API fallback."""
+    primary_repo = model.get("hf_repo")
+    preferred_file = model.get("hf_file")
+    if not skip_direct and primary_repo and preferred_file:
+        url = get_hf_url(model, repo=primary_repo, filename=preferred_file)
+        if url:
+            return (str(primary_repo), str(preferred_file), url)
+
+    repos: list[str] = []
+    if primary_repo:
+        repos.append(str(primary_repo))
+    for alt in model.get("hf_fallback_repos") or []:
+        if alt and str(alt) not in repos:
+            repos.append(str(alt))
+
+    quant_prefs = list(model.get("quant_prefs") or DEFAULT_QUANT_PREFS)
+    for repo in repos:
+        hit = _pick_hf_gguf_from_repo(repo, preferred_file, quant_prefs, hf_token=hf_token)
+        if hit is not None:
+            return hit
+    return None
 
 
 def _is_executable_file(path: Path) -> bool:
@@ -437,6 +1520,48 @@ def find_llama_runtime() -> Optional[tuple[list[str], dict[str, str], str]]:
     return None
 
 
+def find_llama_bench() -> Optional[tuple[list[str], dict[str, str], str]]:
+    """Return (cmd_prefix, extra_env, label) for llama-bench, or None."""
+    env_override = os.environ.get("LLAMA_BENCH_BIN", "").strip()
+    if env_override:
+        p = Path(os.path.expanduser(env_override))
+        if _is_executable_file(p):
+            return ([str(p)], {}, f"LLAMA_BENCH_BIN ({p})")
+
+    home = Path.home()
+    if IS_LINUX:
+        legacy_dir = home / "AI" / "llama.cpp" / "llama-b13605"
+        legacy_bin = legacy_dir / "llama-bench"
+        legacy_cuda = home / "AI" / "llama.cpp" / "cudart-llama-b13605-bin-ubuntu-cuda-13.5-x64"
+        if _is_executable_file(legacy_bin):
+            ld_parts = [str(legacy_dir)]
+            if legacy_cuda.is_dir():
+                ld_parts.append(str(legacy_cuda))
+            existing_ld = os.environ.get("LD_LIBRARY_PATH", "")
+            if existing_ld:
+                ld_parts.append(existing_ld)
+            return ([str(legacy_bin)], {"LD_LIBRARY_PATH": ":".join(ld_parts)}, str(legacy_bin))
+
+    path_str = augmented_env().get("PATH", "")
+    bench_exe = "llama-bench.exe" if IS_WINDOWS else "llama-bench"
+    found = shutil.which("llama-bench", path=path_str)
+    if found:
+        return ([found], {}, found)
+
+    candidates = [
+        home / ".llama-app" / bench_exe,
+        home / ".local" / "bin" / bench_exe,
+    ]
+    if IS_WINDOWS:
+        local_app_data = os.environ.get("LOCALAPPDATA")
+        if local_app_data:
+            candidates.append(Path(local_app_data) / "llama.app" / bench_exe)
+    for c in candidates:
+        if _is_executable_file(c):
+            return ([str(c)], {}, str(c))
+    return None
+
+
 def find_uvx() -> Optional[Path]:
     path_str = augmented_env().get("PATH", "")
     found = shutil.which("uvx", path=path_str)
@@ -459,6 +1584,82 @@ def detect_threads() -> int:
 
 def env_is_ready() -> bool:
     return find_opencode() is not None and find_llama_runtime() is not None
+
+
+def _windows_known_folder(csidl: int, fallback: Path) -> Path:
+    if not IS_WINDOWS:
+        return fallback
+    try:
+        import ctypes
+
+        buf = ctypes.create_unicode_buffer(260)
+        rc = ctypes.windll.shell32.SHGetFolderPathW(0, csidl, 0, 0, buf)
+        if rc == 0 and buf.value:
+            return Path(buf.value)
+    except Exception:
+        pass
+    return fallback
+
+
+def _windows_desktop_dir() -> Path:
+    return _windows_known_folder(0x0010, Path.home() / "Desktop")
+
+
+def _windows_start_menu_programs_dir() -> Optional[Path]:
+    app_data = os.environ.get("APPDATA")
+    fallback = (
+        Path(app_data) / "Microsoft" / "Windows" / "Start Menu" / "Programs"
+        if app_data
+        else None
+    )
+    resolved = _windows_known_folder(0x0002, fallback) if fallback is not None else _windows_known_folder(0x0002, Path())
+    return resolved if str(resolved) not in ("", ".") else fallback
+
+
+def _notify_windows_shell_icon_change() -> None:
+    if not IS_WINDOWS:
+        return
+    try:
+        import ctypes
+
+        # SHCNE_ASSOCCHANGED = 0x08000000, SHCNF_IDLIST = 0x0000
+        ctypes.windll.shell32.SHChangeNotify(0x08000000, 0x0000, None, None)
+    except Exception:
+        pass
+
+
+def configure_windows_console(workspace: Path) -> None:
+    """Enable UTF-8 output and set Windows console title + Harness icon."""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            if hasattr(stream, "reconfigure"):
+                stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
+    if not IS_WINDOWS:
+        return
+
+    try:
+        import ctypes
+
+        kernel32 = ctypes.windll.kernel32
+        user32 = ctypes.windll.user32
+        kernel32.SetConsoleTitleW("Harness")
+        ico_path = (workspace / "assets" / "harness.ico").resolve()
+        hwnd = kernel32.GetConsoleWindow()
+        if hwnd and ico_path.is_file():
+            # IMAGE_ICON = 1, LR_LOADFROMFILE = 0x10, LR_DEFAULTSIZE = 0x40
+            hicon_big = user32.LoadImageW(None, str(ico_path), 1, 0, 0, 0x10 | 0x40)
+            hicon_small = user32.LoadImageW(None, str(ico_path), 1, 16, 16, 0x10)
+            if hicon_big:
+                user32.SendMessageW(hwnd, 0x0080, 1, hicon_big)  # WM_SETICON, ICON_BIG
+            if hicon_small:
+                user32.SendMessageW(hwnd, 0x0080, 0, hicon_small)  # WM_SETICON, ICON_SMALL
+            elif hicon_big:
+                user32.SendMessageW(hwnd, 0x0080, 0, hicon_big)
+    except Exception:
+        pass
 
 
 def _run_install_cmd(cmd: list[str], label: str) -> bool:
@@ -576,12 +1777,10 @@ def install_uv() -> bool:
 
 def shortcut_exists(workspace: Path) -> bool:
     if IS_WINDOWS:
-        desktop_ok = (Path.home() / "Desktop" / "Harness.lnk").exists()
-        app_data = os.environ.get("APPDATA")
-        if app_data:
-            start_menu_ok = (
-                Path(app_data) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Harness.lnk"
-            ).exists()
+        desktop_ok = (_windows_desktop_dir() / "Harness.lnk").exists()
+        programs_dir = _windows_start_menu_programs_dir()
+        if programs_dir is not None:
+            start_menu_ok = (programs_dir / "Harness.lnk").exists()
             return desktop_ok and start_menu_ok
         return desktop_ok
     if IS_LINUX:
@@ -639,21 +1838,19 @@ def install_os_shortcuts(workspace: Path) -> bool:
             print(f"ERROR: Missing launcher file: {bat_path}", file=sys.stderr)
             return False
 
-        ico_path = workspace / "assets" / "harness.ico"
+        ico_path = (workspace / "assets" / "harness.ico").resolve()
         icon_line = ""
         if ico_path.is_file():
             ps_ico = str(ico_path).replace("'", "''")
             icon_line = f"$s.IconLocation = '{ps_ico},0'; "
 
-        shortcut_targets = [Path.home() / "Desktop" / "Harness.lnk"]
-        app_data = os.environ.get("APPDATA")
-        if app_data:
-            shortcut_targets.append(
-                Path(app_data) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Harness.lnk"
-            )
+        shortcut_targets = [_windows_desktop_dir() / "Harness.lnk"]
+        programs_dir = _windows_start_menu_programs_dir()
+        if programs_dir is not None:
+            shortcut_targets.append(programs_dir / "Harness.lnk")
 
-        ps_target = str(target_path).replace("'", "''")
-        ps_workdir = str(workspace).replace("'", "''")
+        ps_target = str(target_path.resolve()).replace("'", "''")
+        ps_workdir = str(workspace.resolve()).replace("'", "''")
         all_ok = True
         for lnk_path in shortcut_targets:
             try:
@@ -678,9 +1875,19 @@ def install_os_shortcuts(workspace: Path) -> bool:
             else:
                 print(f"ERROR: Could not create Windows shortcut: {lnk_path}", file=sys.stderr)
                 all_ok = False
+        _notify_windows_shell_icon_change()
         return all_ok
 
     return True
+
+
+def ensure_windows_shortcuts_auto(workspace: Path) -> None:
+    """Automatically create Desktop & Start Menu shortcuts (with icon) on Windows."""
+    if not IS_WINDOWS:
+        return
+    if not shortcut_exists(workspace):
+        print("Setting up Windows Desktop & Start Menu shortcuts with Harness icon...")
+        install_os_shortcuts(workspace)
 
 
 def _format_bytes(num_bytes: float) -> str:
@@ -710,16 +1917,21 @@ def _ask_yes_no(prompt: str, default_yes: bool = True) -> bool:
 
 
 def download_model(model: dict, models_dir: Path) -> bool:
-    """Download a starter GGUF model from Hugging Face with resume support."""
-    url = get_hf_url(model)
+    """Download a GGUF model from Hugging Face with resume & Tree API fallback."""
     dest = model_file_path(model, models_dir)
-    if not url or dest is None:
-        print(f"ERROR: Model '{model['id']}' does not have a configured Hugging Face download URL.", file=sys.stderr)
+    if dest is None:
+        print(f"ERROR: Model '{model['id']}' does not have a configured local storage path.", file=sys.stderr)
         return False
 
     if is_model_installed(model, models_dir):
-        print(f"Already installed: {model['label']} ({dest})")
+        print(f"Already installed: {model['label']}")
         return True
+
+    hf_token = (os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN") or "").strip()
+    source = resolve_hf_source(model, hf_token=hf_token, skip_direct=False)
+    if source is None:
+        print(f"ERROR: Could not resolve a Hugging Face GGUF source for '{model['id']}'.", file=sys.stderr)
+        return False
 
     dest.parent.mkdir(parents=True, exist_ok=True)
     size_gib = float(model.get("size_gib") or 0.0)
@@ -738,35 +1950,46 @@ def download_model(model: dict, models_dir: Path) -> bool:
             pass
 
     part = dest.with_suffix(dest.suffix + ".part")
-    hf_token = (os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN") or "").strip()
+    repo, filename, url = source
 
     print("")
     print(f"Downloading {model['label']} from Hugging Face")
-    print(f"  Source: {model['hf_repo']} / {model['hf_file']}")
+    print(f"  Source: {repo} / {filename}")
     print(f"  Target: {dest}")
     if size_gib > 0:
         print(f"  Size:   ~{size_gib:.2f} GiB")
 
-    def _open_stream(offset: int):
+    def _open_stream(target_url: str, offset: int):
         headers = {"User-Agent": USER_AGENT}
         if hf_token:
             headers["Authorization"] = f"Bearer {hf_token}"
         if offset > 0:
             headers["Range"] = f"bytes={offset}-"
-        req = urllib.request.Request(url, headers=headers)
+        req = urllib.request.Request(target_url, headers=headers)
         return urllib.request.urlopen(req, timeout=60)
 
     try:
         offset = part.stat().st_size if part.exists() else 0
         try:
-            resp = _open_stream(offset)
+            resp = _open_stream(url, offset)
         except urllib.error.HTTPError as exc:
             if exc.code == 416 and offset > 0:
                 print("Partial file offset invalid (HTTP 416); restarting download cleanly...")
                 offset = 0
                 if part.exists():
                     part.unlink()
-                resp = _open_stream(0)
+                resp = _open_stream(url, 0)
+            elif exc.code == 404:
+                print("Direct filename returned 404; searching Hugging Face repos for matching GGUF...")
+                fallback = resolve_hf_source(model, hf_token=hf_token, skip_direct=True)
+                if fallback is None:
+                    raise
+                repo, filename, url = fallback
+                print(f"  Fallback source: {repo} / {filename}")
+                offset = 0
+                if part.exists():
+                    part.unlink()
+                resp = _open_stream(url, 0)
             else:
                 raise
 
@@ -840,6 +2063,10 @@ def download_model(model: dict, models_dir: Path) -> bool:
 
         os.replace(part, dest)
         print(f"Ready: {model['label']} ({_format_bytes(final_size)}) -> {dest}")
+        print(
+            f"Tip: Run 'harness bench --local-model {model['id']}' "
+            "(or Tests & Benchmarks) to tune GPU/RAM offload for your hardware."
+        )
         return True
 
     except KeyboardInterrupt:
@@ -865,9 +2092,11 @@ def print_doctor(workspace: Path, models_dir: Path) -> None:
     os_name = f"{platform.system()} {platform.release()} ({platform.machine()})"
     opencode = find_opencode()
     llama_rt = find_llama_runtime()
+    llama_bench = find_llama_bench()
     uvx = find_uvx()
     installed = get_installed_models(models_dir)
-    starters = get_starter_models()
+    downloadable = [m for m in LOCAL_MODELS if is_model_downloadable(m)]
+    hw_profile = hhw.load_hardware_profile()
 
     print("\n=== Harness Environment Doctor ===")
     print(f"Workspace:     {workspace}")
@@ -876,7 +2105,15 @@ def print_doctor(workspace: Path, models_dir: Path) -> None:
     print(f"CPU Threads:   {detect_threads()} (default for llama.cpp)")
     print(f"OpenCode:      {'OK — ' + str(opencode) if opencode else 'MISSING'}")
     print(f"llama.cpp:     {'OK — ' + llama_rt[2] if llama_rt else 'MISSING'}")
+    print(f"llama-bench:   {'OK — ' + llama_bench[2] if llama_bench else 'MISSING (optional: live tok/s benchmark)'}")
     print(f"uv / uvx:      {'OK — ' + str(uvx) if uvx else 'MISSING (optional: web research MCP)'}")
+    if IS_WINDOWS:
+        d_ok = (_windows_desktop_dir() / "Harness.lnk").exists()
+        p_dir = _windows_start_menu_programs_dir()
+        s_ok = (p_dir / "Harness.lnk").exists() if p_dir is not None else False
+        print(f"Shortcuts:     Desktop={'OK' if d_ok else 'MISSING'}, StartMenu={'OK' if s_ok else 'MISSING'}")
+    elif IS_LINUX:
+        print(f"Shortcuts:     {'OK' if shortcut_exists(workspace) else 'MISSING'}")
 
     free_str = "unknown"
     probe_dir = models_dir if models_dir.exists() else Path.home()
@@ -887,44 +2124,169 @@ def print_doctor(workspace: Path, models_dir: Path) -> None:
         pass
     print(f"Models Dir:    {models_dir} ({free_str})")
 
+    print("\nHardware Profile:")
+    if hw_profile:
+        print(f"  {hhw.format_hardware_summary(hw_profile)}")
+        print(f"  CPU ~{hw_profile.get('cpu_bw_gbs')} GB/s · GPU ~{hw_profile.get('gpu_bw_gbs')} GB/s · Tested {hw_profile.get('tested_at')}")
+    else:
+        print("  (not tested yet — run 'harness bench')")
+
     print(f"\nInstalled Local Models ({len(installed)}):")
     if installed:
         for m in installed:
-            if m["kind"] == "gguf":
+            if m.get("single_launcher") and has_launcher_installed(m):
+                print(f"  [OK] {m['id']:24s} {m['label']:26s} (local launcher)")
+            else:
                 p = model_file_path(m, models_dir)
                 size_str = _format_bytes(p.stat().st_size) if p and p.exists() else "?"
-                print(f"  [OK] {m['id']:22s} {m['label']:24s} ({size_str})")
-            else:
-                print(f"  [OK] {m['id']:22s} {m['label']:24s} (local launcher)")
+                print(f"  [OK] {m['id']:24s} {m['label']:26s} ({size_str})")
     else:
         print("  (none installed yet — run 'harness models' or 'harness setup')")
 
-    print("\nBeta Starter Models (direct Hugging Face download):")
-    for m in starters:
-        status = "INSTALLED" if is_model_installed(m, models_dir) else f"~{m['size_gib']:.2f} GiB"
-        print(f"  - {m['id']:16s} {m['label']:20s} [{status}]  {m['hf_repo']}/{m['hf_file']}")
+    print(f"\nDownloadable Catalog: {len(downloadable)} models on Hugging Face (run 'harness models' to browse/install)")
     print("")
+
+
+_ANSI_GREEN = "\033[32m"
+_ANSI_RESET = "\033[0m"
+
+
+def _enable_windows_ansi() -> bool:
+    if not IS_WINDOWS:
+        return True
+    try:
+        import ctypes
+
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.GetStdHandle(-11)  # STD_OUTPUT_HANDLE
+        if handle in (0, -1):
+            return False
+        mode = ctypes.c_uint32()
+        if not kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+            return False
+        if mode.value & 0x0004:  # ENABLE_VIRTUAL_TERMINAL_PROCESSING
+            return True
+        return bool(kernel32.SetConsoleMode(handle, mode.value | 0x0004))
+    except Exception:
+        return False
+
+
+def _supports_color() -> bool:
+    if os.environ.get("NO_COLOR"):
+        return False
+    force = os.environ.get("FORCE_COLOR", "").strip()
+    if force:
+        return force != "0"
+    if not sys.stdout.isatty():
+        return False
+    if os.environ.get("TERM", "").lower() == "dumb":
+        return False
+    return _enable_windows_ansi()
 
 
 def run_model_installer_menu(
     models_dir: Path,
     on_model_installed: Optional[Callable[[str], None]] = None,
+    hw_profile: Optional[dict] = None,
+    compute_override: str = "auto",
 ) -> Optional[str]:
-    """Interactive starter model selector/downloader. Returns last downloaded model id."""
-    starters = get_starter_models()
+    """Interactive catalog selector/downloader with hardware-aware recommendations & tier tabs."""
+    downloadable = [m for m in LOCAL_MODELS if is_model_downloadable(m)]
+    profile = hw_profile if hw_profile is not None else hhw.load_hardware_profile()
+    use_color = _supports_color()
     last_installed: Optional[str] = None
+    active_tab = "a"
+    search_query = ""
+
+    tab_to_tier = {
+        "1": "1-Tiny",
+        "2": "2-Small",
+        "3": "3-Medium",
+        "4": "4-Mid",
+        "5": "5-Large",
+    }
+    tier_to_num = {v: k for k, v in tab_to_tier.items()}
 
     while True:
-        print("\n=== Beta Starter Models (Hugging Face Download) ===")
+        badges: dict[str, str] = {}
+        recs: list[tuple[dict, dict, str]] = []
+        if profile is not None:
+            recs = hhw.recommend_models(downloadable, profile, compute_override=compute_override, limit=8)
+            badges = {m["id"]: b for m, _ev, b in recs}
+
+        if search_query:
+            q_low = search_query.lower()
+            shown = [
+                m
+                for m in downloadable
+                if q_low in str(m.get("id", "")).lower()
+                or q_low in str(m.get("label", "")).lower()
+                or q_low in str(m.get("role", "")).lower()
+            ]
+            heading = f"Search: '{search_query}' ({len(shown)} match(es))"
+        elif active_tab == "r" and profile is not None:
+            shown = [m for m, _ev, _b in recs]
+            heading = "Recommended for Your Hardware"
+        elif active_tab in tab_to_tier:
+            tier_key = tab_to_tier[active_tab]
+            shown = [m for m in downloadable if m.get("tier") == tier_key]
+            heading = f"Tier {active_tab}: {TIER_LABELS[tier_key]}"
+        else:
+            shown = list(downloadable)
+            heading = f"All Downloadable Models ({len(downloadable)})"
+
+        print_banner()
+        print(f"\n=== Model Installer — {heading} ===")
+        if profile is not None:
+            print(hhw.format_hardware_summary(profile))
         print(f"Models directory: {models_dir}")
+        print(
+            "Tabs: [a] All  [r] Recommended  [t1] Tiny 1–2B  [t2] Small 3–4B  "
+            "[t3] Med 7–8B  [t4] Mid 9–16B  [t5] Large 20–35B"
+        )
         print("")
-        for idx, m in enumerate(starters, start=1):
+        print(f"  {'#':<3s} {'Model':<26s} {'Size':<7s} {'Status':<12s} {'Mode':<8s} {'Est. Speed':<19s} Role")
+        print("  " + "-" * 106)
+
+        eval_map: dict[str, dict] = {}
+        current_tier: Optional[str] = None
+        if not shown:
+            print("  (No models matched your filter. Enter 'a' to show all models.)")
+        for idx, m in enumerate(shown, start=1):
+            if active_tab == "a" and not search_query:
+                m_tier = str(m.get("tier") or "")
+                if m_tier in TIER_LABELS and m_tier != current_tier:
+                    current_tier = m_tier
+                    t_num = tier_to_num.get(m_tier, "")
+                    print(f"  --- Tier {t_num}: {TIER_LABELS[m_tier]} ---")
             installed = is_model_installed(m, models_dir)
-            tag = "[INSTALLED]" if installed else f"[{m['size_gib']:.2f} GiB · {m['vram_hint']}]"
-            print(f"  {idx}) {m['label']}  {tag}")
-            print(f"     {m['starter_blurb']}")
+            size_str = f"{float(m.get('size_gib') or 0):.1f}G"
+            status = "[INSTALLED]" if installed else "[Install]"
+            if profile is not None:
+                ev = hhw.evaluate_model(m, profile, compute_override=compute_override)
+                eval_map[m["id"]] = ev
+                mode_str = "Combo" if ev["mode"] == "Combined" else ev["mode"]
+                speed_str = ev["speed_display"]
+            else:
+                mode_str = "-"
+                speed_str = str(m.get("speed") or "-")
+            role_str = str(m.get("role") or "")
+            tools_ok = model_supports_tools(m, models_dir if installed else None)
+            badge = badges.get(m["id"], "")
+            if badge:
+                role_str = f"[{badge}] {role_str}"
+            if not tools_ok:
+                role_str = f"[NO TOOLS] {role_str}"
+            line = (
+                f"  {idx:2d}) {m['label']:<26s} {size_str:<7s} {status:<12s} "
+                f"{mode_str:<8s} {speed_str:<19s} {role_str}"
+            )
+            if installed and use_color:
+                line = f"{_ANSI_GREEN}{line}{_ANSI_RESET}"
+            print(line)
+
         print("")
-        print("Enter number(s) to download (e.g. 3 or 1,3), 'all', or 's' to skip/back:")
+        print("Enter number(s) to install (e.g. 2 or 1,3), filter (a/r/t1–t5 or keyword like 'deepseek'), or 's' to back:")
         try:
             raw = input("Choice: ").strip().lower()
         except EOFError:
@@ -932,29 +2294,50 @@ def run_model_installer_menu(
 
         if not raw or raw in ("s", "skip", "b", "back", "q", "quit"):
             break
+        if raw in ("r", "a"):
+            search_query = ""
+            active_tab = raw
+            continue
+        if raw in ("t1", "t2", "t3", "t4", "t5"):
+            search_query = ""
+            active_tab = raw[1]
+            continue
 
-        selected: list[dict] = []
-        if raw == "all":
-            selected = list(starters)
-        else:
-            parts = [p.strip() for p in raw.split(",") if p.strip()]
+        parts = [p.strip() for p in raw.split(",") if p.strip()]
+        if all(part.isdigit() for part in parts):
+            selected: list[dict] = []
             valid = True
             for part in parts:
-                if not part.isdigit():
-                    valid = False
-                    break
                 n = int(part)
-                if n < 1 or n > len(starters):
+                if n < 1 or n > len(shown):
                     valid = False
                     break
-                m = starters[n - 1]
+                m = shown[n - 1]
                 if m not in selected:
                     selected.append(m)
             if not valid or not selected:
-                print("Invalid selection. Enter 1, 2, 3, comma-separated numbers, 'all', or 's'.")
+                print(f"Invalid model number. Enter 1–{len(shown)}, comma-separated numbers, filter, or 's'.")
                 continue
+        else:
+            search_query = raw
+            continue
 
         for m in selected:
+            if not model_supports_tools(m):
+                print(
+                    f"\nWARNING: {m['label']} does not support OpenAI tool calling "
+                    "(subagent delegation and agent tools will not work)."
+                )
+                if not _ask_yes_no("Download anyway?", default_yes=False):
+                    continue
+            ev = eval_map.get(m["id"])
+            if ev is not None and not ev["fits"]:
+                print(
+                    f"\nWARNING: {m['label']} (~{float(m.get('size_gib') or 0):.1f} GiB) "
+                    "is projected to exceed your available RAM/VRAM."
+                )
+                if not _ask_yes_no("Download anyway?", default_yes=False):
+                    continue
             ok = download_model(m, models_dir)
             if ok:
                 last_installed = m["id"]
@@ -962,7 +2345,7 @@ def run_model_installer_menu(
                     on_model_installed(m["id"])
 
         if last_installed:
-            if not _ask_yes_no("\nDownload another starter model?", default_yes=False):
+            if not _ask_yes_no("\nDownload another model?", default_yes=False):
                 break
 
     return last_installed
@@ -974,23 +2357,44 @@ def run_setup_wizard(
     on_model_installed: Optional[Callable[[str], None]] = None,
     force: bool = False,
 ) -> Optional[str]:
-    """First-run installer wizard: runtime tools outside agents + starter model picker."""
+    """First-run installer wizard: hardware test + tools + shortcuts + model download."""
+    print_banner()
     print("\n============================================")
     print("         HARNESS FIRST-RUN SETUP")
     print("============================================")
     print("Gets your local environment ready (no agents needed):")
-    print("  • OpenCode v2 (agent runtime)")
-    print("  • llama.cpp (local model server)")
-    print("  • uv / uvx (optional MCP web research tools)")
-    print("  • A starter Qwen or Gemma model from Hugging Face")
+    print("  1. Hardware test (CPU / GPU / Combined speed & fit)")
+    print("  2. OpenCode v2, llama.cpp, optional uv/uvx")
+    print("  3. OS shortcuts & Harness icon")
+    print("  4. Download recommended local model(s) from Hugging Face")
     print("")
 
-    # Step 1: Environment prerequisites
+    # Step 1/4: Hardware test
+    print("Step 1/4 — Hardware Test:")
+    hw_profile = hhw.load_hardware_profile()
+    llama_rt = find_llama_runtime()
+    llama_bench_rt = find_llama_bench()
+    installed_now = get_installed_models(models_dir)
+    if hw_profile is None or force:
+        hw_profile = hhw.run_hardware_test(
+            llama_server_rt=llama_rt,
+            llama_bench_rt=llama_bench_rt,
+            installed_models=installed_now,
+            models_dir=models_dir,
+            threads=detect_threads(),
+            run_live_bench=bool(installed_now and llama_bench_rt),
+            verbose=True,
+        )
+    else:
+        print(f"  Using saved profile: {hhw.format_hardware_summary(hw_profile)}")
+
+    # Step 2/4: Environment prerequisites
     has_opencode = find_opencode() is not None
     has_llama = find_llama_runtime() is not None
     has_uvx = find_uvx() is not None
+    installed_new_llama = False
 
-    print("Step 1/3 — Environment Check:")
+    print("\nStep 2/4 — Environment Check:")
     print(f"  OpenCode v2:  {'OK' if has_opencode else 'MISSING'}")
     print(f"  llama.cpp:    {'OK' if has_llama else 'MISSING'}")
     print(f"  uv / uvx:     {'OK' if has_uvx else 'MISSING (optional)'}")
@@ -1002,7 +2406,8 @@ def run_setup_wizard(
                 if not has_opencode:
                     install_opencode()
                 if not has_llama:
-                    install_llama_cpp()
+                    if install_llama_cpp():
+                        installed_new_llama = True
                 if not has_uvx and _ask_yes_no("Also install optional uv/uvx for web research MCP tools?", default_yes=True):
                     install_uv()
         elif not has_uvx:
@@ -1012,34 +2417,51 @@ def run_setup_wizard(
             print("\nCore tools are already installed.")
             if _ask_yes_no("Re-run tool installers anyway?", default_yes=False):
                 install_opencode()
-                install_llama_cpp()
+                if install_llama_cpp():
+                    installed_new_llama = True
                 if not has_uvx:
                     install_uv()
 
-    # Step 2: OS shortcut / PATH integration
-    if not shortcut_exists(workspace) or force:
-        print("\nStep 2/3 — OS Shortcut:")
-        label = (
-            "Create 'harness' CLI symlink and desktop menu entry?"
-            if IS_LINUX
-            else "Create Desktop & Start Menu app shortcuts (with Harness icon)?"
-            if IS_WINDOWS
-            else "Skip OS shortcut on this platform?"
+    if installed_new_llama:
+        print("\nRefreshing hardware profile with newly installed llama.cpp...")
+        hw_profile = hhw.run_hardware_test(
+            llama_server_rt=find_llama_runtime(),
+            llama_bench_rt=find_llama_bench(),
+            installed_models=get_installed_models(models_dir),
+            models_dir=models_dir,
+            threads=detect_threads(),
+            run_live_bench=False,
+            verbose=True,
         )
-        if IS_LINUX or IS_WINDOWS:
-            if _ask_yes_no(label, default_yes=True):
-                install_os_shortcuts(workspace)
-    else:
-        print("\nStep 2/3 — OS Shortcut: already set up.")
 
-    # Step 3: Starter model download
+    # Step 3/4: OS shortcut / PATH integration
+    print("\nStep 3/4 — OS Shortcuts:")
+    if IS_WINDOWS:
+        if not shortcut_exists(workspace) or force:
+            install_os_shortcuts(workspace)
+        else:
+            print("  Desktop & Start Menu shortcuts already set up.")
+    elif IS_LINUX:
+        if not shortcut_exists(workspace) or force:
+            if _ask_yes_no("Create 'harness' CLI symlink and desktop menu entry?", default_yes=True):
+                install_os_shortcuts(workspace)
+        else:
+            print("  CLI symlink & desktop entry already set up.")
+    else:
+        print("  Skipped on this platform.")
+
+    # Step 4/4: Starter / recommended model download
     installed = get_installed_models(models_dir)
     selected_model: Optional[str] = None
     if len(installed) == 0 or force:
-        print(f"\nStep 3/3 — Starter Local Models ({len(installed)} installed):")
-        selected_model = run_model_installer_menu(models_dir, on_model_installed=on_model_installed)
+        print(f"\nStep 4/4 — Local Models ({len(installed)} installed):")
+        selected_model = run_model_installer_menu(
+            models_dir,
+            on_model_installed=on_model_installed,
+            hw_profile=hw_profile,
+        )
     else:
-        print(f"\nStep 3/3 — Local Models: {len(installed)} already installed.")
+        print(f"\nStep 4/4 — Local Models: {len(installed)} already installed.")
 
     print("\nSetup complete.")
     print("Note: Harness runs 100% locally by default. To optionally use your own")

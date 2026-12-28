@@ -1,5 +1,8 @@
 @echo off
 setlocal EnableExtensions
+chcp 65001 >nul 2>&1
+title Harness
+set "PYTHONUTF8=1"
 
 set "SCRIPT_DIR=%~dp0"
 set "CLI_SCRIPT=%SCRIPT_DIR%bin\harness_cli.py"

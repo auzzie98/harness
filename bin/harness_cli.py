@@ -18,6 +18,7 @@ import sys
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Optional
@@ -26,15 +27,52 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+import harness_hw as hw  # noqa: E402
 import harness_setup as hs  # noqa: E402
 
 WORKSPACE = hs.get_workspace(__file__)
 DEFAULT_PROJECTS_DIR = WORKSPACE.parent.parent
 ENV_FILE = Path.home() / ".config" / "opencode" / "cloud-coder.env"
+API_PROFILES_FILE = Path.home() / ".config" / "opencode" / "api-profiles.json"
 SERVER_MODELS_URL = "http://127.0.0.1:8080/v1/models"
+SERVER_PROPS_URL = "http://127.0.0.1:8080/props"
 SERVER_LOG = Path(tempfile.gettempdir()) / "harness-server.log"
 
 PREFERRED_LOCAL_DEFAULTS = ("qwen4-35b", "gemma-4-12b", "qwen3.5-9b", "gemma-4-e4b")
+
+AGENT_STACKS: dict[str, dict] = {
+    "solo": {
+        "id": "solo",
+        "label": "Solo",
+        "short_desc": "1 agent (Solo) with all tools · 1 slot / max ctx",
+        "default_agent": "Solo",
+        "active_agents": ("Solo", "Prompter", "Session Trace"),
+        "api_agents": ("Solo",),
+        "local_slots": 1,
+        "supports_hybrid": False,
+    },
+    "dual": {
+        "id": "dual",
+        "label": "Dual",
+        "short_desc": "2 agents (Dual Chief verifies + worker executes)",
+        "default_agent": "Dual Chief",
+        "active_agents": ("Dual Chief", "worker", "Prompter", "Session Trace"),
+        "api_agents": ("worker",),
+        "local_slots": 2,
+        "supports_hybrid": True,
+    },
+    "team": {
+        "id": "team",
+        "label": "Full Team",
+        "short_desc": "4 agents (Chief + developer + reviewer + researcher)",
+        "default_agent": "Chief",
+        "active_agents": ("Chief", "developer", "reviewer", "researcher", "Prompter", "Session Trace"),
+        "api_agents": ("developer",),
+        "local_slots": 2,
+        "supports_hybrid": True,
+    },
+}
+AGENT_STACK_ORDER = ("solo", "dual", "team")
 
 _SERVER_PROC: Optional[subprocess.Popen] = None
 _RUNTIME_CONFIG_DIR: Optional[Path] = None
@@ -43,23 +81,28 @@ _PAUSE_ON_ERROR = False
 
 def usage() -> None:
     print(
-        """Usage: harness [--dir <path>] [--local-model <id>] [--api-model <id>] [--pause-on-error] [command]
+        """Usage: harness [--dir <path>] [--stack <solo|dual|team>] [--local-model <id>] [--api-profile <name>] [--api-model <id>] [--pause-on-error] [command]
 
 Commands:
   (no args)   Open interactive menu (auto-runs first-run setup if needed)
-  local       Launch 100% local harness (parallel slots, API disabled)
-  api         Launch hybrid harness (your configured API for Developer + local team)
-  setup       Run/re-run environment installer and starter model setup
-  models      Browse & download starter Qwen/Gemma models from Hugging Face
-  doctor      Show environment, runtime, and installed model diagnostics
-  settings    Configure your optional BYO API, default local model, and folders
+  local       Launch 100% local harness (API disabled)
+  api         Launch hybrid harness (saved API agent for worker/developer + local team; full API in solo stack)
+  cloud       Launch 100% API harness (all active stack agents on a saved API profile, no local server)
+  setup       Run/re-run environment installer, hardware test, and model setup
+  models      Browse & download local models from Hugging Face (full catalog)
+  test        Open Tests & Benchmarks menu (hardware test + model speed tests)
+  bench       Run hardware tester (or speed test --local-model <id>)
+  doctor      Show environment, hardware profile, and installed model diagnostics
+  settings    Manage agent stack, saved API agents, compute mode, default local model, and folders
   -h, --help  Show this help message
 
 Options:
-  --dir, --project <path>  Target project directory to open in OpenCode
-  --local-model <id>       Override the active local model for this run
-  --api-model <id>         Override the configured cloud API model for 'api' mode
-  --pause-on-error         Wait for Enter before closing on non-zero exit (TTY only)"""
+  --dir, --project <path>    Target project directory to open in OpenCode
+  --stack <solo|dual|team>   Agent stack to launch (solo, dual, or team)
+  --local-model <id>         Override the active local model for this run
+  --api-profile <name>       Select a saved API profile by ID or name for 'api'/'cloud' mode
+  --api-model <id>           Override the API model ID for 'api'/'cloud' mode
+  --pause-on-error           Wait for Enter before closing on non-zero exit (TTY only)"""
     )
 
 
@@ -83,6 +126,8 @@ def load_env_vars() -> dict[str, str]:
         "CLOUD_CODER_BASE_URL": "",
         "CLOUD_CODER_MODEL": "",
         "LOCAL_MODEL_ID": "",
+        "AGENT_STACK": "team",
+        "COMPUTE_MODE": "auto",
         "PROJECTS_DIR": "",
         "MODELS_DIR": "",
     }
@@ -113,6 +158,8 @@ def save_env_vars(cfg: dict[str, str]) -> None:
         f"export CLOUD_CODER_BASE_URL={_shell_quote(cfg.get('CLOUD_CODER_BASE_URL', ''))}",
         f"export CLOUD_CODER_MODEL={_shell_quote(cfg.get('CLOUD_CODER_MODEL', ''))}",
         f"export LOCAL_MODEL_ID={_shell_quote(cfg.get('LOCAL_MODEL_ID', ''))}",
+        f"export AGENT_STACK={_shell_quote(get_agent_stack(cfg))}",
+        f"export COMPUTE_MODE={_shell_quote(cfg.get('COMPUTE_MODE', 'auto'))}",
         f"export PROJECTS_DIR={_shell_quote(cfg.get('PROJECTS_DIR', str(DEFAULT_PROJECTS_DIR)))}",
         f"export MODELS_DIR={_shell_quote(cfg.get('MODELS_DIR', str(hs.default_models_dir())))}",
     ]
@@ -139,6 +186,53 @@ def get_models_dir(cfg: dict[str, str]) -> Path:
     return Path(os.path.expanduser(raw)) if raw else hs.default_models_dir()
 
 
+def get_compute_mode(cfg: dict[str, str]) -> str:
+    raw = (cfg.get("COMPUTE_MODE") or "auto").strip().lower()
+    return raw if raw in ("auto", "gpu", "combined", "cpu") else "auto"
+
+
+def get_agent_stack(cfg: Optional[dict[str, str]] = None, override: str = "") -> str:
+    raw = (override or (cfg or {}).get("AGENT_STACK") or "team").strip().lower()
+    aliases = {
+        "solo": "solo",
+        "single": "solo",
+        "dual": "dual",
+        "pair": "dual",
+        "team": "team",
+        "full": "team",
+        "full-team": "team",
+    }
+    return aliases.get(raw, "team")
+
+
+def get_agent_stack_spec(stack_id: str) -> dict:
+    return AGENT_STACKS[get_agent_stack(override=stack_id)]
+
+
+def format_agent_stack(stack_id: str) -> str:
+    spec = get_agent_stack_spec(stack_id)
+    return f"{spec['label']} ({spec['short_desc']})"
+
+
+def ensure_hardware_profile(models_dir: Path, force: bool = False) -> dict:
+    if not force:
+        saved = hw.load_hardware_profile()
+        if saved is not None:
+            return saved
+    installed = hs.get_installed_models(models_dir)
+    llama_rt = hs.find_llama_runtime()
+    llama_bench_rt = hs.find_llama_bench()
+    return hw.run_hardware_test(
+        llama_server_rt=llama_rt,
+        llama_bench_rt=llama_bench_rt,
+        installed_models=installed,
+        models_dir=models_dir,
+        threads=hs.detect_threads(),
+        run_live_bench=bool(installed and llama_bench_rt),
+        verbose=True,
+    )
+
+
 def get_projects_dir(cfg: dict[str, str]) -> Path:
     raw = cfg.get("PROJECTS_DIR", "").strip()
     return Path(os.path.expanduser(raw)) if raw else DEFAULT_PROJECTS_DIR
@@ -148,14 +242,291 @@ def is_valid_http_url(url: str) -> bool:
     return bool(re.match(r"^https?://[^\s\"'\\`]+$", url.strip()))
 
 
+def _api_key_is_valid(key: str) -> bool:
+    cleaned = (key or "").strip()
+    return bool(cleaned) and cleaned != "PASTE_YOUR_KEY_HERE"
+
+
 def api_key_is_set(cfg: dict[str, str]) -> bool:
-    key = cfg.get("CLOUD_CODER_API_KEY", "").strip()
-    return bool(key) and key != "PASTE_YOUR_KEY_HERE"
+    return _api_key_is_valid(cfg.get("CLOUD_CODER_API_KEY", ""))
 
 
 def api_is_configured(cfg: dict[str, str], override_model: str = "") -> bool:
     model = (override_model or cfg.get("CLOUD_CODER_MODEL", "")).strip()
     return api_key_is_set(cfg) and is_valid_http_url(cfg.get("CLOUD_CODER_BASE_URL", "")) and bool(model)
+
+
+def _format_endpoint_host(base_url: str) -> str:
+    try:
+        parsed = urllib.parse.urlparse(base_url.strip())
+        if parsed.netloc:
+            return parsed.netloc
+    except Exception:
+        pass
+    return base_url.strip()
+
+
+def _default_profile_name(base_url: str, model: str) -> str:
+    short_model = model.strip().split("/")[-1] if "/" in model else model.strip()
+    if short_model:
+        return short_model
+    host = _format_endpoint_host(base_url)
+    return host or "Saved API"
+
+
+def _slugify_profile_id(name: str, existing_ids: set[str]) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "-", (name or "").lower()).strip("-")
+    base = slug or "api-agent"
+    candidate = base
+    suffix = 2
+    while candidate in existing_ids:
+        candidate = f"{base}-{suffix}"
+        suffix += 1
+    return candidate
+
+
+def _is_valid_api_profile(item: object) -> bool:
+    if not isinstance(item, dict):
+        return False
+    return (
+        bool(str(item.get("id") or "").strip())
+        and bool(str(item.get("name") or "").strip())
+        and is_valid_http_url(str(item.get("base_url") or ""))
+        and _api_key_is_valid(str(item.get("api_key") or ""))
+        and bool(str(item.get("model") or "").strip())
+    )
+
+
+def _sync_env_with_active_profile(store: dict) -> None:
+    """Keep legacy cloud-coder.env in sync with the active saved API profile."""
+    cfg = load_env_vars()
+    profiles = store.get("profiles") or []
+    active_id = str(store.get("active_id") or "")
+    active = next((p for p in profiles if p["id"] == active_id), None)
+    if active is None and profiles:
+        active = profiles[0]
+    if active is not None:
+        cfg["CLOUD_CODER_API_KEY"] = active["api_key"]
+        cfg["CLOUD_CODER_BASE_URL"] = active["base_url"]
+        cfg["CLOUD_CODER_MODEL"] = active["model"]
+    else:
+        cfg["CLOUD_CODER_API_KEY"] = ""
+        cfg["CLOUD_CODER_BASE_URL"] = ""
+        cfg["CLOUD_CODER_MODEL"] = ""
+    save_env_vars(cfg)
+
+
+def save_api_profiles(store: dict, sync_env: bool = True) -> None:
+    """Persist saved API profiles privately outside the repo (0600 on POSIX)."""
+    API_PROFILES_FILE.parent.mkdir(parents=True, exist_ok=True)
+    profiles = [
+        {
+            "id": str(p["id"]).strip(),
+            "name": str(p["name"]).strip(),
+            "base_url": str(p["base_url"]).strip().rstrip("/"),
+            "api_key": str(p["api_key"]).strip(),
+            "model": str(p["model"]).strip(),
+        }
+        for p in (store.get("profiles") or [])
+        if _is_valid_api_profile(p)
+    ]
+    active_id = str(store.get("active_id") or "").strip()
+    if active_id not in {p["id"] for p in profiles}:
+        active_id = profiles[0]["id"] if profiles else ""
+    payload = {
+        "version": 1,
+        "active_id": active_id,
+        "profiles": profiles,
+    }
+    content = json.dumps(payload, indent=2) + "\n"
+    fd, tmp_name = tempfile.mkstemp(prefix=".api-profiles.json.", dir=str(API_PROFILES_FILE.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+        if not hs.IS_WINDOWS:
+            os.chmod(tmp_name, 0o600)
+        os.replace(tmp_name, API_PROFILES_FILE)
+        if not hs.IS_WINDOWS:
+            os.chmod(API_PROFILES_FILE, 0o600)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+    if sync_env:
+        _sync_env_with_active_profile(payload)
+
+
+def load_api_profiles() -> dict:
+    """Load saved API profiles from ~/.config/opencode/api-profiles.json.
+
+    If no profiles file exists yet and legacy cloud-coder.env has a configured API,
+    automatically migrates it as the first saved profile.
+    """
+    if API_PROFILES_FILE.is_file():
+        try:
+            raw = json.loads(API_PROFILES_FILE.read_text(encoding="utf-8", errors="replace"))
+        except (OSError, json.JSONDecodeError):
+            raw = {}
+        profiles: list[dict] = []
+        seen_ids: set[str] = set()
+        if isinstance(raw, dict) and isinstance(raw.get("profiles"), list):
+            for item in raw["profiles"]:
+                if not _is_valid_api_profile(item):
+                    continue
+                pid = str(item["id"]).strip()
+                if pid in seen_ids:
+                    continue
+                seen_ids.add(pid)
+                clean_url = str(item["base_url"]).strip().rstrip("/")
+                clean_model = str(item["model"]).strip()
+                clean_name = str(item["name"]).strip()
+                host = _format_endpoint_host(clean_url)
+                short_model = clean_model.split("/")[-1] if "/" in clean_model else clean_model
+                if host and short_model and clean_name == f"{host} · {short_model}":
+                    clean_name = short_model
+                profiles.append(
+                    {
+                        "id": pid,
+                        "name": clean_name,
+                        "base_url": clean_url,
+                        "api_key": str(item["api_key"]).strip(),
+                        "model": clean_model,
+                    }
+                )
+        active_id = str(raw.get("active_id") or "").strip() if isinstance(raw, dict) else ""
+        if active_id not in seen_ids:
+            active_id = profiles[0]["id"] if profiles else ""
+        return {"version": 1, "active_id": active_id, "profiles": profiles}
+
+    # Seamless one-time migration from legacy single-API cloud-coder.env
+    cfg = load_env_vars()
+    if api_is_configured(cfg):
+        base_url = cfg["CLOUD_CODER_BASE_URL"].strip().rstrip("/")
+        model = cfg["CLOUD_CODER_MODEL"].strip()
+        name = _default_profile_name(base_url, model)
+        pid = _slugify_profile_id(name, set())
+        migrated = {
+            "version": 1,
+            "active_id": pid,
+            "profiles": [
+                {
+                    "id": pid,
+                    "name": name,
+                    "base_url": base_url,
+                    "api_key": cfg["CLOUD_CODER_API_KEY"].strip(),
+                    "model": model,
+                }
+            ],
+        }
+        try:
+            save_api_profiles(migrated, sync_env=False)
+        except OSError:
+            pass
+        return migrated
+
+    return {"version": 1, "active_id": "", "profiles": []}
+
+
+def get_saved_api_profiles() -> list[dict]:
+    return list(load_api_profiles()["profiles"])
+
+
+def get_active_api_profile() -> Optional[dict]:
+    store = load_api_profiles()
+    profiles = store["profiles"]
+    if not profiles:
+        return None
+    active_id = store.get("active_id", "")
+    for p in profiles:
+        if p["id"] == active_id:
+            return p
+    return profiles[0]
+
+
+def find_api_profile(query: str) -> Optional[dict]:
+    q = (query or "").strip().lower()
+    if not q:
+        return None
+    profiles = get_saved_api_profiles()
+    for field in ("id", "name", "model"):
+        for p in profiles:
+            if p[field].strip().lower() == q:
+                return p
+    return None
+
+
+def upsert_api_profile(
+    name: str,
+    base_url: str,
+    api_key: str,
+    model: str,
+    profile_id: str = "",
+    make_active: bool = True,
+) -> dict:
+    store = load_api_profiles()
+    profiles = list(store["profiles"])
+    clean_url = base_url.strip().rstrip("/")
+    clean_key = api_key.strip()
+    clean_model = model.strip()
+    clean_name = name.strip() or _default_profile_name(clean_url, clean_model)
+
+    existing_idx = None
+    if profile_id:
+        for idx, p in enumerate(profiles):
+            if p["id"] == profile_id:
+                existing_idx = idx
+                break
+
+    if existing_idx is not None:
+        entry = {
+            "id": profile_id,
+            "name": clean_name,
+            "base_url": clean_url,
+            "api_key": clean_key,
+            "model": clean_model,
+        }
+        profiles[existing_idx] = entry
+    else:
+        existing_ids = {p["id"] for p in profiles}
+        new_id = _slugify_profile_id(clean_name, existing_ids)
+        entry = {
+            "id": new_id,
+            "name": clean_name,
+            "base_url": clean_url,
+            "api_key": clean_key,
+            "model": clean_model,
+        }
+        profiles.append(entry)
+
+    store["profiles"] = profiles
+    if make_active or not store.get("active_id"):
+        store["active_id"] = entry["id"]
+    save_api_profiles(store, sync_env=True)
+    return entry
+
+
+def set_active_api_profile(profile_id: str) -> Optional[dict]:
+    store = load_api_profiles()
+    target = next((p for p in store["profiles"] if p["id"] == profile_id), None)
+    if target is None:
+        return None
+    store["active_id"] = target["id"]
+    save_api_profiles(store, sync_env=True)
+    return target
+
+
+def delete_api_profile(profile_id: str) -> bool:
+    store = load_api_profiles()
+    before = len(store["profiles"])
+    store["profiles"] = [p for p in store["profiles"] if p["id"] != profile_id]
+    if len(store["profiles"]) == before:
+        return False
+    if store.get("active_id") == profile_id:
+        store["active_id"] = store["profiles"][0]["id"] if store["profiles"] else ""
+    save_api_profiles(store, sync_env=True)
+    return True
 
 
 def _persist_default_local_model(model_id: str) -> None:
@@ -239,6 +610,194 @@ def get_running_model_ids() -> Optional[list[str]]:
     return seen
 
 
+def get_running_server_props() -> Optional[dict]:
+    """Query /props on 127.0.0.1:8080 for active slot/context settings, or None."""
+    try:
+        with urllib.request.urlopen(SERVER_PROPS_URL, timeout=2) as resp:
+            payload = json.loads(resp.read().decode("utf-8", errors="replace"))
+            return payload if isinstance(payload, dict) else None
+    except Exception:
+        return None
+
+
+def should_use_custom_launcher(
+    model: dict,
+    compute_override: str,
+    launch_config: Optional[dict],
+    has_launcher_installed: bool,
+    resolved_gguf_path: Optional[Path],
+) -> bool:
+    """Option 1: use custom launcher scripts only in auto mode with no tuned benchmark config."""
+    if not has_launcher_installed:
+        return False
+    override = (compute_override or "auto").strip().lower()
+    if override == "auto" and launch_config is None:
+        return True
+    # Bypass custom scripts when override/tuned config exists, unless GGUF cannot be located.
+    return resolved_gguf_path is None
+
+
+def build_compute_flags(
+    mode: str,
+    compute_override: str,
+    ev: Optional[dict],
+    launch_config: Optional[dict],
+    supports_fit: bool,
+    live_vram_free_gib: Optional[float],
+) -> tuple[list[str], Optional[str]]:
+    """Build llama-server GPU/fit flags and optional status note for launch.
+
+    Invariant: never emit ``--n-gpu-layers`` together with ``--fit on`` because
+    llama.cpp aborts parameter fitting whenever ``n_gpu_layers`` is set explicitly.
+    """
+    override = (compute_override or "auto").strip().lower()
+    if isinstance(launch_config, dict):
+        lc_mode = str(launch_config.get("mode") or mode)
+        if lc_mode == "CPU":
+            return (["--n-gpu-layers", "0"], "Applying tuned CPU config (--n-gpu-layers 0)")
+        if launch_config.get("fit"):
+            if supports_fit:
+                target = int(launch_config.get("fit_target") or 1024)
+                return (
+                    ["--fit", "on", "--fit-target", str(target)],
+                    f"Applying tuned auto-fit config (--fit on --fit-target {target})",
+                )
+            if launch_config.get("ngl") is not None:
+                flags = ["--n-gpu-layers", str(int(launch_config["ngl"]))]
+                return (flags, f"Applying tuned config ({' '.join(flags)})")
+            return ([], None)
+        ngl = launch_config.get("ngl")
+        if ngl is not None:
+            ngl_int = int(ngl)
+            bench_vram = launch_config.get("vram_free_gib")
+            vram_dropped = (
+                bench_vram is not None
+                and live_vram_free_gib is not None
+                and (float(bench_vram) - float(live_vram_free_gib)) > 0.8
+            )
+            if vram_dropped and supports_fit:
+                note = (
+                    f"Free VRAM dropped from {float(bench_vram):.1f}G (at bench) to "
+                    f"{float(live_vram_free_gib):.1f}G; switching to --fit on --fit-target 512 safety guard."
+                )
+                return (["--fit", "on", "--fit-target", "512"], note)
+            flags = ["--n-gpu-layers", str(ngl_int)]
+            if supports_fit:
+                flags.extend(["--fit", "off"])
+            return (flags, f"Applying exact tuned config ({' '.join(flags)})")
+
+    if mode == "CPU":
+        return (["--n-gpu-layers", "0"], None)
+    if mode == "GPU":
+        if supports_fit:
+            return (["--fit", "on", "--fit-target", "1024"], None)
+        return (["--n-gpu-layers", "999"], None)
+
+    # Combined (unbenchmarked)
+    n_layers = int((ev or {}).get("n_layers") or 0)
+    gpu_frac = float((ev or {}).get("gpu_fraction") or 0.0)
+    if override == "combined" and n_layers >= 2 and gpu_frac < 0.99:
+        split_ngl = max(1, min(n_layers - 1, int(round(n_layers * gpu_frac))))
+        flags = ["--n-gpu-layers", str(split_ngl)]
+        if supports_fit:
+            flags.extend(["--fit", "off"])
+        return (flags, f"Applying explicit combined split ({split_ngl}/{n_layers} layers requested)")
+
+    if supports_fit:
+        return (["--fit", "on", "--fit-target", "1024"], None)
+    return ([], None)
+
+
+_OOM_LOG_RE = re.compile(
+    r"cudaMalloc failed|out of memory|failed to allocate|failed to fit params|failed to create context",
+    re.IGNORECASE,
+)
+
+
+def _is_oom_server_log(log_text: str) -> bool:
+    """Return True if llama-server log indicates a GPU/KV memory allocation failure."""
+    return bool(_OOM_LOG_RE.search(log_text or ""))
+
+
+def _build_oom_fallback_cmd(cmd: list[str]) -> Optional[list[str]]:
+    """Strip explicit ``--n-gpu-layers``/``--fit`` flags and replace with auto-fit.
+
+    Returns None when ``cmd`` has no ``--n-gpu-layers`` flag (already running pure auto-fit).
+    """
+    if "--n-gpu-layers" not in cmd and not any(a.startswith("--n-gpu-layers=") for a in cmd):
+        return None
+    skip_with_val = {"--n-gpu-layers", "--fit", "--fit-target"}
+    out: list[str] = []
+    i = 0
+    while i < len(cmd):
+        arg = cmd[i]
+        if arg in skip_with_val:
+            i += 2
+            continue
+        if any(arg.startswith(f"{flag}=") for flag in skip_with_val):
+            i += 1
+            continue
+        out.append(arg)
+        i += 1
+    out.extend(["--fit", "on", "--fit-target", "1024"])
+    return out
+
+
+def _build_oom_reduced_offload_or_ctx_cmd(
+    cmd: list[str],
+    eff_slots: int,
+    supports_fit: bool,
+) -> Optional[tuple[list[str], Optional[int], str]]:
+    """Build a degraded launch command after a llama-server OOM failure.
+
+    Escalation order:
+      1. If ``--fit`` is supported and ``--n-gpu-layers`` was explicit -> switch to pure auto-fit.
+      2. Else if ``--n-gpu-layers <N>`` with N > 0 -> halve N (or 0 if N <= 1).
+      3. Else if ``--ctx-size <C>`` with C > 8192 -> halve context (aligned to ``eff_slots``).
+    Returns ``(new_cmd, new_ctx_per_slot_or_none, reason)`` or None if no further fallback exists.
+    """
+    if supports_fit:
+        fallback = _build_oom_fallback_cmd(cmd)
+        if fallback is not None:
+            return (fallback, None, "switching to --fit on --fit-target 1024")
+    else:
+        for i, arg in enumerate(cmd):
+            if arg == "--n-gpu-layers" and i + 1 < len(cmd):
+                try:
+                    ngl = int(cmd[i + 1])
+                except ValueError:
+                    break
+                if ngl > 0:
+                    new_ngl = 0 if ngl <= 1 else max(1, ngl // 2)
+                    new_cmd = list(cmd)
+                    new_cmd[i + 1] = str(new_ngl)
+                    return (new_cmd, None, f"reducing --n-gpu-layers to {new_ngl}")
+                break
+
+    for i, arg in enumerate(cmd):
+        if arg == "--ctx-size" and i + 1 < len(cmd):
+            try:
+                cur_ctx = int(cmd[i + 1])
+            except ValueError:
+                break
+            if cur_ctx > 8192:
+                slots = max(1, int(eff_slots))
+                halved = max(8192, cur_ctx // 2)
+                new_ctx_per_slot = max(4096, halved // slots)
+                new_ctx_total = new_ctx_per_slot * slots
+                if new_ctx_total < cur_ctx:
+                    new_cmd = list(cmd)
+                    new_cmd[i + 1] = str(new_ctx_total)
+                    return (
+                        new_cmd,
+                        new_ctx_per_slot,
+                        f"reducing context to {new_ctx_total} ({new_ctx_per_slot}/slot)",
+                    )
+            break
+
+    return None
+
+
 def _tail_log(path: Path, lines: int = 20) -> str:
     try:
         data = path.read_text(encoding="utf-8", errors="replace").splitlines()
@@ -247,14 +806,142 @@ def _tail_log(path: Path, lines: int = 20) -> str:
         return "(no log output)"
 
 
-def ensure_local_server(model: dict, models_dir: Path, slots: int) -> None:
+def _verify_started_server(
+    mode: str,
+    launch_config: Optional[dict],
+    eff_slots: int,
+    ctx_per_slot: int,
+) -> None:
+    """Inspect SERVER_LOG and /props after startup to report and verify actual GPU offload."""
+    log_text = ""
+    try:
+        log_text = SERVER_LOG.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        pass
+    offload = hw.parse_llama_server_log_offload(log_text)
+    props = get_running_server_props()
+
+    actual_slots = props.get("total_slots") if isinstance(props, dict) else None
+    actual_ctx = None
+    if isinstance(props, dict):
+        dgs = props.get("default_generation_settings")
+        if isinstance(dgs, dict) and dgs.get("n_ctx"):
+            actual_ctx = int(dgs["n_ctx"])
+    if actual_ctx is None:
+        actual_ctx = offload.get("n_ctx")
+
+    off_layers = offload.get("offloaded_layers")
+    tot_layers = offload.get("total_layers")
+    parts: list[str] = []
+    if off_layers is not None and tot_layers is not None:
+        parts.append(f"{off_layers}/{tot_layers} layers on GPU")
+    if actual_ctx is not None:
+        parts.append(f"ctx {actual_ctx}")
+    if actual_slots is not None:
+        parts.append(f"{actual_slots} slot(s)")
+    if off_layers is not None and tot_layers is not None:
+        print(f"Verified server offload: {' · '.join(parts)}")
+    else:
+        detail = f"props: {' · '.join(parts)}" if parts else "no offload metrics"
+        print(f"Server ready ({detail}) (GPU layer offload count not reported in server log)")
+        if mode in ("GPU", "Combined"):
+            print(
+                f"NOTE: Requested {mode} mode, but GPU offload count could not be confirmed from the server log."
+            )
+
+    if off_layers is not None:
+        if mode == "CPU" and off_layers > 0:
+            print(f"WARNING: Requested CPU mode, but server offloaded {off_layers} layer(s) to GPU.")
+        elif mode == "GPU" and tot_layers and off_layers < tot_layers:
+            print(
+                f"WARNING: Requested full GPU mode, but only {off_layers}/{tot_layers} layers reached GPU "
+                "(likely constrained by VRAM / --fit)."
+            )
+        elif mode == "Combined" and off_layers == 0:
+            print("WARNING: Requested Combined mode, but 0 layers were offloaded to GPU.")
+        elif (
+            isinstance(launch_config, dict)
+            and not launch_config.get("fit")
+            and launch_config.get("ngl") is not None
+            and tot_layers
+            and 0 < int(launch_config["ngl"]) < tot_layers
+            and off_layers != int(launch_config["ngl"])
+        ):
+            print(
+                f"WARNING: Tuned config requested {int(launch_config['ngl'])} GPU layer(s), "
+                f"but server actually offloaded {off_layers}/{tot_layers}."
+            )
+    if actual_slots is not None and int(actual_slots) != eff_slots:
+        print(f"WARNING: Requested {eff_slots} slot(s), but server reports {actual_slots}.")
+
+
+def ensure_local_server(
+    model: dict,
+    models_dir: Path,
+    slots: int,
+    hw_profile: Optional[dict] = None,
+    compute_override: str = "auto",
+) -> int:
+    """Start local llama.cpp server if needed. Returns effective ctx_per_slot."""
     global _SERVER_PROC
     model_id = model["id"]
+    override = (compute_override or "auto").strip().lower()
+
+    resolved_gguf = hs.resolve_model_gguf_for_bench(model, models_dir)
+    live_mem = hw.probe_live_memory(hw_profile) if hw_profile is not None else {}
+
+    ev: Optional[dict] = None
+    launch_config: Optional[dict] = None
+    if hw_profile is not None:
+        ev = hw.evaluate_model(
+            model,
+            hw_profile,
+            compute_override=override,
+            slots=slots,
+            model_path=resolved_gguf,
+            live_vram_free_gib=live_mem.get("vram_free_gib"),
+            live_ram_avail_gib=live_mem.get("ram_avail_gib"),
+        )
+        mode = ev["mode"]
+        launch_config = ev.get("launch_config")
+        if slots == 1:
+            eff_slots = 1
+            ctx_per_slot = int(ev["rec_single_ctx"])
+        else:
+            eff_slots = int(ev["rec_slots"])
+            ctx_per_slot = int(ev["rec_single_ctx"]) if eff_slots == 1 else int(ev["rec_parallel_ctx"])
+    else:
+        mode = "Combined"
+        eff_slots = slots
+        ctx_per_slot = int(model["single_ctx"]) if eff_slots == 1 else int(model["parallel_ctx"])
+
+    ctx_total = ctx_per_slot * eff_slots
+
     running_ids = get_running_model_ids()
     if running_ids is not None:
         if model_id in running_ids:
-            print(f"Reusing already-running local model server ({model_id}) on http://127.0.0.1:8080")
-            return
+            props = get_running_server_props()
+            r_slots = props.get("total_slots") if isinstance(props, dict) else None
+            r_ctx = None
+            if isinstance(props, dict):
+                dgs = props.get("default_generation_settings")
+                if isinstance(dgs, dict) and dgs.get("n_ctx"):
+                    r_ctx = int(dgs["n_ctx"])
+            detail = ""
+            if r_slots or r_ctx:
+                detail = f" (running: slots={r_slots or '?'}, n_ctx={r_ctx or '?'})"
+            print(f"Reusing already-running local model server ({model_id}) on http://127.0.0.1:8080{detail}")
+            if (
+                override != "auto"
+                or launch_config is not None
+                or (r_slots is not None and int(r_slots) != eff_slots)
+                or (r_ctx is not None and int(r_ctx) != ctx_per_slot)
+            ):
+                print(
+                    "WARNING: Existing llama-server is being reused as-is; it may NOT reflect your current "
+                    "compute mode, tuned benchmark config, slots, or context size. Stop it to apply changes."
+                )
+            return int(r_ctx) if (r_ctx is not None and int(r_ctx) > 0) else ctx_per_slot
         served = ", ".join(running_ids) if running_ids else "unknown"
         print(
             f"ERROR: Port 8080 is already serving a different model ({served}); "
@@ -263,8 +950,36 @@ def ensure_local_server(model: dict, models_dir: Path, slots: int) -> None:
         )
         sys.exit(1)
 
-    if model["kind"] == "launcher":
-        key = "single_launcher" if slots == 1 else "parallel_launcher"
+    if ev is not None and mode == "Too Big":
+        print(
+            f"WARNING: {model['label']} appears to exceed currently available RAM/VRAM "
+            "(trying to launch anyway; consider a smaller model or closing GPU apps)."
+        )
+
+    has_custom_launcher = (
+        bool(model.get("single_launcher"))
+        and bool(model.get("parallel_launcher"))
+        and hs.has_launcher_installed(model)
+    )
+    use_launcher = should_use_custom_launcher(
+        model,
+        override,
+        launch_config,
+        has_custom_launcher,
+        resolved_gguf,
+    )
+    if has_custom_launcher and not use_launcher:
+        reason = f"COMPUTE_MODE={override}" if override != "auto" else "saved tuned benchmark"
+        print(f"Bypassing custom launcher script to apply {reason} directly via llama-server.")
+    elif has_custom_launcher and use_launcher and (override != "auto" or launch_config is not None):
+        print(
+            "WARNING: Could not locate GGUF file for direct launch; falling back to custom launcher script "
+            "(compute override / tuned config will not apply)."
+        )
+
+    supports_fit = False
+    if use_launcher:
+        key = "single_launcher" if eff_slots == 1 else "parallel_launcher"
         lpath = hs.launcher_path(model.get(key))
         if lpath is None or not lpath.is_file():
             print(f"ERROR: Launcher script is missing: {lpath}", file=sys.stderr)
@@ -273,7 +988,7 @@ def ensure_local_server(model: dict, models_dir: Path, slots: int) -> None:
         env = hs.augmented_env()
         print(f"Starting local model server ({model['label']}) via {lpath} ...")
     else:
-        mpath = hs.model_file_path(model, models_dir)
+        mpath = resolved_gguf if resolved_gguf is not None else hs.model_file_path(model, models_dir)
         if mpath is None or not mpath.is_file() or mpath.stat().st_size == 0:
             print(f"ERROR: Model file is missing or empty: {mpath}", file=sys.stderr)
             sys.exit(1)
@@ -282,7 +997,7 @@ def ensure_local_server(model: dict, models_dir: Path, slots: int) -> None:
             print("ERROR: llama.cpp server binary not found. Run 'harness setup' to install it.", file=sys.stderr)
             sys.exit(1)
         cmd_prefix, extra_env, rt_label = runtime
-        ctx_total = int(model["single_ctx"]) if slots == 1 else int(model["parallel_ctx"]) * slots
+        supports_fit = hw._probe_llama_server_supports_fit(cmd_prefix, extra_env)
         threads = hs.detect_threads()
         cmd = list(cmd_prefix) + [
             "--model",
@@ -304,7 +1019,7 @@ def ensure_local_server(model: dict, models_dir: Path, slots: int) -> None:
             "--ubatch-size",
             "256",
             "--parallel",
-            str(slots),
+            str(eff_slots),
             "--kv-unified",
             "--slot-prompt-similarity",
             "0.5",
@@ -314,12 +1029,20 @@ def ensure_local_server(model: dict, models_dir: Path, slots: int) -> None:
             "q8_0",
             "--cache-type-v",
             "q8_0",
-            "--fit",
-            "on",
-            "--fit-target",
-            "1024",
             "--jinja",
         ]
+        compute_flags, compute_note = build_compute_flags(
+            mode,
+            override,
+            ev,
+            launch_config,
+            supports_fit,
+            live_mem.get("vram_free_gib"),
+        )
+        cmd.extend(compute_flags)
+        if compute_note:
+            print(f"  {compute_note}")
+
         mcp_cfg_raw = os.environ.get("HARNESS_LLAMA_MCP_CONFIG", "").strip()
         mcp_cfg = Path(os.path.expanduser(mcp_cfg_raw)) if mcp_cfg_raw else (Path.home() / "AI" / "mcp" / "servers.json")
         if mcp_cfg.is_file():
@@ -327,48 +1050,86 @@ def ensure_local_server(model: dict, models_dir: Path, slots: int) -> None:
         cmd.extend(model.get("extra_flags") or [])
         env = hs.augmented_env()
         env.update(extra_env)
-        print(f"Starting local model server ({model['label']}, ctx {ctx_total}, slots {slots}) via {rt_label} ...")
+        print(
+            f"Starting local model server ({model['label']}, mode {mode}, "
+            f"ctx {ctx_total}, slots {eff_slots}) via {rt_label} ..."
+        )
 
     SERVER_LOG.parent.mkdir(parents=True, exist_ok=True)
-    log_fh = open(SERVER_LOG, "w", encoding="utf-8", errors="replace")
-    try:
-        _SERVER_PROC = subprocess.Popen(cmd, stdout=log_fh, stderr=subprocess.STDOUT, env=env)
-    except OSError as exc:
-        log_fh.close()
-        print(f"ERROR: Failed to launch llama.cpp server: {exc}", file=sys.stderr)
-        sys.exit(1)
-    log_fh.close()
-    print(f"Server log: {SERVER_LOG} (PID {_SERVER_PROC.pid})")
-
     max_wait = 120
-    for waited in range(max_wait):
-        if get_running_model_ids() is not None:
-            print(f"Local model server is ready on http://127.0.0.1:8080 ({waited}s).")
-            return
-        if _SERVER_PROC.poll() is not None:
-            print(
-                f"ERROR: Local model server exited before becoming ready. Last 20 lines of {SERVER_LOG}:\n"
-                + _tail_log(SERVER_LOG, 20),
-                file=sys.stderr,
-            )
-            _SERVER_PROC = None
+    oom_retries = 0
+    while True:
+        log_fh = open(SERVER_LOG, "w", encoding="utf-8", errors="replace")
+        try:
+            _SERVER_PROC = subprocess.Popen(cmd, stdout=log_fh, stderr=subprocess.STDOUT, env=env)
+        except OSError as exc:
+            log_fh.close()
+            print(f"ERROR: Failed to launch llama.cpp server: {exc}", file=sys.stderr)
             sys.exit(1)
-        if waited == 0 or waited % 10 == 0:
-            print(f"Waiting for local model server... ({waited}s/{max_wait}s)")
-        time.sleep(1)
+        log_fh.close()
+        print(f"Server log: {SERVER_LOG} (PID {_SERVER_PROC.pid})")
 
-    print(
-        f"ERROR: Timed out after {max_wait}s waiting for http://127.0.0.1:8080.\n"
-        f"Last 20 lines of {SERVER_LOG}:\n" + _tail_log(SERVER_LOG, 20),
-        file=sys.stderr,
-    )
-    sys.exit(1)
+        should_retry = False
+        for waited in range(max_wait):
+            if get_running_model_ids() is not None:
+                print(f"Local model server is ready on http://127.0.0.1:8080 ({waited}s).")
+                _verify_started_server(mode, launch_config, eff_slots, ctx_per_slot)
+                return ctx_per_slot
+            if _SERVER_PROC.poll() is not None:
+                tail = _tail_log(SERVER_LOG, 30)
+                if oom_retries < 2 and not use_launcher and _is_oom_server_log(tail):
+                    step = _build_oom_reduced_offload_or_ctx_cmd(cmd, eff_slots, supports_fit)
+                    if step is not None:
+                        fallback_cmd, new_ctx_per_slot, reason = step
+                        print(f"WARNING: llama-server ran out of memory; retrying ({reason})...")
+                        cmd = fallback_cmd
+                        if new_ctx_per_slot is not None:
+                            ctx_per_slot = new_ctx_per_slot
+                        oom_retries += 1
+                        should_retry = True
+                        _SERVER_PROC = None
+                        break
+                print(
+                    f"ERROR: Local model server exited before becoming ready. Last 20 lines of {SERVER_LOG}:\n"
+                    + _tail_log(SERVER_LOG, 20),
+                    file=sys.stderr,
+                )
+                _SERVER_PROC = None
+                sys.exit(1)
+            if waited == 0 or waited % 10 == 0:
+                print(f"Waiting for local model server... ({waited}s/{max_wait}s)")
+            time.sleep(1)
+
+        if should_retry:
+            continue
+
+        print(
+            f"ERROR: Timed out after {max_wait}s waiting for http://127.0.0.1:8080.\n"
+            f"Last 20 lines of {SERVER_LOG}:\n" + _tail_log(SERVER_LOG, 20),
+            file=sys.stderr,
+        )
+        sys.exit(1)
 
 
 def _discover_agent_names() -> list[str]:
     agents_dir = WORKSPACE / ".opencode" / "agents"
-    names = sorted(p.stem for p in agents_dir.glob("*.md"))
-    return names if names else ["chief-of-staff", "developer", "reviewer", "researcher"]
+    names: list[str] = []
+    for p in sorted(agents_dir.glob("*.md")):
+        agent_id = p.stem
+        try:
+            head = p.read_text(encoding="utf-8", errors="replace").splitlines()[:15]
+            if head and head[0].strip() == "---":
+                for line in head[1:]:
+                    if line.strip() == "---":
+                        break
+                    m = re.match(r"^name:\s*(.+?)\s*$", line)
+                    if m:
+                        agent_id = m.group(1).strip().strip("\"'")
+                        break
+        except OSError:
+            pass
+        names.append(agent_id)
+    return names if names else ["Chief", "developer", "reviewer", "researcher"]
 
 
 def _patch_prompter_copy(prompter_path: Path, workspace: Path) -> None:
@@ -414,9 +1175,21 @@ def prepare_runtime_config_dir(workspace: Path) -> Path:
     dst_agents = rdir / "agents"
     if src_agents.is_dir():
         shutil.copytree(src_agents, dst_agents)
-        prompter_copy = dst_agents / "prompter.md"
-        if prompter_copy.is_file():
-            _patch_prompter_copy(prompter_copy, workspace)
+        for agent_file in ("prompter.md", "session-trace.md"):
+            agent_copy = dst_agents / agent_file
+            if agent_copy.is_file():
+                _patch_prompter_copy(agent_copy, workspace)
+
+    for subdir in ("themes", "plugins", "skills"):
+        src_dir = workspace / ".opencode" / subdir
+        dst_dir = rdir / subdir
+        if src_dir.is_dir():
+            shutil.copytree(src_dir, dst_dir)
+
+    for skill_rel in ("session-trace-review/SKILL.md", "prompt-drafting/SKILL.md"):
+        skill_copy = rdir / "skills" / skill_rel
+        if skill_copy.is_file():
+            _patch_prompter_copy(skill_copy, workspace)
 
     pref_dirs = [Path.home() / ".config" / "opencode"]
     if hs.IS_WINDOWS and os.environ.get("APPDATA"):
@@ -433,11 +1206,51 @@ def prepare_runtime_config_dir(workspace: Path) -> Path:
     return rdir
 
 
-def build_local_config(target_dir: Path, model: dict) -> str:
+def _build_stack_agents_config(
+    stack_id: str,
+    default_model_ref: str,
+    api_model_ref: Optional[str] = None,
+) -> tuple[str, dict]:
+    """Return (default_agent, agents_cfg) enabling only the selected stack's agents."""
+    spec = get_agent_stack_spec(stack_id)
+    active_set = set(spec["active_agents"])
+    api_set = set(spec["api_agents"]) if api_model_ref else set()
+
+    all_names = list(_discover_agent_names())
+    for stack_spec in AGENT_STACKS.values():
+        for name in stack_spec["active_agents"]:
+            if name not in all_names:
+                all_names.append(name)
+
+    agents: dict = {
+        "build": {"disabled": True},
+        "plan": {"disabled": True},
+    }
+    for name in all_names:
+        if name in active_set:
+            model_ref = api_model_ref if (api_model_ref and name in api_set) else default_model_ref
+            agents[name] = {"model": model_ref}
+        else:
+            agents[name] = {"disabled": True}
+    return spec["default_agent"], agents
+
+
+def build_local_config(
+    target_dir: Path,
+    model: dict,
+    ctx_limit: Optional[int] = None,
+    supports_tools: Optional[bool] = None,
+    stack: str = "team",
+) -> str:
     model_id = model["id"]
     local_ref = f"local/{model_id}"
-    agent_names = _discover_agent_names()
+    spec = get_agent_stack_spec(stack)
+    default_ctx = model["single_ctx"] if spec["local_slots"] == 1 else model["parallel_ctx"]
+    eff_ctx = int(ctx_limit if ctx_limit is not None else default_ctx)
+    tools_ok = bool(model.get("tools", True)) if supports_tools is None else bool(supports_tools)
+    default_agent, agents = _build_stack_agents_config(stack, default_model_ref=local_ref)
     cfg: dict = {
+        "default_agent": default_agent,
         "model": {"providerID": "local", "model": model_id},
         "providers": {
             "local": {
@@ -445,28 +1258,40 @@ def build_local_config(target_dir: Path, model: dict) -> str:
                     model_id: {
                         "modelID": model_id,
                         "name": model["label"],
-                        "capabilities": {"tools": True, "input": ["text"], "output": ["text"]},
-                        "limit": {"context": int(model["parallel_ctx"]), "output": 8192},
+                        "capabilities": {"tools": tools_ok, "input": ["text"], "output": ["text"]},
+                        "limit": {"context": eff_ctx, "output": 8192},
                     }
                 }
             }
         },
-        "agents": {name: {"model": local_ref} for name in agent_names},
+        "agents": agents,
     }
     if target_dir.resolve() != WORKSPACE.resolve():
         cfg["instructions"] = [str(WORKSPACE / "AGENTS.md")]
     return json.dumps(cfg)
 
 
-def build_api_config(target_dir: Path, local_model: dict, api_model: str, base_url: str) -> str:
+def build_api_config(
+    target_dir: Path,
+    local_model: dict,
+    api_model: str,
+    base_url: str,
+    ctx_limit: Optional[int] = None,
+    supports_tools: Optional[bool] = None,
+    provider_name: str = "Custom OpenAI-Compatible API",
+    stack: str = "team",
+) -> str:
     local_id = local_model["id"]
     local_ref = f"local/{local_id}"
-    agent_names = _discover_agent_names()
-    agents = {
-        name: {"model": f"cloud/{api_model}" if name == "developer" else local_ref}
-        for name in agent_names
-    }
+    eff_ctx = int(ctx_limit if ctx_limit is not None else local_model["single_ctx"])
+    tools_ok = bool(local_model.get("tools", True)) if supports_tools is None else bool(supports_tools)
+    default_agent, agents = _build_stack_agents_config(
+        stack,
+        default_model_ref=local_ref,
+        api_model_ref=f"cloud/{api_model}",
+    )
     cfg: dict = {
+        "default_agent": default_agent,
         "model": {"providerID": "local", "model": local_id},
         "providers": {
             "local": {
@@ -474,13 +1299,13 @@ def build_api_config(target_dir: Path, local_model: dict, api_model: str, base_u
                     local_id: {
                         "modelID": local_id,
                         "name": local_model["label"],
-                        "capabilities": {"tools": True, "input": ["text"], "output": ["text"]},
-                        "limit": {"context": int(local_model["single_ctx"]), "output": 8192},
+                        "capabilities": {"tools": tools_ok, "input": ["text"], "output": ["text"]},
+                        "limit": {"context": eff_ctx, "output": 8192},
                     }
                 }
             },
             "cloud": {
-                "name": "Custom OpenAI-Compatible API",
+                "name": provider_name or "Custom OpenAI-Compatible API",
                 "package": "@opencode/ai/providers/openai-compatible",
                 "env": ["CLOUD_CODER_API_KEY"],
                 "settings": {
@@ -505,6 +1330,70 @@ def build_api_config(target_dir: Path, local_model: dict, api_model: str, base_u
     return json.dumps(cfg)
 
 
+def build_cloud_only_config(
+    target_dir: Path,
+    api_model: str,
+    base_url: str,
+    provider_name: str = "Custom OpenAI-Compatible API",
+    stack: str = "team",
+) -> str:
+    cloud_ref = f"cloud/{api_model}"
+    default_agent, agents = _build_stack_agents_config(stack, default_model_ref=cloud_ref)
+    cfg: dict = {
+        "default_agent": default_agent,
+        "model": {"providerID": "cloud", "model": api_model},
+        "providers": {
+            "cloud": {
+                "name": provider_name or "Custom OpenAI-Compatible API",
+                "package": "@opencode/ai/providers/openai-compatible",
+                "env": ["CLOUD_CODER_API_KEY"],
+                "settings": {
+                    "baseURL": base_url,
+                    "headerTimeout": 300000,
+                    "chunkTimeout": 600000,
+                },
+                "models": {
+                    api_model: {
+                        "modelID": api_model,
+                        "name": api_model,
+                        "capabilities": {"tools": True, "input": ["text"], "output": ["text"]},
+                        "limit": {"context": 131072, "output": 8192},
+                    }
+                },
+            },
+        },
+        "agents": agents,
+    }
+    if target_dir.resolve() != WORKSPACE.resolve():
+        cfg["instructions"] = [str(WORKSPACE / "AGENTS.md")]
+    return json.dumps(cfg)
+
+
+def build_cli_config() -> str:
+    """Return inline CLI config JSON applying Harness theme and preserving window title."""
+    return json.dumps({
+        "theme": {"name": "harness", "mode": "dark"},
+        "terminal": {"title": False},
+        "highlights": False,
+    })
+
+
+def _set_terminal_title(title: str) -> None:
+    if hs.IS_WINDOWS:
+        try:
+            import ctypes
+
+            ctypes.windll.kernel32.SetConsoleTitleW(title)
+        except Exception:
+            pass
+    elif sys.stdout.isatty():
+        try:
+            sys.stdout.write(f"\033]0;{title}\007")
+            sys.stdout.flush()
+        except OSError:
+            pass
+
+
 def _run_opencode(target_dir: Path, cfg_json: str, api_key: str) -> int:
     opencode_bin = hs.find_opencode()
     if opencode_bin is None:
@@ -514,6 +1403,8 @@ def _run_opencode(target_dir: Path, cfg_json: str, api_key: str) -> int:
     env = hs.augmented_env(extra_paths=[WORKSPACE / "bin"])
     env["CLOUD_CODER_API_KEY"] = api_key
     env["OPENCODE_CONFIG_CONTENT"] = cfg_json
+    env["OPENCODE_CLI_CONFIG_CONTENT"] = build_cli_config()
+    _set_terminal_title(f"Harness — {target_dir.name}")
 
     if hs.IS_WINDOWS and opencode_bin.suffix.lower() in (".cmd", ".bat"):
         cmd = ["cmd.exe", "/c", str(opencode_bin), "--standalone"]
@@ -532,12 +1423,18 @@ def _run_opencode(target_dir: Path, cfg_json: str, api_key: str) -> int:
         cleanup_runtime()
 
 
-def ensure_ready_for_launch(allow_interactive: bool = True) -> bool:
+def ensure_ready_for_launch(allow_interactive: bool = True, require_local_model: bool = True) -> bool:
     cfg = load_env_vars()
     models_dir = get_models_dir(cfg)
+    has_opencode = hs.find_opencode() is not None
     ready = hs.env_is_ready()
     has_models = len(hs.get_installed_models(models_dir)) > 0
+    has_api_profiles = len(get_saved_api_profiles()) > 0
+    if not require_local_model and has_opencode:
+        return True
     if ready and has_models:
+        return True
+    if not require_local_model and has_opencode and has_api_profiles:
         return True
     if not allow_interactive or not sys.stdin.isatty():
         if not ready:
@@ -549,7 +1446,9 @@ def ensure_ready_for_launch(allow_interactive: bool = True) -> bool:
     hs.run_setup_wizard(WORKSPACE, models_dir, on_model_installed=_persist_default_local_model, force=False)
     cfg = load_env_vars()
     models_dir = get_models_dir(cfg)
-    return hs.env_is_ready() and len(hs.get_installed_models(models_dir)) > 0
+    if not require_local_model and hs.find_opencode() is not None:
+        return True
+    return hs.env_is_ready() and (len(hs.get_installed_models(models_dir)) > 0 or len(get_saved_api_profiles()) > 0)
 
 
 def resolve_active_local_model(cli_model_id: str, cfg: dict[str, str], allow_download_prompt: bool) -> dict:
@@ -564,8 +1463,8 @@ def resolve_active_local_model(cli_model_id: str, cfg: dict[str, str], allow_dow
                 print(f"  - {m['id']} ({m['label']}){tag}", file=sys.stderr)
             sys.exit(1)
         if not hs.is_model_installed(model, models_dir):
-            if model.get("starter") and allow_download_prompt and sys.stdin.isatty():
-                print(f"\n'{model['label']}' is not downloaded yet (~{model['size_gib']:.2f} GiB).")
+            if hs.is_model_downloadable(model) and allow_download_prompt and sys.stdin.isatty():
+                print(f"\n'{model['label']}' is not downloaded yet (~{float(model.get('size_gib') or 0):.2f} GiB).")
                 ans = input("Download it from Hugging Face now? [Y/n]: ").strip().lower()
                 if ans in ("", "y", "yes"):
                     if hs.download_model(model, models_dir):
@@ -573,7 +1472,7 @@ def resolve_active_local_model(cli_model_id: str, cfg: dict[str, str], allow_dow
                         return model
                     sys.exit(1)
             msg = f"ERROR: Model '{model['id']}' is not installed in {models_dir}."
-            if model.get("starter"):
+            if hs.is_model_downloadable(model):
                 msg += " Run 'harness models' to download it."
             print(msg, file=sys.stderr)
             sys.exit(1)
@@ -657,29 +1556,59 @@ def probe_api_models(base_url: str, api_key: str) -> tuple[bool, list[str], str]
     return (True, models[:25], f"Connected ({len(models)} model(s) listed)")
 
 
-def configure_api_wizard() -> bool:
-    """Guided 3-step end-user BYO-API setup."""
-    cfg = load_env_vars()
-    print("\n=== Configure Your Own OpenAI-Compatible API (BYO-API) ===")
-    print("Stored locally in:")
-    print(f"  {ENV_FILE} (private file, never inside the repo)")
+def configure_api_wizard(existing_profile: Optional[dict] = None) -> Optional[dict]:
+    """Guided setup to add or edit a saved OpenAI-compatible API agent profile."""
+    is_edit = existing_profile is not None
+    existing_profiles = get_saved_api_profiles()
+    title = (
+        f"Edit Saved API Agent — {existing_profile['name']}"
+        if is_edit
+        else "Add a Saved OpenAI-Compatible API Agent (BYO-API)"
+    )
+    print(f"\n=== {title} ===")
+    print("Stored privately on this machine in:")
+    print(f"  {API_PROFILES_FILE} (0600 private file, NEVER inside the Harness repo)")
     print("Examples: https://api.openai.com/v1, https://openrouter.ai/api/v1, etc.\n")
 
-    current_url = cfg.get("CLOUD_CODER_BASE_URL", "")
+    # Offer quick endpoint reuse when adding a new profile and endpoints already exist
+    unique_endpoints: list[tuple[str, str]] = []
+    if not is_edit and existing_profiles:
+        seen_urls: set[str] = set()
+        for p in existing_profiles:
+            u = p["base_url"].rstrip("/")
+            if u not in seen_urls:
+                seen_urls.add(u)
+                unique_endpoints.append((u, p["api_key"]))
+        if unique_endpoints:
+            print("Saved endpoints (enter a number to reuse its Base URL + saved API key, or paste a new URL):")
+            for idx, (u, _k) in enumerate(unique_endpoints, start=1):
+                print(f"  {idx}) {u}")
+            print("")
+
+    current_url = existing_profile["base_url"] if is_edit else ""
     url_prompt = f"1) API Base URL [{current_url}]: " if current_url else "1) API Base URL: "
-    new_url = input(url_prompt).strip() or current_url
+    raw_url = input(url_prompt).strip()
+    reused_key = existing_profile["api_key"] if is_edit else ""
+    if not raw_url:
+        new_url = current_url
+    elif not is_edit and raw_url.isdigit() and 1 <= int(raw_url) <= len(unique_endpoints):
+        new_url, reused_key = unique_endpoints[int(raw_url) - 1]
+        print(f"  Reusing endpoint: {new_url}")
+    else:
+        new_url = raw_url
+
     if not is_valid_http_url(new_url):
         print("Invalid URL. Must start with http:// or https:// and contain no spaces or quotes.")
-        return False
+        return None
 
-    key_hint = " (leave blank to keep current)" if api_key_is_set(cfg) else ""
+    key_hint = " (leave blank to reuse saved key)" if _api_key_is_valid(reused_key) else ""
     new_key = getpass.getpass(f"2) API Key{key_hint} (input hidden): ").strip()
     if not new_key:
-        if api_key_is_set(cfg):
-            new_key = cfg["CLOUD_CODER_API_KEY"]
+        if _api_key_is_valid(reused_key):
+            new_key = reused_key
         else:
             print("API key cannot be empty. Cancelled.")
-            return False
+            return None
 
     available_models: list[str] = []
     test_ans = input("Test connection and list available models? [Y/n]: ").strip().lower()
@@ -696,125 +1625,262 @@ def configure_api_wizard() -> bool:
         elif not ok:
             cont = input("Connection check failed. Save manually anyway? [y/N]: ").strip().lower()
             if cont not in ("y", "yes"):
-                return False
+                return None
 
-    current_model = cfg.get("CLOUD_CODER_MODEL", "")
+    current_model = existing_profile["model"] if is_edit else ""
     if available_models:
-        model_prompt = (
-            f"3) Developer Model ID or number [1-{len(available_models)}] [{current_model}]: "
-            if current_model
-            else f"3) Developer Model ID or number [1-{len(available_models)}]: "
-        )
+        if is_edit:
+            model_prompt = f"3) Model ID or number [1-{len(available_models)}] [{current_model}]: "
+        else:
+            model_prompt = f"3) Model ID or number(s) [1-{len(available_models)}, e.g. 1 or 1,3,5]: "
     else:
-        model_prompt = f"3) Developer Model ID [{current_model}]: " if current_model else "3) Developer Model ID: "
+        model_prompt = f"3) Model ID [{current_model}]: " if current_model else "3) Model ID: "
 
     chosen = input(model_prompt).strip()
-    if chosen.isdigit() and available_models:
+    selected_models: list[str] = []
+    if not is_edit and available_models and re.fullmatch(r"\d+(?:\s*,\s*\d+)*", chosen):
+        for tok in chosen.split(","):
+            idx = int(tok.strip())
+            if not (1 <= idx <= len(available_models)):
+                print(f"Invalid model number: {idx}. Cancelled.")
+                return None
+            mid = available_models[idx - 1]
+            if mid not in selected_models:
+                selected_models.append(mid)
+    elif chosen.isdigit() and available_models:
         idx = int(chosen)
         if 1 <= idx <= len(available_models):
-            new_model = available_models[idx - 1]
+            selected_models = [available_models[idx - 1]]
         else:
             print("Invalid model number. Cancelled.")
-            return False
+            return None
     else:
-        new_model = chosen or current_model
+        single = chosen or current_model
+        if single:
+            selected_models = [single]
 
-    if not new_model:
+    if not selected_models:
         print("Model ID cannot be empty. Cancelled.")
-        return False
+        return None
 
-    cfg["CLOUD_CODER_BASE_URL"] = new_url.rstrip("/")
-    cfg["CLOUD_CODER_API_KEY"] = new_key
-    cfg["CLOUD_CODER_MODEL"] = new_model
-    save_env_vars(cfg)
-    print(f"\nSaved BYO-API configuration to {ENV_FILE}:")
-    print(f"  Base URL: {cfg['CLOUD_CODER_BASE_URL']}")
-    print(f"  Model:    {cfg['CLOUD_CODER_MODEL']}")
-    print("  API Key:  SET (hidden)")
-    return True
+    if is_edit:
+        new_model = selected_models[0]
+        suggested_name = existing_profile["name"] if new_model == current_model else _default_profile_name(new_url, new_model)
+        new_name = input(f"4) Display name [{suggested_name}]: ").strip() or suggested_name
+        saved = upsert_api_profile(
+            name=new_name,
+            base_url=new_url.rstrip("/"),
+            api_key=new_key,
+            model=new_model,
+            profile_id=existing_profile["id"],
+            make_active=True,
+        )
+        print(f"\nSaved API agent '{saved['name']}' (id: {saved['id']}) to {API_PROFILES_FILE}:")
+        print(f"  Base URL: {saved['base_url']}")
+        print(f"  Model:    {saved['model']}")
+        print("  API Key:  SET (hidden)")
+        return saved
+
+    last_saved: Optional[dict] = None
+    for mid in selected_models:
+        auto_name = _default_profile_name(new_url, mid)
+        last_saved = upsert_api_profile(
+            name=auto_name,
+            base_url=new_url.rstrip("/"),
+            api_key=new_key,
+            model=mid,
+            make_active=True,
+        )
+    if len(selected_models) == 1 and last_saved is not None:
+        print(f"\nSaved API agent '{last_saved['name']}' (id: {last_saved['id']}) to {API_PROFILES_FILE}:")
+        print(f"  Base URL: {last_saved['base_url']}")
+        print(f"  Model:    {last_saved['model']}")
+        print("  API Key:  SET (hidden)")
+    else:
+        print(f"\nSaved {len(selected_models)} API agents to {API_PROFILES_FILE}:")
+        for mid in selected_models:
+            print(f"  - {_default_profile_name(new_url, mid)} ({mid})")
+        print(f"  Base URL: {new_url.rstrip('/')}")
+        print("  API Key:  SET (hidden)")
+    return last_saved
 
 
-def launch_local(target_dir: Path, model: dict) -> int:
+def _resolve_api_profile_for_launch(
+    api_profile: Optional[dict] = None,
+    api_profile_query: str = "",
+) -> Optional[dict]:
+    """Resolve which saved API profile to launch with, prompting setup if none exist."""
+    if api_profile is not None:
+        set_active_api_profile(api_profile["id"])
+        return api_profile
+
+    if api_profile_query:
+        found = find_api_profile(api_profile_query)
+        if found is None:
+            print(f"ERROR: Saved API profile not found: '{api_profile_query}'", file=sys.stderr)
+            saved = get_saved_api_profiles()
+            if saved:
+                print("Saved API profiles:", file=sys.stderr)
+                for p in saved:
+                    print(f"  - {p['id']} ({p['name']} · {p['model']})", file=sys.stderr)
+            else:
+                print("No saved API profiles yet. Run 'harness settings' to add one.", file=sys.stderr)
+            return None
+        set_active_api_profile(found["id"])
+        return found
+
+    active = get_active_api_profile()
+    if active is not None:
+        return active
+
+    if sys.stdin.isatty():
+        print("\nNo saved API agents configured yet.")
+        ans = input("Set up your own OpenAI-compatible API now? [Y/n]: ").strip().lower()
+        if ans in ("", "y", "yes"):
+            return configure_api_wizard()
+        return None
+
+    print(
+        f"ERROR: No saved API agents configured in {API_PROFILES_FILE}.\n"
+        "Run 'harness settings' to add an API Base URL, API Key, and Model ID.",
+        file=sys.stderr,
+    )
+    return None
+
+
+def launch_local(target_dir: Path, model: dict, stack_override: str = "") -> int:
     cfg = load_env_vars()
+    stack = get_agent_stack(cfg, stack_override)
+    spec = get_agent_stack_spec(stack)
     models_dir = get_models_dir(cfg)
-    ensure_local_server(model, models_dir, slots=2)
-    cfg_json = build_local_config(target_dir, model)
+    hw_profile = ensure_hardware_profile(models_dir, force=False)
+    compute_mode = get_compute_mode(cfg)
+    tools_ok = hs.model_supports_tools(model, models_dir)
+    if not tools_ok:
+        print(
+            f"WARNING: {model['label']} ({model['id']}) does not support OpenAI tool calling; "
+            "agent tools and delegation will not work.",
+            file=sys.stderr,
+        )
+    ctx_per_slot = ensure_local_server(
+        model,
+        models_dir,
+        slots=int(spec["local_slots"]),
+        hw_profile=hw_profile,
+        compute_override=compute_mode,
+    )
+    cfg_json = build_local_config(
+        target_dir,
+        model,
+        ctx_limit=ctx_per_slot,
+        supports_tools=tools_ok,
+        stack=stack,
+    )
     print(f"Project: {target_dir.name} ({target_dir})")
-    print(f"Launching OpenCode in 100% LOCAL mode ({model['id']}, ctx {model['parallel_ctx']}/slot)...")
+    print(f"Stack:   {format_agent_stack(stack)}")
+    print(f"Launching OpenCode in 100% LOCAL mode ({model['id']}, ctx {ctx_per_slot}/slot)...")
     return _run_opencode(target_dir, cfg_json, api_key="")
 
 
-def launch_api(target_dir: Path, local_model: dict, override_api_model: str = "") -> int:
+def launch_api(
+    target_dir: Path,
+    local_model: dict,
+    override_api_model: str = "",
+    api_profile: Optional[dict] = None,
+    api_profile_query: str = "",
+    stack_override: str = "",
+) -> int:
     cfg = load_env_vars()
-    if not api_is_configured(cfg, override_api_model):
-        if sys.stdin.isatty():
-            print("\nOptional cloud API is not configured yet.")
-            ans = input("Set up your own OpenAI-compatible API now? [Y/n]: ").strip().lower()
-            if ans in ("", "y", "yes"):
-                if not configure_api_wizard():
-                    return 1
-                cfg = load_env_vars()
-            else:
-                return 1
-        else:
-            print(
-                f"ERROR: BYO-API is not configured in {ENV_FILE}.\n"
-                "Run 'harness settings' to set API Base URL, API Key, and Developer Model ID.",
-                file=sys.stderr,
-            )
-            return 1
+    stack = get_agent_stack(cfg, stack_override)
+    spec = get_agent_stack_spec(stack)
+    if not spec["supports_hybrid"]:
+        return launch_cloud_only(
+            target_dir,
+            override_api_model=override_api_model,
+            api_profile=api_profile,
+            api_profile_query=api_profile_query,
+            stack_override=stack,
+        )
 
-    api_model = (override_api_model or cfg["CLOUD_CODER_MODEL"]).strip()
-    base_url = cfg["CLOUD_CODER_BASE_URL"].strip()
+    profile = _resolve_api_profile_for_launch(api_profile=api_profile, api_profile_query=api_profile_query)
+    if profile is None:
+        return 1
+
+    cfg = load_env_vars()
+    api_model = (override_api_model or profile["model"]).strip()
+    base_url = profile["base_url"].strip()
     models_dir = get_models_dir(cfg)
+    hw_profile = ensure_hardware_profile(models_dir, force=False)
+    compute_mode = get_compute_mode(cfg)
 
-    ensure_local_server(local_model, models_dir, slots=1)
-    cfg_json = build_api_config(target_dir, local_model, api_model, base_url)
+    tools_ok = hs.model_supports_tools(local_model, models_dir)
+    if not tools_ok:
+        print(
+            f"WARNING: {local_model['label']} ({local_model['id']}) does not support OpenAI tool calling; "
+            "coordinator delegation and local agent tools will not work.",
+            file=sys.stderr,
+        )
+    ctx_per_slot = ensure_local_server(
+        local_model,
+        models_dir,
+        slots=1,
+        hw_profile=hw_profile,
+        compute_override=compute_mode,
+    )
+    cfg_json = build_api_config(
+        target_dir,
+        local_model,
+        api_model,
+        base_url,
+        ctx_limit=ctx_per_slot,
+        supports_tools=tools_ok,
+        provider_name=profile["name"],
+        stack=stack,
+    )
+    api_roles = "/".join(spec["api_agents"])
     print(f"Project: {target_dir.name} ({target_dir})")
-    print(f"Launching OpenCode in API mode (developer: cloud/{api_model}, local team: {local_model['id']})...")
-    return _run_opencode(target_dir, cfg_json, api_key=cfg["CLOUD_CODER_API_KEY"])
+    print(f"Stack:   {format_agent_stack(stack)}")
+    print(
+        f"Launching OpenCode in API mode ({api_roles}: {profile['name']} / {api_model}, "
+        f"local team: {local_model['id']})..."
+    )
+    return _run_opencode(target_dir, cfg_json, api_key=profile["api_key"])
 
 
-def _change_api_key() -> None:
-    new_key = getpass.getpass("Enter new API key (input hidden): ").strip()
-    if not new_key:
-        print("API key cannot be empty. No change made.")
-        return
+def launch_cloud_only(
+    target_dir: Path,
+    override_api_model: str = "",
+    api_profile: Optional[dict] = None,
+    api_profile_query: str = "",
+    stack_override: str = "",
+) -> int:
     cfg = load_env_vars()
-    cfg["CLOUD_CODER_API_KEY"] = new_key
-    save_env_vars(cfg)
-    print(f"API key updated in {ENV_FILE}.")
+    stack = get_agent_stack(cfg, stack_override)
+    profile = _resolve_api_profile_for_launch(api_profile=api_profile, api_profile_query=api_profile_query)
+    if profile is None:
+        return 1
+
+    api_model = (override_api_model or profile["model"]).strip()
+    base_url = profile["base_url"].strip()
+    cfg_json = build_cloud_only_config(
+        target_dir,
+        api_model,
+        base_url,
+        provider_name=profile["name"],
+        stack=stack,
+    )
+    print(f"Project: {target_dir.name} ({target_dir})")
+    print(f"Stack:   {format_agent_stack(stack)}")
+    print(
+        f"Launching OpenCode in FULL API mode (all active agents: {profile['name']} / {api_model}, "
+        "no local server)..."
+    )
+    return _run_opencode(target_dir, cfg_json, api_key=profile["api_key"])
 
 
-def _change_api_url() -> None:
-    new_url = input("Enter API Base URL (e.g. https://api.openai.com/v1): ").strip()
-    if not is_valid_http_url(new_url):
-        print("Invalid URL. Must start with http:// or https:// and contain no spaces or quotes.")
-        return
-    cfg = load_env_vars()
-    cfg["CLOUD_CODER_BASE_URL"] = new_url.rstrip("/")
-    save_env_vars(cfg)
-    print(f"API Base URL updated to: {cfg['CLOUD_CODER_BASE_URL']}")
-
-
-def _change_api_model() -> None:
-    new_model = input("Enter Developer API Model ID: ").strip()
-    if not new_model:
-        print("Model ID cannot be empty. No change made.")
-        return
-    cfg = load_env_vars()
-    cfg["CLOUD_CODER_MODEL"] = new_model
-    save_env_vars(cfg)
-    print(f"API Developer Model ID updated to: {cfg['CLOUD_CODER_MODEL']}")
-
-
-def _test_saved_api() -> None:
-    cfg = load_env_vars()
-    if not api_key_is_set(cfg) or not is_valid_http_url(cfg.get("CLOUD_CODER_BASE_URL", "")):
-        print("Set both API Base URL and API Key first.")
-        return
-    print(f"Checking {cfg['CLOUD_CODER_BASE_URL'].rstrip('/')}/models ...")
-    ok, found, msg = probe_api_models(cfg["CLOUD_CODER_BASE_URL"], cfg["CLOUD_CODER_API_KEY"])
+def _test_api_profile(profile: dict) -> None:
+    print(f"Checking {profile['base_url'].rstrip('/')}/models for '{profile['name']}' ...")
+    ok, found, msg = probe_api_models(profile["base_url"], profile["api_key"])
     print(f"Result: {msg}")
     if ok and found:
         print("Sample models:")
@@ -822,16 +1888,84 @@ def _test_saved_api() -> None:
             print(f"  - {mid}")
 
 
-def _clear_api_settings() -> None:
-    ans = input("Clear saved API Key, Base URL, and Model ID? [y/N]: ").strip().lower()
-    if ans not in ("y", "yes"):
-        return
-    cfg = load_env_vars()
-    cfg["CLOUD_CODER_API_KEY"] = ""
-    cfg["CLOUD_CODER_BASE_URL"] = ""
-    cfg["CLOUD_CODER_MODEL"] = ""
-    save_env_vars(cfg)
-    print("Saved API settings cleared.")
+def _pick_saved_api_profile(action_label: str) -> Optional[dict]:
+    profiles = get_saved_api_profiles()
+    if not profiles:
+        print("No saved API agents yet.")
+        return None
+    if len(profiles) == 1:
+        return profiles[0]
+    for idx, p in enumerate(profiles, start=1):
+        print(f"  {idx}) {p['model']} ({_format_endpoint_host(p['base_url'])})")
+    raw = input(f"Select API agent to {action_label} [1-{len(profiles)}]: ").strip()
+    if not raw.isdigit() or not (1 <= int(raw) <= len(profiles)):
+        print("Invalid selection.")
+        return None
+    return profiles[int(raw) - 1]
+
+
+def manage_api_profiles_menu() -> None:
+    while True:
+        store = load_api_profiles()
+        profiles = store["profiles"]
+        active_id = store["active_id"]
+
+        print("\n=== Saved API Agents ===")
+        if profiles:
+            print(f"  {'#':<3s} {'Model':<34s} {'Endpoint':<28s}")
+            print("  " + "-" * 68)
+            for idx, p in enumerate(profiles, start=1):
+                mark = " *" if p["id"] == active_id else ""
+                model_col = (p["model"] + mark)[:34]
+                host_col = _format_endpoint_host(p["base_url"])[:28]
+                print(f"  {idx:2d}) {model_col:<34s} {host_col:<28s}")
+            print("  (* = default)")
+        else:
+            print("  (No saved API agents yet.)")
+
+        print("")
+        print("  1) Add API agent(s)")
+        print("  2) Edit")
+        print("  3) Test connection")
+        print("  4) Set default")
+        print("  5) Delete")
+        print("  6) Clear all")
+        print("  7) Back")
+        choice = input("Choose [1-7]: ").strip()
+        if choice == "1":
+            configure_api_wizard()
+        elif choice == "2":
+            target = _pick_saved_api_profile("edit")
+            if target is not None:
+                configure_api_wizard(existing_profile=target)
+        elif choice == "3":
+            target = _pick_saved_api_profile("test")
+            if target is not None:
+                _test_api_profile(target)
+        elif choice == "4":
+            target = _pick_saved_api_profile("set as default")
+            if target is not None:
+                set_active_api_profile(target["id"])
+                print(f"Default API agent set to: {target['model']}")
+        elif choice == "5":
+            target = _pick_saved_api_profile("delete")
+            if target is not None:
+                ans = input(f"Delete '{target['model']}'? [y/N]: ").strip().lower()
+                if ans in ("y", "yes"):
+                    delete_api_profile(target["id"])
+                    print(f"Deleted '{target['model']}'.")
+        elif choice == "6":
+            if not profiles:
+                print("No saved API agents to clear.")
+                continue
+            ans = input(f"Delete ALL {len(profiles)} saved API agent(s)? [y/N]: ").strip().lower()
+            if ans in ("y", "yes"):
+                save_api_profiles({"version": 1, "active_id": "", "profiles": []}, sync_env=True)
+                print("Cleared all saved API agents.")
+        elif choice == "7":
+            return
+        else:
+            print("Invalid option.")
 
 
 def _change_default_local_model() -> None:
@@ -843,7 +1977,8 @@ def _change_default_local_model() -> None:
         return
     print("\nInstalled local models:")
     for idx, m in enumerate(installed, start=1):
-        print(f"  {idx}) {m['id']} — {m['label']}")
+        tag = "" if hs.model_supports_tools(m, models_dir) else " [NO TOOLS]"
+        print(f"  {idx}) {m['id']} — {m['label']}{tag}")
     choice = input(f"Select default local model [1-{len(installed)}]: ").strip()
     if not choice.isdigit() or not (1 <= int(choice) <= len(installed)):
         print("Invalid selection. No change made.")
@@ -885,70 +2020,123 @@ def _change_models_dir() -> None:
     print(f"Models storage directory updated to: {cfg['MODELS_DIR']}")
 
 
+def _change_compute_mode() -> None:
+    cfg = load_env_vars()
+    current = get_compute_mode(cfg)
+    print(f"\nCurrent compute mode: {current}")
+    print("  1) auto      (use hardware tester recommendation — recommended)")
+    print("  2) gpu       (prefer full GPU offload)")
+    print("  3) combined  (split model between GPU VRAM and system RAM)")
+    print("  4) cpu       (CPU-only, --n-gpu-layers 0)")
+    mapping = {"1": "auto", "2": "gpu", "3": "combined", "4": "cpu"}
+    choice = input("Choose [1-4]: ").strip()
+    if choice not in mapping:
+        print("Invalid selection. No change made.")
+        return
+    cfg["COMPUTE_MODE"] = mapping[choice]
+    save_env_vars(cfg)
+    print(f"Compute mode updated to: {cfg['COMPUTE_MODE']}")
+
+
+def _rerun_hardware_test() -> None:
+    cfg = load_env_vars()
+    models_dir = get_models_dir(cfg)
+    profile = ensure_hardware_profile(models_dir, force=True)
+    hw.print_hardware_report(profile, hs.LOCAL_MODELS, compute_override=get_compute_mode(cfg))
+
+
+def select_agent_stack_menu() -> str:
+    """Interactive selector for the active Harness agent stack (persisted to settings)."""
+    cfg = load_env_vars()
+    current = get_agent_stack(cfg)
+    print("\n=== Select Agent Stack ===")
+    print(f"Current stack: {format_agent_stack(current)}\n")
+    for idx, sid in enumerate(AGENT_STACK_ORDER, start=1):
+        spec = AGENT_STACKS[sid]
+        mark = " *" if sid == current else ""
+        print(f"  {idx}) {spec['label']:<10s} — {spec['short_desc']}{mark}")
+    print(f"  {len(AGENT_STACK_ORDER) + 1}) Back")
+    choice = input(f"Choose [1-{len(AGENT_STACK_ORDER) + 1}]: ").strip()
+    if choice.isdigit():
+        n = int(choice)
+        if 1 <= n <= len(AGENT_STACK_ORDER):
+            chosen = AGENT_STACK_ORDER[n - 1]
+            cfg["AGENT_STACK"] = chosen
+            save_env_vars(cfg)
+            print(f"Agent stack updated to: {format_agent_stack(chosen)}")
+            return chosen
+        if n == len(AGENT_STACK_ORDER) + 1:
+            return current
+    print("Invalid selection. No change made.")
+    return current
+
+
 def settings_menu() -> None:
     while True:
         cfg = load_env_vars()
-        key_status = "SET" if api_key_is_set(cfg) else "NOT SET"
-        url_status = cfg.get("CLOUD_CODER_BASE_URL") or "NOT SET"
-        model_status = cfg.get("CLOUD_CODER_MODEL") or "NOT SET"
+        store = load_api_profiles()
+        profiles = store["profiles"]
+        active_profile = get_active_api_profile()
+        if active_profile is not None:
+            api_summary = (
+                f"{len(profiles)} saved · default: {active_profile['model']} "
+                f"@ {_format_endpoint_host(active_profile['base_url'])}"
+            )
+        else:
+            api_summary = "none saved yet"
+        stack_status = format_agent_stack(get_agent_stack(cfg))
         local_status = cfg.get("LOCAL_MODEL_ID") or "(auto)"
+        compute_mode = get_compute_mode(cfg)
+        hw_profile = hw.load_hardware_profile()
+        hw_status = hw.format_hardware_summary(hw_profile) if hw_profile else "(not tested yet)"
         proj_dir = get_projects_dir(cfg)
         models_dir = get_models_dir(cfg)
 
         print("\n=== Harness Settings ===")
-        print(f"API Key:        {key_status}")
-        print(f"API Base URL:   {url_status}")
-        print(f"API Model ID:   {model_status}")
+        print(f"Agent Stack:    {stack_status}")
+        print(f"API Agents:     {api_summary}")
+        print(f"API Storage:    {API_PROFILES_FILE} (private, never in repo)")
         print(f"Local Model:    {local_status}")
+        print(f"Compute Mode:   {compute_mode}")
+        print(f"Hardware:       {hw_status}")
         print(f"Projects Dir:   {proj_dir}")
         print(f"Models Dir:     {models_dir}")
         print(f"Config File:    {ENV_FILE}")
         print("")
-        print("  1) Guided BYO-API setup (Base URL + Key + Model + test)")
-        print("  2) Change API key")
-        print("  3) Change API Base URL")
-        print("  4) Change API Developer model ID")
-        print("  5) Test API connection")
-        print("  6) Clear saved API settings")
-        print("  7) Change default local model")
-        print("  8) Change projects directory")
-        print("  9) Change models storage directory")
-        print(" 10) Back")
-        choice = input("Choose [1-10]: ").strip()
+        print("  1) Change agent stack (Solo / Dual / Full Team)")
+        print("  2) Manage saved API agents (add / edit / test / default / delete)")
+        print("  3) Quick add a new saved API agent (Base URL + Key + Model + test)")
+        print("  4) Change default local model")
+        print("  5) Change compute mode (auto / gpu / combined / cpu)")
+        print("  6) Re-run hardware tester (CPU / GPU / Combined)")
+        print("  7) Change projects directory")
+        print("  8) Change models storage directory")
+        print("  9) Back")
+        choice = input("Choose [1-9]: ").strip()
         if choice == "1":
-            configure_api_wizard()
+            select_agent_stack_menu()
         elif choice == "2":
-            _change_api_key()
+            manage_api_profiles_menu()
         elif choice == "3":
-            _change_api_url()
+            configure_api_wizard()
         elif choice == "4":
-            _change_api_model()
-        elif choice == "5":
-            _test_saved_api()
-        elif choice == "6":
-            _clear_api_settings()
-        elif choice == "7":
             _change_default_local_model()
-        elif choice == "8":
+        elif choice == "5":
+            _change_compute_mode()
+        elif choice == "6":
+            _rerun_hardware_test()
+        elif choice == "7":
             _change_projects_dir()
-        elif choice == "9":
+        elif choice == "8":
             _change_models_dir()
-        elif choice == "10":
+        elif choice == "9":
             return
         else:
             print("Invalid option.")
 
 
 def print_banner() -> None:
-    print(
-        """
- _  _   _   ___ _  _ ___ ___ ___
-| || | /_\\ | _ \\ \\| | __/ __/ __|
-| __ |/ _ \\|   / .` | _|\\__ \\__ \\
-|_||_/_/ \\_\\_|_\\_|\\_|___|___/___/
-
-     agentic terminal platform (beta)"""
-    )
+    hs.print_banner()
 
 
 def format_ctx(ctx: int) -> str:
@@ -1024,86 +2212,550 @@ def harness_menu(target_dir: Path, local_model: dict) -> tuple[str, int]:
     """Return (action, exit_code) where action is 'exit', 'back_model', or 'back_project'."""
     while True:
         cfg = load_env_vars()
-        if api_is_configured(cfg):
-            api_status = f"[{cfg['CLOUD_CODER_MODEL']}]"
-        else:
-            api_status = "[not configured — setup now]"
+        stack = get_agent_stack(cfg)
+        spec = get_agent_stack_spec(stack)
+        store = load_api_profiles()
+        profiles = store["profiles"]
+        active_id = store["active_id"]
 
         print(f"\n=== Harness — {local_model['label']} ({local_model['id']}) ===")
-        print(f"Project: {target_dir.name} ({target_dir})\n")
-        print(f"  1) Local harness (all agents on local/{local_model['id']}, API disabled)")
-        print(f"  2) API coder harness (custom API for Developer + local/{local_model['id']} team) {api_status}")
-        print("  3) Back (pick another local model)")
-        print("  4) Back (pick another project)")
-        print("  5) Settings")
-        print("  6) Quit")
-        choice = input("Choose [1-6]: ").strip()
-        if choice == "1":
+        print(f"Project: {target_dir.name} ({target_dir})")
+        print(f"Stack:   {format_agent_stack(stack)}")
+        if not hs.model_supports_tools(local_model, get_models_dir(cfg)):
+            print(
+                f"WARNING: {local_model['label']} does not support OpenAI tool calling "
+                "(agent tools & delegation will not work)."
+            )
+        print("")
+        if stack == "solo":
+            print(f"  1) Local harness (Solo on local/{local_model['id']}, 1 slot / max ctx, API disabled)")
+        elif stack == "dual":
+            print(f"  1) Local harness (Dual Chief + worker on local/{local_model['id']}, API disabled)")
+        else:
+            print(f"  1) Local harness (all Full Team agents on local/{local_model['id']}, API disabled)")
+
+        if profiles:
+            api_role = "/".join(spec["api_agents"])
+            for idx, p in enumerate(profiles, start=2):
+                mark = " *" if p["id"] == active_id else ""
+                host = _format_endpoint_host(p["base_url"])
+                if not spec["supports_hybrid"]:
+                    print(f"  {idx}) API Solo: {p['model']} ({host}) [no local server]{mark}")
+                else:
+                    print(
+                        f"  {idx}) API {api_role}: {p['model']} ({host}) + "
+                        f"local/{local_model['id']} {spec['default_agent']}{mark}"
+                    )
+            add_api_opt = 2 + len(profiles)
+            print(f"  {add_api_opt}) Add a new saved API agent...")
+        else:
+            add_api_opt = 2
+            if not spec["supports_hybrid"]:
+                print("  2) API Solo harness (all tools on your API) [not configured — setup now]")
+            else:
+                api_role = "/".join(spec["api_agents"])
+                print(
+                    f"  2) API harness (custom API for {api_role} + local/{local_model['id']} team) "
+                    "[not configured — setup now]"
+                )
+
+        stack_opt = add_api_opt + 1
+        back_model_opt = add_api_opt + 2
+        back_proj_opt = add_api_opt + 3
+        settings_opt = add_api_opt + 4
+        quit_opt = add_api_opt + 5
+
+        print(f"  {stack_opt}) Switch agent stack [Solo / Dual / Full Team] (current: {spec['label']})")
+        print(f"  {back_model_opt}) Back (pick another local model / API agent)")
+        print(f"  {back_proj_opt}) Back (pick another project)")
+        print(f"  {settings_opt}) Settings (stack, saved API agents, compute mode, folders)")
+        print(f"  {quit_opt}) Quit")
+        choice = input(f"Choose [1-{quit_opt}]: ").strip()
+        if not choice.isdigit():
+            print("Invalid option.")
+            continue
+        n = int(choice)
+        if n == 1:
             return ("exit", launch_local(target_dir, local_model))
-        if choice == "2":
-            return ("exit", launch_api(target_dir, local_model))
-        if choice == "3":
+        if profiles and 2 <= n < add_api_opt:
+            chosen_profile = profiles[n - 2]
+            return ("exit", launch_api(target_dir, local_model, api_profile=chosen_profile))
+        if n == add_api_opt:
+            created = configure_api_wizard()
+            if created is not None and not profiles:
+                return ("exit", launch_api(target_dir, local_model, api_profile=created))
+            continue
+        if n == stack_opt:
+            select_agent_stack_menu()
+            continue
+        if n == back_model_opt:
             return ("back_model", 0)
-        if choice == "4":
+        if n == back_proj_opt:
             return ("back_project", 0)
-        if choice == "5":
+        if n == settings_opt:
             settings_menu()
-        elif choice == "6":
+        elif n == quit_opt:
             return ("exit", 0)
         else:
             print("Invalid option.")
 
 
-def _visible_models_for_menu(models_dir: Path) -> list[tuple[dict, bool]]:
-    """Show all installed models plus any not-yet-installed starter models."""
-    items: list[tuple[dict, bool]] = []
+def _pick_local_model_for_hybrid(models_dir: Path) -> Optional[dict]:
+    installed = hs.get_installed_models(models_dir)
+    if not installed:
+        print("No local models installed yet.")
+        return None
+    print("\nChoose local model for the local coordinator/team:")
+    for idx, m in enumerate(installed, start=1):
+        tag = "" if hs.model_supports_tools(m, models_dir) else " [NO TOOLS]"
+        print(f"  {idx}) {m['label']} ({m['id']}){tag}")
+    raw = input(f"Choose [1-{len(installed)}] (blank to cancel): ").strip()
+    if not raw.isdigit() or not (1 <= int(raw) <= len(installed)):
+        return None
+    return installed[int(raw) - 1]
+
+
+def api_agent_menu(target_dir: Path, profile: dict) -> tuple[str, int]:
+    """Launch menu for a pre-loaded saved API agent selected directly from model_menu."""
+    while True:
+        cfg = load_env_vars()
+        stack = get_agent_stack(cfg)
+        spec = get_agent_stack_spec(stack)
+        models_dir = get_models_dir(cfg)
+        installed = hs.get_installed_models(models_dir)
+        default_local: Optional[dict] = None
+        if installed:
+            saved_id = cfg.get("LOCAL_MODEL_ID", "").strip()
+            default_local = next((m for m in installed if m["id"] == saved_id), None)
+            if default_local is None:
+                for pref in PREFERRED_LOCAL_DEFAULTS:
+                    default_local = next((m for m in installed if m["id"] == pref), None)
+                    if default_local is not None:
+                        break
+            if default_local is None:
+                default_local = installed[0]
+
+        print(f"\n=== Harness — {profile['model']} ({_format_endpoint_host(profile['base_url'])}) ===")
+        print(f"Project:  {target_dir.name} ({target_dir})")
+        print(f"Stack:    {format_agent_stack(stack)}")
+        print(f"Endpoint: {profile['base_url']}")
+        print("")
+
+        if spec["supports_hybrid"] and default_local is not None:
+            api_role = "/".join(spec["api_agents"])
+            print(
+                f"  1) Hybrid API harness ({profile['model']} for {api_role} + "
+                f"local/{default_local['id']} {spec['default_agent']})"
+            )
+            print(f"  2) Full API harness (all {spec['label']} agents on {profile['model']}, no local server)")
+            print("  3) Pick a different local model for hybrid team")
+            print(f"  4) Switch agent stack [Solo / Dual / Full Team] (current: {spec['label']})")
+            print("  5) Test API connection")
+            print("  6) Back (pick another model / API agent)")
+            print("  7) Back (pick another project)")
+            print("  8) Settings")
+            print("  9) Quit")
+            choice = input("Choose [1-9]: ").strip()
+            if choice == "1":
+                return ("exit", launch_api(target_dir, default_local, api_profile=profile))
+            if choice == "2":
+                return ("exit", launch_cloud_only(target_dir, api_profile=profile))
+            if choice == "3":
+                chosen_local = _pick_local_model_for_hybrid(models_dir)
+                if chosen_local is not None:
+                    return ("exit", launch_api(target_dir, chosen_local, api_profile=profile))
+            elif choice == "4":
+                select_agent_stack_menu()
+            elif choice == "5":
+                _test_api_profile(profile)
+            elif choice == "6":
+                return ("back_model", 0)
+            elif choice == "7":
+                return ("back_project", 0)
+            elif choice == "8":
+                settings_menu()
+                refreshed = find_api_profile(profile["id"])
+                if refreshed is None:
+                    return ("back_model", 0)
+                profile = refreshed
+            elif choice == "9":
+                return ("exit", 0)
+            else:
+                print("Invalid option.")
+        else:
+            print(f"  1) Full API harness ({spec['label']} on {profile['model']}, no local server)")
+            print(f"  2) Switch agent stack [Solo / Dual / Full Team] (current: {spec['label']})")
+            print("  3) Test API connection")
+            print("  4) Back (pick another model / API agent)")
+            print("  5) Back (pick another project)")
+            print("  6) Settings")
+            print("  7) Quit")
+            choice = input("Choose [1-7]: ").strip()
+            if choice == "1":
+                return ("exit", launch_cloud_only(target_dir, api_profile=profile))
+            if choice == "2":
+                select_agent_stack_menu()
+            elif choice == "3":
+                _test_api_profile(profile)
+            elif choice == "4":
+                return ("back_model", 0)
+            elif choice == "5":
+                return ("back_project", 0)
+            elif choice == "6":
+                settings_menu()
+                refreshed = find_api_profile(profile["id"])
+                if refreshed is None:
+                    return ("back_model", 0)
+                profile = refreshed
+            elif choice == "7":
+                return ("exit", 0)
+            else:
+                print("Invalid option.")
+
+
+def _visible_models_for_menu(
+    models_dir: Path,
+    hw_profile: dict,
+    compute_override: str,
+) -> list[tuple[dict, bool, bool]]:
+    """Return (model, installed, is_recommended) deduplicated for the main model menu."""
+    recs = hw.recommend_models(hs.LOCAL_MODELS, hw_profile, compute_override=compute_override, limit=6)
+    rec_ids = {m["id"] for m, _ev, _b in recs}
+
+    items: list[tuple[dict, bool, bool]] = []
+    seen: set[str] = set()
     for m in hs.LOCAL_MODELS:
-        installed = hs.is_model_installed(m, models_dir)
-        if installed or m.get("starter"):
-            items.append((m, installed))
+        if hs.is_model_installed(m, models_dir):
+            items.append((m, True, m["id"] in rec_ids))
+            seen.add(m["id"])
+    for m, _ev, _b in recs:
+        if m["id"] not in seen:
+            items.append((m, False, True))
+            seen.add(m["id"])
     return items
+
+
+def _speed_test_single_model_flow(models_dir: Path) -> None:
+    running = hw.detect_running_llama_server()
+    if running is not None:
+        served = ", ".join(running) if running else "unknown"
+        print(
+            f"\nERROR: An existing llama-server is running on http://127.0.0.1:8080 ({served}).\n"
+            "Stop it before running speed tests so GPU memory isn't contended or skewed."
+        )
+        return
+
+    cfg = load_env_vars()
+    compute_mode = get_compute_mode(cfg)
+    hw_profile = ensure_hardware_profile(models_dir, force=False)
+    installed = hs.get_installed_models(models_dir)
+    if not installed:
+        print("\nNo local models are installed yet. Download one first via 'Install / Download models'.")
+        return
+
+    benches = hw_profile.get("model_benchmarks") or {}
+    print("\n=== Speed Test a Downloaded Model ===")
+    print(f"  {'#':<3s} {'Model':<26s} {'Size':<7s} {'Current Speed':<20s} Status")
+    print("  " + "-" * 74)
+    for idx, m in enumerate(installed, start=1):
+        m_path = hs.resolve_model_gguf_for_bench(m, models_dir)
+        ev = hw.evaluate_model(m, hw_profile, compute_override=compute_mode, model_path=m_path)
+        sz = f"{float(m.get('size_gib') or 0):.1f}G"
+        rec = benches.get(m["id"])
+        if rec is None:
+            tag = "[Not tested]"
+        elif hw.is_benchmark_valid(rec, hw_profile, model_path=m_path):
+            tag = "[Tuned]"
+        else:
+            tag = "[Outdated — re-test]"
+        print(f"  {idx:2d}) {m['label']:<26s} {sz:<7s} {ev['speed_display']:<20s} {tag}")
+    print(f"  {len(installed) + 1:2d}) Back")
+
+    raw = input(f"Choose model [1-{len(installed) + 1}]: ").strip()
+    if not raw.isdigit():
+        print("Invalid selection.")
+        return
+    n = int(raw)
+    if n == len(installed) + 1:
+        return
+    if not (1 <= n <= len(installed)):
+        print("Invalid selection.")
+        return
+
+    selected = installed[n - 1]
+    gguf_path = hs.resolve_model_gguf_for_bench(selected, models_dir)
+    if gguf_path is None:
+        print(f"ERROR: Could not locate a valid GGUF file for '{selected['label']}'.", file=sys.stderr)
+        return
+
+    print(f"\nTest depth for {selected['label']}:")
+    print("  1) Quick Compare — CPU vs Combined vs GPU (p=128, n=32)  [Recommended]")
+    print("  2) Thorough Compare — p=512, n=128 x2 (more accurate, slower)")
+    print("  3) Fast Best-Mode Only — projected optimal mode only")
+    print("  4) Back")
+    pchoice = input("Choose [1-4]: ").strip()
+    if pchoice == "1":
+        preset, scope = "quick", "compare"
+    elif pchoice == "2":
+        preset, scope = "thorough", "compare"
+    elif pchoice == "3":
+        preset, scope = "quick", "best"
+    elif pchoice == "4":
+        return
+    else:
+        print("Invalid option.")
+        return
+
+    result = hw.benchmark_model(
+        selected,
+        gguf_path,
+        hw_profile,
+        llama_bench_rt=hs.find_llama_bench(),
+        llama_server_rt=hs.find_llama_runtime(),
+        threads=hs.detect_threads(),
+        preset=preset,
+        mode_scope=scope,
+        verbose=True,
+    )
+    if result is not None:
+        hw.print_model_benchmark_report(selected, result)
+
+
+def _speed_test_all_models_flow(models_dir: Path) -> None:
+    running = hw.detect_running_llama_server()
+    if running is not None:
+        served = ", ".join(running) if running else "unknown"
+        print(
+            f"\nERROR: An existing llama-server is running on http://127.0.0.1:8080 ({served}).\n"
+            "Stop it before running batch speed tests so GPU memory isn't contended or skewed."
+        )
+        return
+
+    hw_profile = ensure_hardware_profile(models_dir, force=False)
+    installed = hs.get_installed_models(models_dir)
+    benchable: list[tuple[dict, Path]] = []
+    for m in installed:
+        p = hs.resolve_model_gguf_for_bench(m, models_dir)
+        if p is not None:
+            benchable.append((m, p))
+
+    if not benchable:
+        print("\nNo downloadable/installed GGUF models found to speed-test.")
+        return
+
+    print(f"\n=== Speed Test ALL Downloaded Models ({len(benchable)} model(s)) ===")
+    print("  1) Quick Full Compare (CPU / Combined / GPU per model) [Recommended]")
+    print("  2) Quick Best-Mode per model (fastest batch run)")
+    print("  3) Back")
+    choice = input("Choose [1-3]: ").strip()
+    if choice == "1":
+        scope = "compare"
+    elif choice == "2":
+        scope = "best"
+    elif choice == "3":
+        return
+    else:
+        print("Invalid option.")
+        return
+
+    llama_bench_rt = hs.find_llama_bench()
+    llama_server_rt = hs.find_llama_runtime()
+    threads = hs.detect_threads()
+
+    try:
+        for idx, (m, p) in enumerate(benchable, start=1):
+            print(f"\n--- [{idx}/{len(benchable)}] {m['label']} ---")
+            hw.benchmark_model(
+                m,
+                p,
+                hw_profile,
+                llama_bench_rt=llama_bench_rt,
+                llama_server_rt=llama_server_rt,
+                threads=threads,
+                preset="quick",
+                mode_scope=scope,
+                verbose=True,
+            )
+    except KeyboardInterrupt:
+        print("\nBatch speed test interrupted. Completed results have been saved.")
+
+    hw.print_benchmark_leaderboard(hw_profile, hs.LOCAL_MODELS)
+
+
+def tests_menu() -> None:
+    while True:
+        cfg = load_env_vars()
+        models_dir = get_models_dir(cfg)
+        compute_mode = get_compute_mode(cfg)
+        hw_profile = ensure_hardware_profile(models_dir, force=False)
+        installed_models = hs.get_installed_models(models_dir)
+        installed_count = len(installed_models)
+        benches = hw_profile.get("model_benchmarks") or {}
+        installed_paths = {m["id"]: hs.resolve_model_gguf_for_bench(m, models_dir) for m in installed_models}
+        tuned_count = 0
+        outdated_count = 0
+        for mid, rec in benches.items():
+            if hw.is_benchmark_valid(rec, hw_profile, model_path=installed_paths.get(mid)):
+                tuned_count += 1
+            else:
+                outdated_count += 1
+        bench_summary = f"{tuned_count} tuned"
+        if outdated_count:
+            bench_summary += f" ({outdated_count} outdated — run option 3 to re-test)"
+
+        print_banner()
+        print(f"\n{hw.format_hardware_summary(hw_profile)}")
+        print(f"Downloaded models: {installed_count}   Speed-tested: {bench_summary}\n")
+        print("=== Tests & Benchmarks ===")
+        print("  1) Hardware Test (detect CPU/RAM/GPU + bandwidth & recommendations)")
+        print("  2) Speed Test a Downloaded Model (CPU vs Combined vs GPU)")
+        print("  3) Speed Test ALL Downloaded Models (batch benchmark & leaderboard)")
+        print("  4) View Saved Speed Leaderboard & Hardware Report")
+        print("  5) Clear Saved Model Speed Benchmarks")
+        print("  6) Back")
+        choice = input("Choose [1-6]: ").strip()
+        if choice == "1":
+            hw_profile = ensure_hardware_profile(models_dir, force=True)
+            hw.print_hardware_report(hw_profile, hs.LOCAL_MODELS, compute_override=compute_mode)
+            try:
+                input("Press Enter to continue...")
+            except EOFError:
+                pass
+        elif choice == "2":
+            _speed_test_single_model_flow(models_dir)
+            try:
+                input("Press Enter to continue...")
+            except EOFError:
+                pass
+        elif choice == "3":
+            _speed_test_all_models_flow(models_dir)
+            try:
+                input("Press Enter to continue...")
+            except EOFError:
+                pass
+        elif choice == "4":
+            hw.print_benchmark_leaderboard(hw_profile, hs.LOCAL_MODELS)
+            hw.print_hardware_report(hw_profile, hs.LOCAL_MODELS, compute_override=compute_mode)
+            try:
+                input("Press Enter to continue...")
+            except EOFError:
+                pass
+        elif choice == "5":
+            ans = input("Clear all saved per-model speed benchmarks? [y/N]: ").strip().lower()
+            if ans in ("y", "yes"):
+                hw.clear_model_benchmarks(hw_profile)
+                print("Cleared saved model speed benchmarks.")
+        elif choice == "6":
+            return
+        else:
+            print("Invalid option.")
 
 
 def model_menu(target_dir: Path) -> tuple[str, int]:
     """Return (action, exit_code) where action is 'exit' or 'back_project'."""
+    downloadable_count = sum(1 for m in hs.LOCAL_MODELS if hs.is_model_downloadable(m))
     while True:
         cfg = load_env_vars()
+        stack = get_agent_stack(cfg)
+        stack_spec = get_agent_stack_spec(stack)
         models_dir = get_models_dir(cfg)
-        items = _visible_models_for_menu(models_dir)
-        count = len(items)
-        download_opt = count + 1
-        setup_opt = count + 2
-        back_opt = count + 3
-        settings_opt = count + 4
-        quit_opt = count + 5
+        compute_mode = get_compute_mode(cfg)
+        hw_profile = ensure_hardware_profile(models_dir, force=False)
+        items = _visible_models_for_menu(models_dir, hw_profile, compute_mode)
+        api_store = load_api_profiles()
+        api_profiles = api_store["profiles"]
+        active_api_id = api_store["active_id"]
+
+        local_count = len(items)
+        api_start = local_count + 1
+        api_end = local_count + len(api_profiles)
+        stack_opt = api_end + 1
+        add_api_opt = stack_opt + 1
+        download_opt = add_api_opt + 1
+        bench_opt = add_api_opt + 2
+        setup_opt = add_api_opt + 3
+        back_opt = add_api_opt + 4
+        settings_opt = add_api_opt + 5
+        quit_opt = add_api_opt + 6
 
         print_banner()
-        print(f"\nProject: {target_dir.name} ({target_dir})\n")
-        print("Select a local model:\n")
-        print(f"  {'#':<3s} {'Model':<25s} {'Status':<20s} {'Speed':<10s} {'Reasoning':<10s} {'Orch':<10s} {'Review':<10s} Ctx")
-        print("  " + "-" * 102)
-        for idx, (m, installed) in enumerate(items, start=1):
-            status = "[Ready]" if installed else f"[Download · {m['size_gib']:.2f}G]"
+        print(f"\n{hw.format_hardware_summary(hw_profile)}")
+        print(f"Project: {target_dir.name} ({target_dir})   Compute Override: {compute_mode}")
+        print(f"Stack:   {format_agent_stack(stack)}\n")
+        print("Select a local model (speed ratings projected from your hardware test):\n")
+        print(
+            f"  {'#':<3s} {'Model':<25s} {'Status':<18s} {'Mode':<8s} "
+            f"{'Speed':<19s} {'Reasoning':<10s} {'Orch':<10s} {'Review':<10s} Ctx"
+        )
+        print("  " + "-" * 116)
+        eval_map: dict[str, dict] = {}
+        for idx, (m, installed, is_rec) in enumerate(items, start=1):
+            m_path = hs.resolve_model_gguf_for_bench(m, models_dir) if installed else None
+            ev = hw.evaluate_model(m, hw_profile, compute_override=compute_mode, model_path=m_path)
+            eval_map[m["id"]] = ev
+            mode_str = "Combo" if ev["mode"] == "Combined" else ev["mode"]
+            if installed:
+                status = "[Ready] *" if is_rec else "[Ready]"
+            else:
+                sz = float(m.get("size_gib") or 0.0)
+                status = f"[Install {sz:.1f}G] *" if is_rec else f"[Install {sz:.1f}G]"
+            eff_ctx = int(ev["rec_single_ctx"])
+            tools_ok = hs.model_supports_tools(m, models_dir if installed else None)
+            orch_str = m["orch"] if tools_ok else "NO TOOLS"
             print(
-                f"  {idx:2d}) {m['label']:<25s} {status:<20s} {m['speed']:<10s} "
-                f"{m['reasoning']:<10s} {m['orch']:<10s} {m['review']:<10s} {format_ctx(int(m['single_ctx']))}"
+                f"  {idx:2d}) {m['label']:<25s} {status:<18s} {mode_str:<8s} "
+                f"{ev['speed_display']:<19s} {m['reasoning']:<10s} "
+                f"{orch_str:<10s} {m['review']:<10s} {format_ctx(eff_ctx)}"
             )
+        print("  (* = recommended for your hardware · ~ = projected speed, exact = measured · NO TOOLS = no tool/subagent support)")
+
+        if api_profiles:
+            print("\nSaved API Agents:\n")
+            print(f"  {'#':<3s} {'Model':<34s} {'Status':<16s} Endpoint")
+            print("  " + "-" * 80)
+            for offset, p in enumerate(api_profiles):
+                idx = api_start + offset
+                status = "[API Ready] *" if p["id"] == active_api_id else "[API Ready]"
+                model_col = p["model"][:34]
+                host_col = _format_endpoint_host(p["base_url"])
+                print(f"  {idx:2d}) {model_col:<34s} {status:<16s} {host_col}")
+
         print("")
-        print(f"  {download_opt:2d}) Install / Download starter models (Hugging Face)")
-        print(f"  {setup_opt:2d}) Environment setup (OpenCode / llama.cpp / uvx)")
+        print(f"  {stack_opt:2d}) Switch agent stack [Solo / Dual / Full Team] (current: {stack_spec['label']})")
+        print(f"  {add_api_opt:2d}) Add / manage saved API agents (store your API key + Base URL)")
+        print(f"  {download_opt:2d}) Install / Download models (browse ALL {downloadable_count} models on Hugging Face)")
+        print(f"  {bench_opt:2d}) Tests & Benchmarks (hardware test + model speed tests)")
+        print(f"  {setup_opt:2d}) Environment setup (OpenCode / llama.cpp / uvx / shortcuts)")
         print(f"  {back_opt:2d}) Back (pick another project)")
-        print(f"  {settings_opt:2d}) Settings (BYO API, default model, folders)")
+        print(f"  {settings_opt:2d}) Settings (saved API agents, compute mode, default model, folders)")
         print(f"  {quit_opt:2d}) Quit")
         choice = input(f"Choose [1-{quit_opt}]: ").strip()
         if not choice.isdigit():
             print("Invalid option.")
             continue
         n = int(choice)
-        if 1 <= n <= count:
-            selected, installed = items[n - 1]
+        if 1 <= n <= local_count:
+            selected, installed, _is_rec = items[n - 1]
             if not installed:
+                if not hs.model_supports_tools(selected):
+                    print(
+                        f"\nWARNING: {selected['label']} does not support OpenAI tool calling "
+                        "(subagent delegation and agent tools will not work)."
+                    )
+                    warn_tools = input("Download anyway? [y/N]: ").strip().lower()
+                    if warn_tools not in ("y", "yes"):
+                        continue
+                ev = eval_map.get(selected["id"])
+                if ev is not None and not ev["fits"]:
+                    print(
+                        f"\nWARNING: {selected['label']} (~{float(selected.get('size_gib') or 0):.1f} GiB) "
+                        "may exceed your available RAM/VRAM."
+                    )
+                    warn_ans = input("Download anyway? [y/N]: ").strip().lower()
+                    if warn_ans not in ("y", "yes"):
+                        continue
                 ans = input(
-                    f"\nDownload {selected['label']} (~{selected['size_gib']:.2f} GiB) from Hugging Face now? [Y/n]: "
+                    f"\nDownload {selected['label']} (~{float(selected.get('size_gib') or 0):.2f} GiB) from Hugging Face now? [Y/n]: "
                 ).strip().lower()
                 if ans not in ("", "y", "yes"):
                     continue
@@ -1116,8 +2768,27 @@ def model_menu(target_dir: Path) -> tuple[str, int]:
             if action == "back_project":
                 return ("back_project", 0)
             return ("exit", rc)
-        if n == download_opt:
-            hs.run_model_installer_menu(models_dir, on_model_installed=_persist_default_local_model)
+        if api_profiles and api_start <= n <= api_end:
+            selected_api = api_profiles[n - api_start]
+            action, rc = api_agent_menu(target_dir, selected_api)
+            if action == "back_model":
+                continue
+            if action == "back_project":
+                return ("back_project", 0)
+            return ("exit", rc)
+        if n == stack_opt:
+            select_agent_stack_menu()
+        elif n == add_api_opt:
+            manage_api_profiles_menu()
+        elif n == download_opt:
+            hs.run_model_installer_menu(
+                models_dir,
+                on_model_installed=_persist_default_local_model,
+                hw_profile=hw_profile,
+                compute_override=compute_mode,
+            )
+        elif n == bench_opt:
+            tests_menu()
         elif n == setup_opt:
             hs.run_setup_wizard(WORKSPACE, models_dir, on_model_installed=_persist_default_local_model, force=True)
         elif n == back_opt:
@@ -1131,19 +2802,30 @@ def model_menu(target_dir: Path) -> tuple[str, int]:
 
 
 def project_menu(cli_local_model: str = "") -> int:
+    downloadable_count = sum(1 for m in hs.LOCAL_MODELS if hs.is_model_downloadable(m))
     while True:
+        cfg = load_env_vars()
+        models_dir = get_models_dir(cfg)
+        compute_mode = get_compute_mode(cfg)
+        hw_profile = hw.load_hardware_profile()
         labels, paths, root = discover_projects()
         count = len(paths)
         custom_opt = count + 1
-        settings_opt = count + 2
-        quit_opt = count + 3
+        tests_opt = count + 2
+        download_opt = count + 3
+        settings_opt = count + 4
+        quit_opt = count + 5
 
         print_banner()
+        if hw_profile is not None:
+            print(f"\n{hw.format_hardware_summary(hw_profile)}")
         print(f"\nSelect a project to work on ({root}):\n")
         for idx, (lbl, pth) in enumerate(zip(labels, paths), start=1):
             print(f"  {idx:2d}) {lbl:<42s} {pth}")
         print(f"\n  {custom_opt:2d}) Custom directory path...")
-        print(f"  {settings_opt:2d}) Settings (BYO API, default model, folders)")
+        print(f"  {tests_opt:2d}) Tests & Benchmarks (hardware test + speed test downloaded models)")
+        print(f"  {download_opt:2d}) Install / Download models (browse ALL {downloadable_count} models on Hugging Face)")
+        print(f"  {settings_opt:2d}) Settings (BYO API, compute mode, default model, folders)")
         print(f"  {quit_opt:2d}) Quit")
         choice = input(f"Choose [1-{quit_opt}]: ").strip()
         if not choice.isdigit():
@@ -1157,6 +2839,18 @@ def project_menu(cli_local_model: str = "") -> int:
             if chosen is None:
                 continue
             target_dir = chosen
+        elif n == tests_opt:
+            tests_menu()
+            continue
+        elif n == download_opt:
+            hw_profile = ensure_hardware_profile(models_dir, force=False)
+            hs.run_model_installer_menu(
+                models_dir,
+                on_model_installed=_persist_default_local_model,
+                hw_profile=hw_profile,
+                compute_override=compute_mode,
+            )
+            continue
         elif n == settings_opt:
             settings_menu()
             continue
@@ -1188,9 +2882,12 @@ def project_menu(cli_local_model: str = "") -> int:
 
 def main(argv: list[str]) -> int:
     global _PAUSE_ON_ERROR
+    hs.configure_windows_console(WORKSPACE)
     cmd = ""
     cli_target_dir = ""
+    cli_stack = ""
     cli_local_model = ""
+    cli_api_profile = ""
     cli_api_model = ""
 
     i = 0
@@ -1202,11 +2899,27 @@ def main(argv: list[str]) -> int:
                 return 1
             cli_target_dir = argv[i + 1]
             i += 2
+        elif arg == "--stack":
+            if i + 1 >= len(argv):
+                print("ERROR: --stack requires one of: solo, dual, team.", file=sys.stderr)
+                return 1
+            raw_stack = argv[i + 1].strip().lower()
+            if raw_stack not in ("solo", "single", "dual", "pair", "team", "full", "full-team"):
+                print(f"ERROR: Unknown agent stack '{argv[i + 1]}'. Choose one of: solo, dual, team.", file=sys.stderr)
+                return 1
+            cli_stack = get_agent_stack(override=raw_stack)
+            i += 2
         elif arg == "--local-model":
             if i + 1 >= len(argv):
                 print("ERROR: --local-model requires a model id.", file=sys.stderr)
                 return 1
             cli_local_model = argv[i + 1]
+            i += 2
+        elif arg == "--api-profile":
+            if i + 1 >= len(argv):
+                print("ERROR: --api-profile requires a profile id or name.", file=sys.stderr)
+                return 1
+            cli_api_profile = argv[i + 1]
             i += 2
         elif arg == "--api-model":
             if i + 1 >= len(argv):
@@ -1217,7 +2930,7 @@ def main(argv: list[str]) -> int:
         elif arg == "--pause-on-error":
             _PAUSE_ON_ERROR = True
             i += 1
-        elif arg in ("local", "api", "setup", "models", "doctor", "settings"):
+        elif arg in ("local", "api", "cloud", "setup", "models", "test", "tests", "bench", "test-hw", "hardware", "doctor", "settings"):
             if cmd:
                 print(f"ERROR: Unexpected extra command: {arg}", file=sys.stderr)
                 return 1
@@ -1231,10 +2944,49 @@ def main(argv: list[str]) -> int:
             usage()
             return 1
 
-    # Ensure non-empty help/doctor/setup/models/settings never trigger recursive auto-setup.
+    # Ensure non-empty help/doctor/setup/models/test/bench/settings never trigger recursive auto-setup.
     if cmd == "doctor":
         cfg = load_env_vars()
         hs.print_doctor(WORKSPACE, get_models_dir(cfg))
+        return 0
+    if cmd in ("test", "tests"):
+        tests_menu()
+        return 0
+    if cmd in ("bench", "test-hw", "hardware"):
+        cfg = load_env_vars()
+        models_dir = get_models_dir(cfg)
+        if cli_local_model:
+            model = hs.get_model_by_id(cli_local_model)
+            if model is None:
+                print(f"ERROR: Unknown local model id: {cli_local_model}", file=sys.stderr)
+                return 1
+            gguf_path = hs.resolve_model_gguf_for_bench(model, models_dir)
+            if gguf_path is None:
+                print(
+                    f"ERROR: Model '{cli_local_model}' is not installed (or no GGUF found in {models_dir}).",
+                    file=sys.stderr,
+                )
+                return 1
+            profile = ensure_hardware_profile(models_dir, force=False)
+            result = hw.benchmark_model(
+                model,
+                gguf_path,
+                profile,
+                llama_bench_rt=hs.find_llama_bench(),
+                llama_server_rt=hs.find_llama_runtime(),
+                threads=hs.detect_threads(),
+                preset="quick",
+                mode_scope="compare",
+                verbose=True,
+            )
+            if result is None:
+                return 1
+            hw.print_model_benchmark_report(model, result)
+            return 0
+        profile = ensure_hardware_profile(models_dir, force=True)
+        hw.print_hardware_report(profile, hs.LOCAL_MODELS, compute_override=get_compute_mode(cfg))
+        if profile.get("model_benchmarks"):
+            hw.print_benchmark_leaderboard(profile, hs.LOCAL_MODELS)
         return 0
     if cmd == "setup":
         cfg = load_env_vars()
@@ -1242,14 +2994,29 @@ def main(argv: list[str]) -> int:
         return 0
     if cmd == "models":
         cfg = load_env_vars()
-        hs.run_model_installer_menu(get_models_dir(cfg), on_model_installed=_persist_default_local_model)
+        models_dir = get_models_dir(cfg)
+        hw_profile = ensure_hardware_profile(models_dir, force=False)
+        hs.run_model_installer_menu(
+            models_dir,
+            on_model_installed=_persist_default_local_model,
+            hw_profile=hw_profile,
+            compute_override=get_compute_mode(cfg),
+        )
         return 0
     if cmd == "settings":
         settings_menu()
         return 0
 
+    if hs.IS_WINDOWS:
+        hs.ensure_windows_shortcuts_auto(WORKSPACE)
+
     if cmd == "":
-        if not ensure_ready_for_launch(allow_interactive=True):
+        cfg = load_env_vars()
+        if cli_stack:
+            cfg["AGENT_STACK"] = cli_stack
+            save_env_vars(cfg)
+        ensure_hardware_profile(get_models_dir(cfg), force=False)
+        if not ensure_ready_for_launch(allow_interactive=True, require_local_model=not bool(get_saved_api_profiles())):
             return 1
         if cli_target_dir:
             target_dir = resolve_target_dir(cli_target_dir)
@@ -1273,21 +3040,52 @@ def main(argv: list[str]) -> int:
             return rc
         return project_menu(cli_local_model)
 
+    if cmd == "cloud":
+        if not ensure_ready_for_launch(allow_interactive=True, require_local_model=False):
+            return 1
+        target_dir = init_target_dir_for_cli(cli_target_dir)
+        return launch_cloud_only(
+            target_dir,
+            override_api_model=cli_api_model,
+            api_profile_query=cli_api_profile,
+            stack_override=cli_stack,
+        )
+
     # Validate explicit --local-model before triggering first-run setup wizard.
     if cli_local_model and hs.get_model_by_id(cli_local_model) is None:
         resolve_active_local_model(cli_local_model, load_env_vars(), allow_download_prompt=False)
 
+    effective_stack = get_agent_stack(load_env_vars(), cli_stack)
+    if cmd == "api" and not get_agent_stack_spec(effective_stack)["supports_hybrid"]:
+        if not ensure_ready_for_launch(allow_interactive=True, require_local_model=False):
+            return 1
+        target_dir = init_target_dir_for_cli(cli_target_dir)
+        return launch_cloud_only(
+            target_dir,
+            override_api_model=cli_api_model,
+            api_profile_query=cli_api_profile,
+            stack_override=effective_stack,
+        )
+
     if not ensure_ready_for_launch(allow_interactive=True):
         return 1
 
+    cfg = load_env_vars()
+    ensure_hardware_profile(get_models_dir(cfg), force=False)
     target_dir = init_target_dir_for_cli(cli_target_dir)
     cfg = load_env_vars()
     local_model = resolve_active_local_model(cli_local_model, cfg, allow_download_prompt=True)
 
     if cmd == "local":
-        return launch_local(target_dir, local_model)
+        return launch_local(target_dir, local_model, stack_override=cli_stack)
     if cmd == "api":
-        return launch_api(target_dir, local_model, override_api_model=cli_api_model)
+        return launch_api(
+            target_dir,
+            local_model,
+            override_api_model=cli_api_model,
+            api_profile_query=cli_api_profile,
+            stack_override=cli_stack,
+        )
     return 1
 
 

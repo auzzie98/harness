@@ -1,7 +1,8 @@
-# Secrets and local env files
+# Secrets and local env / API profile files
 *.env
 *.env.*
 !*.env.example
+api-profiles.json
 
 # Logs, caches, and temporary review staging files
 *.log

@@ -140,15 +140,22 @@ def get_assistant_agents(conn, session_id):
     return seen
 
 
+META_AGENTS = {"prompter", "session trace", "session-trace"}
+
+
+def _norm_agent(name):
+    return (name or "").strip().lower()
+
+
 def is_pure_prompter(conn, row, children):
-    if children or (row["agent"] or "") != "prompter":
+    if children or _norm_agent(row["agent"]) not in META_AGENTS:
         return False
     agents = get_assistant_agents(conn, row["id"])
-    return not any(a != "prompter" for a in agents)
+    return not any(_norm_agent(a) not in META_AGENTS for a in agents)
 
 
 def display_agent(conn, row, children):
-    if (row["agent"] or "") == "prompter" and not is_pure_prompter(conn, row, children):
+    if _norm_agent(row["agent"]) in META_AGENTS and not is_pure_prompter(conn, row, children):
         agents = get_assistant_agents(conn, row["id"])
         if agents:
             return "+".join(agents)
@@ -339,7 +346,7 @@ def resolve_session(conn, target, target_dir):
             if not is_pure_prompter(conn, row, collect_descendants(conn, row["id"])):
                 return row
         raise SystemExit(
-            f"ERROR: No non-prompter top-level session found for {target_dir}. "
+            f"ERROR: No non-prompter/session-trace top-level session found for {target_dir}. "
             "Try 'session-trace list --all' or 'session-trace search <keywords>'."
         )
 

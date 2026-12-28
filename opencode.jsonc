@@ -1,6 +1,10 @@
 {
   "$schema": "https://opencode.ai/config.json",
-  "default_agent": "chief-of-staff",
+  "default_agent": "Chief",
+  "agents": {
+    "build": { "disabled": true },
+    "plan": { "disabled": true }
+  },
   "model": {
     "providerID": "local",
     "model": "qwen4-35b"

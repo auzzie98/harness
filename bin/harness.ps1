@@ -1,4 +1,7 @@
 $ErrorActionPreference = "Stop"
+$env:PYTHONUTF8 = "1"
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+try { $Host.UI.RawUI.WindowTitle = "Harness" } catch {}
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $CliScript = Join-Path $ScriptDir "harness_cli.py"
 

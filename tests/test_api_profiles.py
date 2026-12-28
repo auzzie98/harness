@@ -1,0 +1,300 @@
+#!/usr/bin/env python3
+"""Unit tests for multi-API profile persistence, migration, and config builders."""
+
+from __future__ import annotations
+
+import json
+import os
+import stat
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+BIN_DIR = REPO_ROOT / "bin"
+if str(BIN_DIR) not in sys.path:
+    sys.path.insert(0, str(BIN_DIR))
+
+import harness_cli as cli  # noqa: E402
+
+
+class TestSavedApiProfiles(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmpdir.name)
+        self.env_file = self.tmp / "cloud-coder.env"
+        self.profiles_file = self.tmp / "api-profiles.json"
+        self._p_env = mock.patch.object(cli, "ENV_FILE", self.env_file)
+        self._p_prof = mock.patch.object(cli, "API_PROFILES_FILE", self.profiles_file)
+        self._p_env.start()
+        self._p_prof.start()
+
+    def tearDown(self) -> None:
+        self._p_prof.stop()
+        self._p_env.stop()
+        self._tmpdir.cleanup()
+
+    def test_fresh_install_has_zero_profiles(self) -> None:
+        store = cli.load_api_profiles()
+        self.assertEqual(store["profiles"], [])
+        self.assertEqual(store["active_id"], "")
+        self.assertIsNone(cli.get_active_api_profile())
+        self.assertFalse(self.profiles_file.exists())
+
+    def test_migrates_legacy_env_file_once(self) -> None:
+        cli.save_env_vars(
+            {
+                "CLOUD_CODER_API_KEY": "test-legacy-secret-1",
+                "CLOUD_CODER_BASE_URL": "https://openrouter.ai/api/v1",
+                "CLOUD_CODER_MODEL": "anthropic/claude-sonnet-4",
+                "LOCAL_MODEL_ID": "qwen3.5-9b",
+                "COMPUTE_MODE": "auto",
+                "PROJECTS_DIR": str(self.tmp),
+                "MODELS_DIR": str(self.tmp),
+            }
+        )
+        store = cli.load_api_profiles()
+        self.assertEqual(len(store["profiles"]), 1)
+        prof = store["profiles"][0]
+        self.assertEqual(prof["base_url"], "https://openrouter.ai/api/v1")
+        self.assertEqual(prof["model"], "anthropic/claude-sonnet-4")
+        self.assertEqual(prof["api_key"], "test-legacy-secret-1")
+        self.assertEqual(store["active_id"], prof["id"])
+        self.assertTrue(self.profiles_file.is_file())
+        if os.name != "nt":
+            mode = stat.S_IMODE(self.profiles_file.stat().st_mode)
+            self.assertEqual(mode, 0o600)
+
+    def test_multiple_profiles_persist_without_overwriting(self) -> None:
+        p1 = cli.upsert_api_profile(
+            name="OpenRouter Claude",
+            base_url="https://openrouter.ai/api/v1/",
+            api_key="key-one",
+            model="anthropic/claude-sonnet-4",
+        )
+        p2 = cli.upsert_api_profile(
+            name="DeepSeek Coder",
+            base_url="https://api.deepseek.com/v1",
+            api_key="key-two",
+            model="deepseek-coder",
+        )
+        p3 = cli.upsert_api_profile(
+            name="Local Ollama",
+            base_url="http://127.0.0.1:11434/v1",
+            api_key="ollama",
+            model="qwen2.5-coder:32b",
+        )
+
+        saved = cli.get_saved_api_profiles()
+        self.assertEqual([p["id"] for p in saved], [p1["id"], p2["id"], p3["id"]])
+        self.assertEqual(cli.get_active_api_profile()["id"], p3["id"])
+
+        # Legacy env file stays synced with active profile
+        env_cfg = cli.load_env_vars()
+        self.assertEqual(env_cfg["CLOUD_CODER_BASE_URL"], "http://127.0.0.1:11434/v1")
+        self.assertEqual(env_cfg["CLOUD_CODER_MODEL"], "qwen2.5-coder:32b")
+        self.assertEqual(env_cfg["CLOUD_CODER_API_KEY"], "ollama")
+
+        # Switching active profile preserves all other profiles
+        cli.set_active_api_profile(p1["id"])
+        self.assertEqual(len(cli.get_saved_api_profiles()), 3)
+        self.assertEqual(cli.get_active_api_profile()["id"], p1["id"])
+        env_cfg = cli.load_env_vars()
+        self.assertEqual(env_cfg["CLOUD_CODER_BASE_URL"], "https://openrouter.ai/api/v1")
+        self.assertEqual(env_cfg["CLOUD_CODER_MODEL"], "anthropic/claude-sonnet-4")
+
+    def test_edit_and_delete_profiles(self) -> None:
+        p1 = cli.upsert_api_profile(
+            name="OpenAI GPT",
+            base_url="https://api.openai.com/v1",
+            api_key="key-a",
+            model="gpt-4.1",
+        )
+        p2 = cli.upsert_api_profile(
+            name="Groq Fast",
+            base_url="https://api.groq.com/openai/v1",
+            api_key="key-b",
+            model="llama-3.3-70b-versatile",
+        )
+
+        updated = cli.upsert_api_profile(
+            name="OpenAI GPT Updated",
+            base_url="https://api.openai.com/v1",
+            api_key="key-a2",
+            model="gpt-4.1-mini",
+            profile_id=p1["id"],
+        )
+        self.assertEqual(updated["id"], p1["id"])
+        self.assertEqual(len(cli.get_saved_api_profiles()), 2)
+        self.assertEqual(cli.find_api_profile("openai gpt updated")["model"], "gpt-4.1-mini")
+
+        self.assertTrue(cli.delete_api_profile(p1["id"]))
+        remaining = cli.get_saved_api_profiles()
+        self.assertEqual([p["id"] for p in remaining], [p2["id"]])
+        self.assertEqual(cli.get_active_api_profile()["id"], p2["id"])
+
+        self.assertTrue(cli.delete_api_profile(p2["id"]))
+        self.assertEqual(cli.get_saved_api_profiles(), [])
+        env_cfg = cli.load_env_vars()
+        self.assertEqual(env_cfg["CLOUD_CODER_API_KEY"], "")
+        self.assertEqual(env_cfg["CLOUD_CODER_BASE_URL"], "")
+        self.assertEqual(env_cfg["CLOUD_CODER_MODEL"], "")
+
+    def test_find_and_resolve_profile_by_id_name_or_model(self) -> None:
+        p1 = cli.upsert_api_profile(
+            name="Work Proxy",
+            base_url="https://proxy.example.com/v1",
+            api_key="secret-x",
+            model="coder-large",
+        )
+        self.assertEqual(cli.find_api_profile(p1["id"])["id"], p1["id"])
+        self.assertEqual(cli.find_api_profile("work proxy")["id"], p1["id"])
+        self.assertEqual(cli.find_api_profile("CODER-LARGE")["id"], p1["id"])
+        self.assertIsNone(cli.find_api_profile("nonexistent"))
+
+        resolved = cli._resolve_api_profile_for_launch(api_profile_query="Work Proxy")
+        self.assertIsNotNone(resolved)
+        self.assertEqual(resolved["id"], p1["id"])
+
+    def test_build_configs_never_embed_api_key_in_json(self) -> None:
+        local_model = {
+            "id": "qwen3.5-9b",
+            "label": "Qwen3.5-9B Q4",
+            "single_ctx": 65536,
+            "parallel_ctx": 32768,
+            "tools": True,
+        }
+        hybrid_raw = cli.build_api_config(
+            self.tmp,
+            local_model,
+            api_model="deepseek-coder",
+            base_url="https://api.deepseek.com/v1",
+            provider_name="DeepSeek Coder",
+        )
+        hybrid = json.loads(hybrid_raw)
+        self.assertEqual(hybrid["providers"]["cloud"]["name"], "DeepSeek Coder")
+        self.assertEqual(hybrid["providers"]["cloud"]["env"], ["CLOUD_CODER_API_KEY"])
+        self.assertEqual(hybrid["agents"]["developer"]["model"], "cloud/deepseek-coder")
+        self.assertEqual(hybrid["agents"]["Chief"]["model"], "local/qwen3.5-9b")
+        self.assertNotIn("apiKey", hybrid["providers"]["cloud"]["settings"])
+        self.assertNotIn("api_key", hybrid["providers"]["cloud"]["settings"])
+
+        cloud_raw = cli.build_cloud_only_config(
+            self.tmp,
+            api_model="deepseek-coder",
+            base_url="https://api.deepseek.com/v1",
+            provider_name="DeepSeek Coder",
+        )
+        cloud = json.loads(cloud_raw)
+        self.assertEqual(cloud["model"], {"providerID": "cloud", "model": "deepseek-coder"})
+        self.assertEqual(cloud["providers"]["cloud"]["name"], "DeepSeek Coder")
+        self.assertEqual(cloud["agents"]["Chief"]["model"], "cloud/deepseek-coder")
+        self.assertEqual(cloud["agents"]["developer"]["model"], "cloud/deepseek-coder")
+        self.assertNotIn("local", cloud["providers"])
+
+    def test_gitignore_excludes_api_profiles_file(self) -> None:
+        gitignore = (REPO_ROOT / ".gitignore").read_text(encoding="utf-8")
+        self.assertIn("api-profiles.json", gitignore)
+
+    def test_agent_stacks_config_routing_and_disabling(self) -> None:
+        local_model = {
+            "id": "qwen3.5-9b",
+            "label": "Qwen3.5-9B Q4",
+            "single_ctx": 131072,
+            "parallel_ctx": 65536,
+            "tools": True,
+        }
+
+        # Solo stack: Solo active with single_ctx; team & dual agents disabled
+        solo_local = json.loads(cli.build_local_config(self.tmp, local_model, stack="solo"))
+        self.assertEqual(solo_local["default_agent"], "Solo")
+        self.assertEqual(solo_local["providers"]["local"]["models"]["qwen3.5-9b"]["limit"]["context"], 131072)
+        self.assertEqual(solo_local["agents"]["Solo"], {"model": "local/qwen3.5-9b"})
+        self.assertEqual(solo_local["agents"]["Chief"], {"disabled": True})
+        self.assertEqual(solo_local["agents"]["developer"], {"disabled": True})
+        self.assertEqual(solo_local["agents"]["Dual Chief"], {"disabled": True})
+        self.assertEqual(solo_local["agents"]["worker"], {"disabled": True})
+
+        # Dual stack hybrid API: worker on cloud, Dual Chief on local; team & solo agents disabled
+        dual_api = json.loads(
+            cli.build_api_config(
+                self.tmp,
+                local_model,
+                api_model="claude-sonnet-4",
+                base_url="https://openrouter.ai/api/v1",
+                provider_name="OpenRouter",
+                stack="dual",
+            )
+        )
+        self.assertEqual(dual_api["default_agent"], "Dual Chief")
+        self.assertEqual(dual_api["agents"]["Dual Chief"], {"model": "local/qwen3.5-9b"})
+        self.assertEqual(dual_api["agents"]["worker"], {"model": "cloud/claude-sonnet-4"})
+        self.assertEqual(dual_api["agents"]["Solo"], {"disabled": True})
+        self.assertEqual(dual_api["agents"]["Chief"], {"disabled": True})
+        self.assertEqual(dual_api["agents"]["developer"], {"disabled": True})
+
+        # Full Team stack hybrid API: developer on cloud, Chief/reviewer/researcher on local; solo & dual disabled
+        team_api = json.loads(
+            cli.build_api_config(
+                self.tmp,
+                local_model,
+                api_model="claude-sonnet-4",
+                base_url="https://openrouter.ai/api/v1",
+                provider_name="OpenRouter",
+                stack="team",
+            )
+        )
+        self.assertEqual(team_api["default_agent"], "Chief")
+        self.assertEqual(team_api["agents"]["Chief"], {"model": "local/qwen3.5-9b"})
+        self.assertEqual(team_api["agents"]["developer"], {"model": "cloud/claude-sonnet-4"})
+        self.assertEqual(team_api["agents"]["reviewer"], {"model": "local/qwen3.5-9b"})
+        self.assertEqual(team_api["agents"]["researcher"], {"model": "local/qwen3.5-9b"})
+        self.assertEqual(team_api["agents"]["Solo"], {"disabled": True})
+        self.assertEqual(team_api["agents"]["Dual Chief"], {"disabled": True})
+        self.assertEqual(team_api["agents"]["worker"], {"disabled": True})
+
+        # Solo stack cloud-only
+        solo_cloud = json.loads(
+            cli.build_cloud_only_config(
+                self.tmp,
+                api_model="claude-sonnet-4",
+                base_url="https://openrouter.ai/api/v1",
+                provider_name="OpenRouter",
+                stack="solo",
+            )
+        )
+        self.assertEqual(solo_cloud["default_agent"], "Solo")
+        self.assertEqual(solo_cloud["agents"]["Solo"], {"model": "cloud/claude-sonnet-4"})
+        self.assertEqual(solo_cloud["agents"]["Chief"], {"disabled": True})
+
+    def test_agent_stack_env_persistence_and_markdown_files(self) -> None:
+        cfg = cli.load_env_vars()
+        self.assertEqual(cfg["AGENT_STACK"], "team")
+        cfg["AGENT_STACK"] = "dual"
+        cli.save_env_vars(cfg)
+        self.assertEqual(cli.load_env_vars()["AGENT_STACK"], "dual")
+
+        # Verify all new agent and skill markdown files exist and preserve least-privilege deny rules
+        for agent_rel in (
+            ".opencode/agents/solo.md",
+            ".opencode/agents/dual-chief.md",
+            ".opencode/agents/worker.md",
+        ):
+            text = (REPO_ROOT / agent_rel).read_text(encoding="utf-8")
+            self.assertIn('action: "*"', text)
+            self.assertIn("effect: deny", text)
+            self.assertIn('resource: "*.env"', text)
+            self.assertIn('resource: "*.env.*"', text)
+
+        for skill_rel in (
+            ".opencode/skills/solo-execution/SKILL.md",
+            ".opencode/skills/dual-verification/SKILL.md",
+            ".opencode/skills/dual-worker/SKILL.md",
+        ):
+            self.assertTrue((REPO_ROOT / skill_rel).is_file(), f"Missing {skill_rel}")
+
+
+if __name__ == "__main__":
+    unittest.main()
