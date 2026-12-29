@@ -23,7 +23,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from PySide6.QtCore import QEvent, QPoint, QProcess, Qt
+from PySide6.QtCore import QEvent, QPoint, QProcess, Qt, QThread, Signal
 from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import (
     QApplication,
@@ -820,6 +820,25 @@ class StackManagerDialog(QDialog):
 # ---------------------------------------------------------------------------
 
 
+class _UpdateCheckThread(QThread):
+    checked = Signal(dict)
+
+    def __init__(self, force: bool = False, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self._force = force
+
+    def run(self) -> None:
+        checker = getattr(hc, "check_for_updates", None)
+        if not callable(checker):
+            return
+        try:
+            result = checker(force=self._force)
+        except Exception:
+            result = {"status": "offline"}
+        if isinstance(result, dict):
+            self.checked.emit(result)
+
+
 class HarnessMainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
@@ -837,6 +856,7 @@ class HarnessMainWindow(QMainWindow):
         self.hw_profile = None
         self.llama_models: dict[str, dict] = {}
         self.active_proc: Optional[QProcess] = None
+        self._update_thread: Optional[_UpdateCheckThread] = None
         self.switch_to_cli_requested = False
         self.shown_agent_id = ""
         self.md_path: Optional[Path] = None
@@ -847,6 +867,10 @@ class HarnessMainWindow(QMainWindow):
         self.setCentralWidget(self.tabs)
         self.status = QStatusBar()
         self.setStatusBar(self.status)
+        self.update_badge = QLabel("")
+        self.update_badge.setStyleSheet("padding: 0 6px;")
+        self.update_badge.hide()
+        self.status.addPermanentWidget(self.update_badge)
 
         self.tabs.addTab(self._build_launch_tab(), "Launch")
         self.tabs.addTab(self._build_agents_tab(), "Agents")
@@ -855,6 +879,7 @@ class HarnessMainWindow(QMainWindow):
         self.tabs.addTab(self._build_settings_tab(), "Settings")
 
         self.reload_all()
+        self._start_update_check()
 
     # ----- Tab 1: Launch -----
 
@@ -1731,7 +1756,7 @@ class HarnessMainWindow(QMainWindow):
         self._set_api_endpoints(False)
         self._set_api_running(False)
 
-    def _run_cli_console(self, args: list[str]) -> None:
+    def _run_cli_console(self, args: list[str], on_finished=None) -> None:
         if self.active_proc and self.active_proc.state() != QProcess.NotRunning:
             self.status.showMessage("A diagnostic command is already running.", 3000)
             return
@@ -1749,6 +1774,8 @@ class HarnessMainWindow(QMainWindow):
         def finished(code, status):
             self.status.showMessage(f"Command finished (exit {code}).", 4000)
             self.reload_all()
+            if callable(on_finished):
+                on_finished()
 
         proc.finished.connect(finished)
         self.active_proc = proc
@@ -1820,6 +1847,15 @@ class HarnessMainWindow(QMainWindow):
         mod_row.addWidget(self.set_models_dir, 1)
         mod_row.addWidget(btn_m)
         form.addRow("Models Directory:", mod_row)
+
+        self.set_auto_update = QCheckBox(
+            "Check for updates on startup (once every 24 hours; no personal data sent)"
+        )
+        self.set_auto_update.setToolTip(
+            "Checks for newer Harness versions at most once every 24 hours with no personal data sent. "
+            "Set HARNESS_NO_UPDATE_CHECK=1 in your environment to disable it globally."
+        )
+        form.addRow("Startup Updates:", self.set_auto_update)
 
         layout.addWidget(box)
 
@@ -2242,9 +2278,54 @@ class HarnessMainWindow(QMainWindow):
         cfg["COMPUTE_MODE"] = self.set_compute.currentData() or "auto"
         cfg["PROJECTS_DIR"] = self.set_projects_dir.text().strip()
         cfg["MODELS_DIR"] = self.set_models_dir.text().strip()
+        cfg["AUTO_UPDATE_CHECK"] = "true" if self.set_auto_update.isChecked() else "false"
         hc.save_env_vars(cfg)
         self.reload_all()
+        if not self.set_auto_update.isChecked():
+            self._apply_update_status({"status": "disabled"})
+        else:
+            self._start_update_check()
         self.status.showMessage("Settings saved to ~/.config/opencode/cloud-coder.env", 4000)
+
+    def _apply_update_status(self, result: dict) -> None:
+        status = str(result.get("status", "") or "")
+        if status == "up_to_date":
+            self.update_badge.setText("● Up to date")
+            self.update_badge.setStyleSheet("color: #3fb950; padding: 0 6px;")
+            self.update_badge.show()
+        elif status == "update_available":
+            self.update_badge.setText("● Update available (Settings → Update Harness)")
+            self.update_badge.setStyleSheet("color: #f85149; font-weight: bold; padding: 0 6px;")
+            self.update_badge.show()
+        elif status == "offline":
+            self.update_badge.setText("● Offline")
+            self.update_badge.setStyleSheet("color: #3fb950; padding: 0 6px;")
+            self.update_badge.show()
+        else:
+            self.update_badge.setText("")
+            self.update_badge.hide()
+
+    def _clear_update_thread(self, thread: _UpdateCheckThread) -> None:
+        if self._update_thread is thread:
+            self._update_thread = None
+
+    def _start_update_check(self, force: bool = False) -> None:
+        checker = getattr(hc, "check_for_updates", None)
+        if not callable(checker):
+            self._apply_update_status({"status": "disabled"})
+            return
+        enabled_fn = getattr(hc, "is_update_check_enabled", None)
+        if callable(enabled_fn) and not enabled_fn(self.cfg):
+            self._apply_update_status({"status": "disabled"})
+            return
+        if self._update_thread is not None and self._update_thread.isRunning():
+            return
+        thread = _UpdateCheckThread(force=force, parent=self)
+        thread.checked.connect(self._apply_update_status)
+        thread.finished.connect(thread.deleteLater)
+        thread.finished.connect(lambda: self._clear_update_thread(thread))
+        self._update_thread = thread
+        thread.start()
 
     def closeEvent(self, event) -> None:
         if self._confirm_discard_md():
@@ -2255,6 +2336,10 @@ class HarnessMainWindow(QMainWindow):
                     self.switch_to_cli_requested = False
                     event.ignore()
                     return
+            if self._update_thread is not None and self._update_thread.isRunning():
+                if not self._update_thread.wait(3000):
+                    self._update_thread.terminate()
+                    self._update_thread.wait(500)
             super().closeEvent(event)
         else:
             self.switch_to_cli_requested = False
@@ -2287,7 +2372,7 @@ class HarnessMainWindow(QMainWindow):
 
     def _update_harness_gui(self) -> None:
         self.tabs.setCurrentIndex(2)
-        self._run_cli_console(["update"])
+        self._run_cli_console(["update"], on_finished=lambda: self._start_update_check(force=True))
 
     # ----- Data reload -----
 
@@ -2400,6 +2485,9 @@ class HarnessMainWindow(QMainWindow):
             self.set_compute.setCurrentIndex(comp_idx)
         self.set_projects_dir.setText(str(hc.get_projects_dir(self.cfg)))
         self.set_models_dir.setText(str(models_dir))
+        self.set_auto_update.setChecked(
+            self.cfg.get("AUTO_UPDATE_CHECK", "true").strip().lower() not in ("false", "0", "no")
+        )
 
         self._reload_llama_models()
         self._reload_agents()

@@ -41,6 +41,9 @@ import harness_setup as hs  # noqa: E402
 WORKSPACE = hs.get_workspace(__file__)
 DEFAULT_PROJECTS_DIR = hs.default_projects_dir()
 ENV_FILE = Path.home() / ".config" / "opencode" / "cloud-coder.env"
+UPDATE_CHECK_CACHE_FILE = Path.home() / ".config" / "opencode" / "update-check.json"
+UPDATE_CHECK_TTL_SECS = 86400
+_update_check_lock = threading.Lock()
 API_PROFILES_FILE = Path.home() / ".config" / "opencode" / "api-profiles.json"
 CUSTOM_PROJECTS_FILE = Path.home() / ".config" / "opencode" / "custom-projects.json"
 CUSTOM_STACKS_FILE = Path.home() / ".config" / "opencode" / "custom-stacks.json"
@@ -177,6 +180,7 @@ def load_env_vars() -> dict[str, str]:
         "PROJECTS_DIR": "",
         "MODELS_DIR": "",
         "INTERFACE": "cli",
+        "AUTO_UPDATE_CHECK": "true",
     }
     if not ENV_FILE.is_file():
         return cfg
@@ -211,6 +215,7 @@ def save_env_vars(cfg: dict[str, str]) -> None:
         f"export PROJECTS_DIR={_shell_quote(cfg.get('PROJECTS_DIR', str(DEFAULT_PROJECTS_DIR)))}",
         f"export MODELS_DIR={_shell_quote(cfg.get('MODELS_DIR', str(hs.default_models_dir())))}",
         f"export INTERFACE={_shell_quote(get_interface(cfg))}",
+        f"export AUTO_UPDATE_CHECK={_shell_quote(cfg.get('AUTO_UPDATE_CHECK', 'true'))}",
     ]
     content = "\n".join(lines) + "\n"
     fd, tmp_name = tempfile.mkstemp(prefix=".cloud-coder.env.", dir=str(ENV_FILE.parent))
@@ -3196,6 +3201,124 @@ def _run_git(repo_dir: Path, *args: str) -> subprocess.CompletedProcess:
     )
 
 
+def _update_check_overridden() -> bool:
+    return os.getenv("HARNESS_NO_UPDATE_CHECK", "").strip().lower() in ("1", "true", "yes")
+
+
+def is_update_check_enabled(cfg: Optional[dict[str, str]] = None) -> bool:
+    if _update_check_overridden():
+        return False
+    if cfg is None:
+        cfg = load_env_vars()
+    return cfg.get("AUTO_UPDATE_CHECK", "true").strip().lower() not in ("false", "0", "no")
+
+
+def _update_status(status: str, local_sha: str = "", remote_sha: str = "", checked_at: float = 0.0) -> dict:
+    return dict(status=status, checked_at=checked_at, local_sha=local_sha, remote_sha=remote_sha)
+
+
+def get_cached_update_status(workspace: Optional[Path] = None) -> dict:
+    """Read the last result without running Git on the UI thread."""
+    if not is_update_check_enabled():
+        return _update_status("disabled")
+    try:
+        data = json.loads(UPDATE_CHECK_CACHE_FILE.read_text(encoding="utf-8"))
+        status = data["status"]
+        checked_at = float(data["checked_at"])
+        local, remote = data["local_sha"], data["remote_sha"]
+        if (status in ("up_to_date", "update_available", "offline")
+                and math.isfinite(checked_at) and isinstance(local, str) and isinstance(remote, str)):
+            return _update_status(status, local, remote, checked_at)
+    except (OSError, ValueError, TypeError, KeyError, OverflowError):
+        pass
+    return _update_status("offline")
+
+
+def _save_update_status(result: dict) -> dict:
+    try:
+        _atomic_write(UPDATE_CHECK_CACHE_FILE, json.dumps(result) + "\n", 0o600)
+    except OSError:
+        pass
+    return result
+
+
+def _update_cache_fresh(cached: dict, local: str) -> bool:
+    ttl = 900 if cached["status"] == "offline" else UPDATE_CHECK_TTL_SECS
+    return cached["local_sha"] == local and 0 <= time.time() - cached["checked_at"] < ttl
+
+
+def check_for_updates(workspace: Optional[Path] = None, force: bool = False, timeout: float = 2.0) -> dict:
+    if not force and not is_update_check_enabled():
+        return _update_status("disabled")
+    repo = workspace or WORKSPACE
+    env = dict(os.environ, GIT_TERMINAL_PROMPT="0", GIT_ASKPASS="", GCM_INTERACTIVE="Never",
+               GIT_SSH_COMMAND="ssh -o BatchMode=yes", GIT_NO_LAZY_FETCH="1")
+
+    def git(*args: str) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            ["git", "-c", "credential.helper=", *args], cwd=repo, env=env, timeout=timeout,
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+        )
+
+    now = time.time()
+    local = ""
+    try:
+        if (repo / ".git").exists():
+            head = git("rev-parse", "HEAD")
+            if head.returncode == 0:
+                local = head.stdout.strip()
+        if not force:
+            cached = get_cached_update_status(repo)
+            if _update_cache_fresh(cached, local):
+                return cached
+        if local:
+            remote_ref = git("ls-remote", "--exit-code", "origin", "refs/heads/master")
+            if remote_ref.returncode == 2:  # No master branch
+                remote_ref = git("ls-remote", "--exit-code", "origin", "HEAD")
+            if remote_ref.returncode == 0 and remote_ref.stdout.strip():
+                remote = remote_ref.stdout.split()[0]
+                if re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", remote):
+                    current = local == remote or git("merge-base", "--is-ancestor", remote, "HEAD").returncode == 0
+                    status = "up_to_date" if current else "update_available"
+                    return _save_update_status(_update_status(status, local, remote, now))
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        pass
+    return _save_update_status(_update_status("offline", local, checked_at=now))
+
+
+def start_background_update_check(workspace: Optional[Path] = None) -> None:
+    cached = get_cached_update_status(workspace)
+    if cached["status"] == "disabled":
+        return
+    # Fast path for ordinary clones. Let Git resolve packed refs and worktrees off-thread.
+    git_dir = (workspace or WORKSPACE) / ".git"
+    try:
+        head = (git_dir / "HEAD").read_text(encoding="utf-8").strip() if git_dir.exists() else ""
+        if head.startswith("ref: refs/"):
+            head = (git_dir / head[5:]).read_text(encoding="ascii").strip()
+        if _update_cache_fresh(cached, head):
+            return
+    except (OSError, UnicodeError):
+        pass
+    if not _update_check_lock.acquire(blocking=False):
+        return
+
+    def run() -> None:
+        try:
+            check_for_updates(workspace)
+        finally:
+            _update_check_lock.release()
+
+    threading.Thread(target=run, daemon=True).start()
+
+
+def _record_successful_update(repo: Path, upstream: str) -> None:
+    refs = _run_git(repo, "rev-parse", "HEAD", upstream)
+    shas = refs.stdout.splitlines()
+    if refs.returncode == 0 and len(shas) == 2:
+        _save_update_status(_update_status("up_to_date", shas[0], shas[1], time.time()))
+
+
 def update_harness(workspace: Optional[Path] = None, auto_confirm: bool = False) -> tuple[bool, str]:
     """Fetch and safely apply Harness updates from git origin.
 
@@ -3276,6 +3399,7 @@ def update_harness(workspace: Optional[Path] = None, auto_confirm: bool = False)
             )
             hs.notice(msg)
             return (False, msg)
+        _record_successful_update(repo_dir, upstream)
         msg = f"Harness is already up to date ({branch} @ {short_sha}){note}."
         print(msg)
         return (True, msg)
@@ -3322,6 +3446,7 @@ def update_harness(workspace: Optional[Path] = None, auto_confirm: bool = False)
         hs.notice(f"ERROR: {msg}")
         return (False, msg)
 
+    _record_successful_update(repo_dir, upstream)
     new_sha = _run_git(repo_dir, "rev-parse", "--short", "HEAD").stdout.strip()
     msg = f"Updated Harness to {new_sha} ({branch}). Restart Harness to load the latest code."
     print(f"\n{msg}")
@@ -3670,8 +3795,10 @@ def settings_menu() -> None:
         hs.option(11, "Change interface (CLI / Frontend)")
         hs.option(12, "Change execution mode (Focused / Parallel)")
         hs.option(13, "Advanced llama.cpp server config (per-model)")
-        hs.option(14, "Back")
-        choice = hs.read_prompt("Choose [1-14]: ").strip()
+        enabled = is_update_check_enabled(cfg)
+        hs.option(14, f"Check for updates on startup (currently: {'ON' if enabled else 'OFF'})")
+        hs.option(15, "Back")
+        choice = hs.read_prompt("Choose [1-15]: ").strip()
         if choice == "1":
             select_agent_stack_menu()
         elif choice == "2":
@@ -3707,6 +3834,15 @@ def settings_menu() -> None:
         elif choice == "13":
             advanced_llama_menu()
         elif choice == "14":
+            if _update_check_overridden():
+                hs.notice("Unset HARNESS_NO_UPDATE_CHECK to enable startup checks.")
+                hs.pause_enter()
+                continue
+            cfg["AUTO_UPDATE_CHECK"] = "false" if enabled else "true"
+            save_env_vars(cfg)
+            if not enabled:
+                start_background_update_check()
+        elif choice == "15":
             return
         else:
             _invalid_option()
@@ -4306,6 +4442,17 @@ def tests_menu() -> None:
             _invalid_option()
 
 
+def _show_update_status() -> None:
+    status = get_cached_update_status()["status"]
+    if status == "disabled":
+        return
+    dot = "●" if hs.display("●") == "●" else "*"
+    if status == "update_available":
+        hs.field("Updates", hs.paint(dot, "31") + " Update available — Settings → Update Harness")
+    else:
+        hs.field("Updates", hs.paint(dot, "32") + (" Offline" if status == "offline" else " Up to date"))
+
+
 def model_menu(target_dir: Path) -> tuple[str, int]:
     """Return (action, exit_code) where action is 'exit' or 'back_project'."""
     downloadable_count = sum(1 for m in hs.LOCAL_MODELS if hs.is_model_downloadable(m))
@@ -4339,6 +4486,7 @@ def model_menu(target_dir: Path) -> tuple[str, int]:
         hs.field("Compute mode", compute_mode)
         hs.field("Stack", format_agent_stack(stack))
         hs.field("Execution Mode", execution_status(cfg))
+        _show_update_status()
         hs.section("Local models")
         print("  Speed ratings use your hardware profile.\n")
         wide = hs._width() >= 110
@@ -4486,6 +4634,7 @@ def project_menu(cli_local_model: str = "") -> int:
 
         if hw_profile is not None:
             hs.field("Hardware", hs.hardware_summary(hw_profile))
+        _show_update_status()
         hs.section("Select a project")
         hs.field("Projects", root)
         print()
@@ -4841,6 +4990,7 @@ def main(argv: list[str]) -> int:
             cfg["EXECUTION_MODE"] = cli_exec
         if cli_stack or cli_exec:
             save_env_vars(cfg)
+        start_background_update_check()
         ensure_hardware_profile(get_models_dir(cfg), force=False)
         if not ensure_ready_for_launch(allow_interactive=True, require_local_model=False):
             return 1
