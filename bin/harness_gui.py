@@ -8,15 +8,26 @@ web server, browser, or Node.js overhead.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shlex
 import shutil
-import subprocess
 import sys
 import tempfile
 from pathlib import Path
 from typing import Optional
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+import harness_telemetry as telemetry
+from harness_telemetry import processes as subprocess
+
+if __name__ == "__main__":
+    # Include failures loading the Qt runtime before main() can run.
+    telemetry.install_hooks("harness_gui", sys.argv)
 
 from PySide6.QtCore import QEvent, QPoint, QProcess, Qt
 from PySide6.QtGui import QIcon
@@ -30,9 +41,11 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QFormLayout,
     QFrame,
+    QGridLayout,
     QGroupBox,
     QHBoxLayout,
     QHeaderView,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QListWidget,
@@ -52,10 +65,6 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-
-SCRIPT_DIR = Path(__file__).resolve().parent
-if str(SCRIPT_DIR) not in sys.path:
-    sys.path.insert(0, str(SCRIPT_DIR))
 
 import harness_cli as hc  # noqa: E402
 import harness_hw as hw  # noqa: E402
@@ -289,6 +298,7 @@ def load_agents() -> list[dict]:
         try:
             result.append(_parse_agent(path))
         except (OSError, ValueError) as exc:
+            telemetry.report_exception(exc, event_type="qt_exception", severity="error")
             result.append(
                 {
                     "id": path.stem,
@@ -529,6 +539,7 @@ class NewAgentDialog(QDialog):
                 self.skill.text(),
             )
         except (OSError, ValueError) as exc:
+            telemetry.report_exception(exc, event_type="qt_exception", severity="error")
             QMessageBox.warning(self, "Create Agent Failed", str(exc))
             return
         self.created_id = agent_id
@@ -565,12 +576,14 @@ class NewSkillDialog(QDialog):
         try:
             path = hc.create_skill(name, self.desc.text())
         except (OSError, ValueError) as exc:
+            telemetry.report_exception(exc, event_type="qt_exception", severity="error")
             QMessageBox.warning(self, "Create Skill Failed", str(exc))
             return
         if self.attach.isChecked() and self.agent:
             try:
                 hc.attach_skill_to_agent(self.agent["path"], name)
             except (OSError, ValueError) as exc:
+                telemetry.report_exception(exc, event_type="qt_exception", severity="error")
                 QMessageBox.warning(self, "Attach Failed", f"Skill created but not attached: {exc}")
         self.created_path = path
         super().accept()
@@ -775,6 +788,7 @@ class StackManagerDialog(QDialog):
                 raise ValueError("Uncheck missing agent(s): " + ", ".join(missing))
             spec = hc.save_custom_stack(values)
         except (OSError, ValueError) as exc:
+            telemetry.report_exception(exc, event_type="qt_exception", severity="error")
             QMessageBox.warning(self, "Save Stack Failed", str(exc))
             return
         self.saved_id = spec["id"]
@@ -794,6 +808,7 @@ class StackManagerDialog(QDialog):
                 cfg["AGENT_STACK"] = "team"
                 hc.save_env_vars(cfg)
         except (OSError, ValueError) as exc:
+            telemetry.report_exception(exc, event_type="qt_exception", severity="error")
             QMessageBox.warning(self, "Delete Failed", str(exc))
             return
         if self.saved_id == stack_id:
@@ -839,7 +854,21 @@ class HarnessMainWindow(QMainWindow):
         self.tabs.addTab(self._build_launch_tab(), "Launch")
         self.tabs.addTab(self._build_agents_tab(), "Agents")
         self.tabs.addTab(self._build_models_tab(), "Models & Diagnostics")
+        self.tabs.addTab(self._build_local_api_tab(), "Local API")
         self.tabs.addTab(self._build_settings_tab(), "Settings")
+
+        dev_ext = Path.home() / ".harness-dev" / "telemetry_tab.py"
+        if dev_ext.is_file():
+            try:
+                import importlib.util
+                spec = importlib.util.spec_from_file_location("harness_dev_telemetry_tab", str(dev_ext))
+                if spec and spec.loader:
+                    mod = importlib.util.module_from_spec(spec)
+                    spec.loader.exec_module(mod)
+                    if hasattr(mod, "register_dev_tabs"):
+                        mod.register_dev_tabs(self)
+            except Exception:
+                pass
 
         self.reload_all()
 
@@ -923,10 +952,22 @@ class HarnessMainWindow(QMainWindow):
         actions.addWidget(btn_launch)
         actions.addWidget(btn_open_cli)
         actions.addStretch(1)
+        btn_bug = QPushButton("Report Bug")
+        btn_bug.clicked.connect(self._report_bug)
+        actions.addWidget(btn_bug)
         actions.addWidget(btn_refresh)
         layout.addLayout(actions)
         layout.addStretch(1)
         return root
+
+    def _report_bug(self) -> None:
+        description, ok = QInputDialog.getMultiLineText(self, "Report Bug", "Describe the bug (diagnostics included):")
+        if ok and description.strip():
+            report_id = telemetry.submit_manual_bug(description.strip(), component="harness_gui", force=True)
+            if report_id:
+                QMessageBox.information(self, "Report Bug", f"Bug report queued. Report ID: {report_id}")
+            else:
+                QMessageBox.warning(self, "Report Bug", "Could not queue the report.")
 
     def _browse_launch_project(self) -> None:
         d = QFileDialog.getExistingDirectory(self, "Select Project Directory", self.launch_project.currentText())
@@ -938,8 +979,15 @@ class HarnessMainWindow(QMainWindow):
         spec = hc.get_agent_stack_spec(sid)
         roles = ", ".join(spec["active_agents"])
         run_mode = self.launch_mode.currentData()
-        execution = hc.get_execution_mode(self.cfg, sid, run_mode)
+        is_solo = sid == "solo" or len(spec["active_agents"]) <= 1
+        execution = "focused" if is_solo else hc.get_execution_mode(self.cfg, sid, run_mode)
         self.launch_execution.setCurrentIndex(self.launch_execution.findData(execution))
+        self.launch_execution.setEnabled(not is_solo)
+        self.launch_execution.setToolTip(
+            "Parallel execution is only available for multi-agent stacks (Dual / Full Team)."
+            if is_solo
+            else ""
+        )
         cloud = run_mode == "cloud" or (run_mode == "api" and not spec["supports_hybrid"])
         slots = 0 if cloud else hc.requested_slots(sid, execution)
         label = hc.EXECUTION_MODES[execution]["label"]
@@ -1290,6 +1338,7 @@ class HarnessMainWindow(QMainWindow):
                 text = path.read_bytes().decode("utf-8")
                 self.md_path = path
             except (OSError, UnicodeDecodeError) as exc:
+                telemetry.report_exception(exc, event_type="qt_exception", severity="error")
                 self.status.showMessage(f"Could not read {path.name}: {exc}", 5000)
         self.md_crlf = "\r\n" in text
         self.md_editor.setPlainText(text.replace("\r\n", "\n"))
@@ -1352,6 +1401,7 @@ class HarnessMainWindow(QMainWindow):
             warnings = hc.lint_markdown(path, text)
             on_disk = path.read_bytes().decode("utf-8").replace("\r\n", "\n") if path.is_file() else ""
         except (OSError, ValueError) as exc:
+            telemetry.report_exception(exc, event_type="qt_exception", severity="error")
             QMessageBox.warning(self, "Save Failed", str(exc))
             return
         if on_disk != self.md_loaded:
@@ -1365,6 +1415,7 @@ class HarnessMainWindow(QMainWindow):
         try:
             hc.write_markdown(path, text)
         except (OSError, ValueError) as exc:
+            telemetry.report_exception(exc, event_type="qt_exception", severity="error")
             QMessageBox.warning(self, "Save Failed", str(exc))
             return
         self.md_loaded = self.md_editor.toPlainText()
@@ -1437,6 +1488,7 @@ class HarnessMainWindow(QMainWindow):
         try:
             save_agent(ag, self.ag_temp.value(), self.ag_tokens.value(), tools, skills, self.skills)
         except Exception as exc:
+            telemetry.report_exception(exc, event_type="qt_exception", severity="error")
             QMessageBox.critical(self, "Save Failed", str(exc))
             return
         selected_id = ag["id"]
@@ -1486,6 +1538,183 @@ class HarnessMainWindow(QMainWindow):
         layout.addWidget(self.console, 2)
         return root
 
+    # ----- Tab 4: Local API -----
+
+    def _build_local_api_tab(self) -> QWidget:
+        root = QWidget()
+        layout = QVBoxLayout(root)
+        config = QGroupBox("Server Configuration")
+        grid = QGridLayout(config)
+        self.api_model = QComboBox()
+        self.api_model.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.api_model.currentIndexChanged.connect(self._prefill_api)
+        grid.addWidget(QLabel("Model"), 0, 0)
+        grid.addWidget(self.api_model, 0, 1, 1, 5)
+
+        self.api_bind = QComboBox()
+        self.api_bind.addItem("Localhost only (127.0.0.1)", "127.0.0.1")
+        self.api_bind.addItem("LAN & VMs (0.0.0.0)", "0.0.0.0")
+        self.api_port = QSpinBox()
+        self.api_port.setRange(1024, 65535)
+        self.api_port.setValue(8080)
+        self.api_ctx = QSpinBox()
+        self.api_ctx.setRange(1, 2147483647)
+        self.api_ctx.setSingleStep(1024)
+        self.api_compute = QComboBox()
+        for label, mode in (("Auto (Optimal)", "auto"), ("GPU", "gpu"), ("Hybrid", "hybrid"), ("CPU", "cpu")):
+            self.api_compute.addItem(label, mode)
+        self.api_key = QLineEdit()
+        self.api_key.setEchoMode(QLineEdit.Password)
+        self.api_key.setPlaceholderText("Optional — leave blank for no auth")
+        for col, (label, field) in enumerate((("Bind Address", self.api_bind), ("Port", self.api_port),
+                                              ("Context Size", self.api_ctx))):
+            grid.addWidget(QLabel(label), 1, col * 2)
+            grid.addWidget(field, 1, col * 2 + 1)
+        grid.addWidget(QLabel("Compute Mode"), 2, 0)
+        grid.addWidget(self.api_compute, 2, 1)
+        grid.addWidget(QLabel("API Key"), 2, 2)
+        grid.addWidget(self.api_key, 2, 3, 1, 3)
+        self.api_fit = QLabel()
+        self.api_fit.setWordWrap(True)
+        grid.addWidget(self.api_fit, 3, 0, 1, 6)
+        layout.addWidget(config)
+
+        actions = QHBoxLayout()
+        self.api_button = QPushButton("Go Live")
+        self.api_button.setObjectName("primary")
+        self.api_button.clicked.connect(self._toggle_api)
+        self.api_status = QLabel("Stopped")
+        self.api_status.setTextFormat(Qt.PlainText)
+        self.api_status.setWordWrap(True)
+        actions.addWidget(self.api_button)
+        actions.addWidget(self.api_status, 1)
+        layout.addLayout(actions)
+
+        endpoints = QGroupBox("Live Endpoints")
+        urls = QGridLayout(endpoints)
+        self.api_endpoints = {}
+        for i, label in enumerate(("Local", "LAN", "QEMU VM", "Model ID")):
+            row, col = divmod(i, 2)
+            field = QLineEdit()
+            field.setReadOnly(True)
+            field.setPlaceholderText("Offline")
+            copy = QPushButton("Copy")
+            copy.setEnabled(False)
+            copy.clicked.connect(lambda checked=False, f=field: QApplication.clipboard().setText(f.text()))
+            urls.addWidget(QLabel(label), row, col * 3)
+            urls.addWidget(field, row, col * 3 + 1)
+            urls.addWidget(copy, row, col * 3 + 2)
+            self.api_endpoints[label] = (field, copy)
+        layout.addWidget(endpoints)
+
+        header = QHBoxLayout()
+        header.addWidget(QLabel("Live Server Output"), 1)
+        self.api_log = QPlainTextEdit()
+        self.api_log.setReadOnly(True)
+        self.api_log.setMaximumBlockCount(5000)
+        self.api_log.setStyleSheet("font-family: monospace; font-size: 12px;")
+        clear = QPushButton("Clear Log")
+        clear.clicked.connect(self.api_log.clear)
+        header.addWidget(clear)
+        layout.addLayout(header)
+        layout.addWidget(self.api_log, 1)
+
+        self.api_proc = QProcess(self)
+        self.api_proc.setProcessChannelMode(QProcess.MergedChannels)
+        self.api_proc.readyReadStandardOutput.connect(self._api_output)
+        self.api_proc.finished.connect(self._api_finished)
+        self.api_proc.errorOccurred.connect(self._api_error)
+        return root
+
+    def _prefill_api(self) -> None:
+        model = self.api_models.get(self.api_model.currentData())
+        self.api_button.setEnabled(bool(model))
+        if not model:
+            self.api_fit.setText("Download a GGUF model in Models & Diagnostics, then refresh.")
+            return
+        mode = hc.get_compute_mode(self.cfg)
+        self.api_compute.setCurrentIndex(self.api_compute.findData("hybrid" if mode == "combined" else mode))
+        if self.hw_profile is None:
+            self.hw_profile = hw.detect_hardware()
+        memory = hw.probe_live_memory(self.hw_profile)
+        path = hs.resolve_model_gguf_for_bench(model, hc.get_models_dir(self.cfg))
+        fit = hc.evaluate_server_model(model, self.hw_profile, mode, 1, path, memory)
+        _, ctx = hc.resolve_server_slots(model, 1, fit)
+        self.api_ctx.setValue(ctx)
+        strategy = {"GPU": "GPU offload", "Combined": "Hybrid", "CPU": "CPU"}.get(fit["mode"])
+        if strategy:
+            note = f"Recommended: {strategy} · {ctx} ctx"
+        else:
+            note = f"May exceed available memory · {ctx} ctx"
+        if memory["vram_total_gib"]:
+            note += f" · {memory['vram_free_gib']:.1f} GiB VRAM free"
+        self.api_fit.setText(note + f" · {memory['ram_avail_gib']:.1f} GiB RAM available")
+
+    def _set_api_running(self, running: bool) -> None:
+        for widget in (self.api_model, self.api_bind, self.api_port, self.api_ctx, self.api_compute, self.api_key):
+            widget.setEnabled(not running)
+        self.api_button.setText("Stop Server" if running else "Go Live")
+        self.api_button.setObjectName("danger" if running else "primary")
+        self.api_button.setEnabled(True)
+        self.api_button.style().unpolish(self.api_button)
+        self.api_button.style().polish(self.api_button)
+
+    def _set_api_endpoints(self, ready: bool, lan_url: str = "") -> None:
+        port = self.api_port.value()
+        values = {}
+        if ready:
+            values = {"Local": f"http://127.0.0.1:{port}/v1", "QEMU VM": f"http://10.0.2.2:{port}/v1",
+                      "Model ID": self.api_model.currentData()}
+            if lan_url and "<LAN-IP>" not in lan_url:
+                values["LAN"] = lan_url
+        for label, (field, copy) in self.api_endpoints.items():
+            field.setText(values.get(label, ""))
+            unavailable = "LAN IP unavailable" if lan_url else "Localhost only"
+            field.setPlaceholderText(unavailable if ready else "Offline")
+            copy.setEnabled(bool(field.text()))
+
+    def _toggle_api(self) -> None:
+        if self.api_proc.state() != QProcess.NotRunning:
+            self._stop_api()
+            return
+        model_id = self.api_model.currentData()
+        if not model_id:
+            self.api_status.setText("Stopped — download a model, then refresh.")
+            return
+        args = ["serve", "--model", model_id, "--host", self.api_bind.currentData(),
+                "--port", str(self.api_port.value()), "--ctx-size", str(self.api_ctx.value()),
+                "--compute", self.api_compute.currentData(), "--gui-stdin"]
+        self.api_status.setText(f"Starting — {model_id}")
+        self._set_api_running(True)
+        self.api_proc.start(sys.executable, ["-u", str(SCRIPT_DIR / "harness_cli.py"), *args])
+        self.api_proc.write((json.dumps(self.api_key.text()) + "\n").encode())
+
+    def _api_output(self) -> None:
+        while self.api_proc.canReadLine():
+            line = bytes(self.api_proc.readLine()).decode("utf-8", errors="replace").rstrip()
+            if line.startswith("API_READY "):
+                if self.api_button.isEnabled():
+                    self.api_status.setText("Running")
+                    self._set_api_endpoints(True, line.partition(" | LAN ")[2])
+            else:
+                self.api_log.appendPlainText(line)
+
+    def _stop_api(self) -> None:
+        self.api_status.setText("Stopping…")
+        self.api_button.setEnabled(False)
+        self._set_api_endpoints(False)
+        self.api_proc.closeWriteChannel()
+
+    def _api_error(self, error) -> None:
+        if error == QProcess.FailedToStart:
+            self.api_log.appendPlainText(self.api_proc.errorString())
+            self._api_finished(1)
+
+    def _api_finished(self, code: int) -> None:
+        self.api_status.setText("Stopped — see output for details" if code else "Stopped")
+        self._set_api_endpoints(False)
+        self._set_api_running(False)
+
     def _run_cli_console(self, args: list[str]) -> None:
         if self.active_proc and self.active_proc.state() != QProcess.NotRunning:
             self.status.showMessage("A diagnostic command is already running.", 3000)
@@ -1500,11 +1729,17 @@ class HarnessMainWindow(QMainWindow):
         proc.readyReadStandardOutput.connect(
             lambda: self.console.appendPlainText(bytes(proc.readAllStandardOutput()).decode("utf-8", errors="replace").rstrip("\n"))
         )
-        proc.finished.connect(
-            lambda code, _: (
-                self.status.showMessage(f"Command finished (exit {code}).", 4000),
-                self.reload_all(),
-            )
+
+        def finished(code, status):
+            if code or status == QProcess.CrashExit:
+                telemetry.report_subprocess_failure(_harness_argv(args), code, self.console.toPlainText())
+            self.status.showMessage(f"Command finished (exit {code}).", 4000)
+            self.reload_all()
+
+        proc.finished.connect(finished)
+        proc.errorOccurred.connect(
+            lambda error: telemetry.report_subprocess_failure(_harness_argv(args), -1, stderr=proc.errorString())
+            if error == QProcess.FailedToStart else None
         )
         self.active_proc = proc
         proc.start(sys.executable, [str(SCRIPT_DIR / "harness_cli.py"), *args])
@@ -1517,7 +1752,7 @@ class HarnessMainWindow(QMainWindow):
         else:
             QMessageBox.warning(self, "Terminal Launch Failed", msg)
 
-    # ----- Tab 4: Settings -----
+    # ----- Tab 5: Settings -----
 
     def _build_settings_tab(self) -> QWidget:
         root = QWidget()
@@ -1561,6 +1796,9 @@ class HarnessMainWindow(QMainWindow):
         mod_row.addWidget(self.set_models_dir, 1)
         mod_row.addWidget(btn_m)
         form.addRow("Models Directory:", mod_row)
+
+        self.set_telemetry = QCheckBox("Send anonymous crash & bug reports (opt-in telemetry)")
+        form.addRow("Telemetry:", self.set_telemetry)
 
         layout.addWidget(box)
 
@@ -1608,12 +1846,20 @@ class HarnessMainWindow(QMainWindow):
         cfg["COMPUTE_MODE"] = self.set_compute.currentData() or "auto"
         cfg["PROJECTS_DIR"] = self.set_projects_dir.text().strip()
         cfg["MODELS_DIR"] = self.set_models_dir.text().strip()
+        cfg["TELEMETRY_ENABLED"] = "true" if self.set_telemetry.isChecked() else "false"
         hc.save_env_vars(cfg)
         self.reload_all()
         self.status.showMessage("Settings saved to ~/.config/opencode/cloud-coder.env", 4000)
 
     def closeEvent(self, event) -> None:
         if self._confirm_discard_md():
+            if self.api_proc.state() != QProcess.NotRunning:
+                self._stop_api()
+                if not self.api_proc.waitForFinished(20000) and self.api_proc.state() != QProcess.NotRunning:
+                    self.status.showMessage("Waiting for the API server to stop. Close again once stopped.")
+                    self.switch_to_cli_requested = False
+                    event.ignore()
+                    return
             super().closeEvent(event)
         else:
             self.switch_to_cli_requested = False
@@ -1642,6 +1888,7 @@ class HarnessMainWindow(QMainWindow):
         if ok:
             self.status.showMessage(msg, 5000)
         else:
+            telemetry.report_event(msg, event_type="qt_exception")
             QMessageBox.warning(self, "Wipe Traces", msg)
 
     def _update_harness_gui(self) -> None:
@@ -1722,6 +1969,17 @@ class HarnessMainWindow(QMainWindow):
 
         # Hardware
         hw_prof = hw.load_hardware_profile()
+        if self.api_proc.state() == QProcess.NotRunning:
+            self.hw_profile = hw_prof
+            self.api_models = hc.local_api_models(models_dir)
+            selected = self.api_model.currentData() or saved_model
+            self.api_model.blockSignals(True)
+            self.api_model.clear()
+            for mid, model in self.api_models.items():
+                self.api_model.addItem(f"{model['label']} — {mid} ({model['size_gib']:.2f} GiB)", mid)
+            self.api_model.setCurrentIndex(max(0, self.api_model.findData(selected)))
+            self.api_model.blockSignals(False)
+            self._prefill_api()
         self.hw_label.setText(
             f"Hardware: {hs.hardware_summary(hw_prof)}" if hw_prof else "Hardware: not benchmarked yet (click Run Hardware Bench)"
         )
@@ -1749,6 +2007,7 @@ class HarnessMainWindow(QMainWindow):
             self.set_compute.setCurrentIndex(comp_idx)
         self.set_projects_dir.setText(str(hc.get_projects_dir(self.cfg)))
         self.set_models_dir.setText(str(models_dir))
+        self.set_telemetry.setChecked(self.cfg.get("TELEMETRY_ENABLED") == "true")
 
         self._reload_agents()
         self._update_launch_preview()
@@ -1756,12 +2015,15 @@ class HarnessMainWindow(QMainWindow):
 
 
 def main() -> int:
+    telemetry.install_hooks("harness_gui", sys.argv)
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
     app.setStyleSheet(INDUSTRIAL_QSS)
     win = HarnessMainWindow()
     win.show()
     rc = app.exec()
+    if rc and not win.switch_to_cli_requested:
+        telemetry.report_event(f"GUI exited with code {rc}", event_type="nonzero_exit", exit_code=rc)
     return 42 if win.switch_to_cli_requested else rc
 
 

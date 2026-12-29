@@ -10,33 +10,49 @@ set "PY_CMD="
 set "PY_ARGS="
 
 call :find_python
-if not defined PY_CMD (
-    echo.
-    echo Harness requires Python 3, which was not found on this PC.
-    set /p "INSTALL_PY=Install Python 3.12 automatically via winget now? [Y/n]: "
-    if /i "%INSTALL_PY%"=="" set "INSTALL_PY=Y"
-    if /i "%INSTALL_PY%"=="Y" (
-        where winget >nul 2>&1
-        if errorlevel 1 (
-            echo ERROR: winget is not available on this system.
-            echo Download Python 3 manually from https://www.python.org/downloads/
-            pause
-            exit /b 1
-        )
-        winget install -e --id Python.Python.3.12 --accept-source-agreements --accept-package-agreements
-        call :refresh_path
-        call :find_python
-    )
+if defined PY_CMD goto :have_python
+
+echo.
+echo Harness requires Python 3, which was not found on this PC.
+set "INSTALL_PY="
+set /p "INSTALL_PY=Install Python 3.12 automatically now? [Y/n]: "
+if "%INSTALL_PY%"=="" set "INSTALL_PY=Y"
+if /i not "%INSTALL_PY:~0,1%"=="Y" goto :check_python_after_install
+
+where winget >nul 2>&1
+if not errorlevel 1 (
+    echo Installing Python 3.12 via winget...
+    winget install -e --id Python.Python.3.12 --scope user --accept-source-agreements --accept-package-agreements
+    call :refresh_path
+    call :find_python
 )
 
-if not defined PY_CMD (
-    echo.
-    echo ERROR: Python 3 is still not available.
-    echo Install Python 3 from https://www.python.org/downloads/ (check "Add Python to PATH"^) and re-run Harness.bat.
-    pause
-    exit /b 1
-)
+if defined PY_CMD goto :have_python
 
+echo.
+echo winget did not complete Python installation; downloading official Python 3.12 installer from python.org...
+powershell -NoProfile -ExecutionPolicy Bypass -Command ^
+    "$ErrorActionPreference='Stop'; " ^
+    "$url='https://www.python.org/ftp/python/3.12.8/python-3.12.8-amd64.exe'; " ^
+    "$exe=Join-Path $env:TEMP 'python-3.12.8-amd64.exe'; " ^
+    "Write-Host ('Downloading ' + $url + '...'); " ^
+    "Invoke-WebRequest -Uri $url -OutFile $exe; " ^
+    "Write-Host 'Installing Python 3.12.8 (per-user, adding to PATH)...'; " ^
+    "$p=Start-Process -FilePath $exe -ArgumentList '/quiet','InstallAllUsers=0','PrependPath=1','Include_test=0' -Wait -PassThru; " ^
+    "exit $p.ExitCode"
+call :refresh_path
+call :find_python
+
+:check_python_after_install
+if defined PY_CMD goto :have_python
+
+echo.
+echo ERROR: Python 3 is still not available.
+echo Install Python 3 from https://www.python.org/downloads/ (check "Add Python to PATH"^) and re-run Harness.bat.
+pause
+exit /b 1
+
+:have_python
 if defined PY_ARGS (
     "%PY_CMD%" %PY_ARGS% "%CLI_SCRIPT%" --pause-on-error %*
 ) else (
@@ -47,28 +63,48 @@ exit /b %ERRORLEVEL%
 :find_python
 set "PY_CMD="
 set "PY_ARGS="
-py -3 --version >nul 2>&1
+py -3 -c "import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)" >nul 2>&1
 if not errorlevel 1 (
     set "PY_CMD=py"
     set "PY_ARGS=-3"
     exit /b 0
 )
-python --version >nul 2>&1
+python -c "import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)" >nul 2>&1
 if not errorlevel 1 (
     set "PY_CMD=python"
     exit /b 0
 )
-python3 --version >nul 2>&1
+python3 -c "import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)" >nul 2>&1
 if not errorlevel 1 (
     set "PY_CMD=python3"
     exit /b 0
 )
 for /d %%D in ("%LOCALAPPDATA%\Programs\Python\Python3*") do (
     if exist "%%D\python.exe" (
-        "%%D\python.exe" --version >nul 2>&1
+        "%%D\python.exe" -c "import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)" >nul 2>&1
         if not errorlevel 1 (
             set "PY_CMD=%%D\python.exe"
             exit /b 0
+        )
+    )
+)
+for /d %%D in ("%ProgramFiles%\Python3*") do (
+    if exist "%%D\python.exe" (
+        "%%D\python.exe" -c "import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)" >nul 2>&1
+        if not errorlevel 1 (
+            set "PY_CMD=%%D\python.exe"
+            exit /b 0
+        )
+    )
+)
+if defined ProgramFiles(x86) (
+    for /d %%D in ("%ProgramFiles(x86)%\Python3*") do (
+        if exist "%%D\python.exe" (
+            "%%D\python.exe" -c "import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)" >nul 2>&1
+            if not errorlevel 1 (
+                set "PY_CMD=%%D\python.exe"
+                exit /b 0
+            )
         )
     )
 )

@@ -6,13 +6,14 @@ Uses Python 3 standard library only so it runs cleanly on fresh Linux and Window
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import platform
 import re
 import shutil
+import ssl
 import struct
-import subprocess
 import sys
 import tarfile
 import tempfile
@@ -30,6 +31,10 @@ if str(_SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPT_DIR))
 
 import harness_hw as hhw  # noqa: E402
+import harness_telemetry as telemetry  # noqa: E402
+from harness_telemetry import processes as subprocess  # noqa: E402
+
+hhw.subprocess = subprocess
 
 IS_WINDOWS = os.name == "nt"
 IS_MACOS = sys.platform == "darwin"
@@ -39,6 +44,136 @@ MIN_VALID_GGUF_BYTES = 10 * 1024 * 1024
 MIN_DOWNLOAD_GGUF_BYTES = 50 * 1024 * 1024
 DOWNLOAD_CHUNK_BYTES = 1024 * 1024
 USER_AGENT = "harness-installer/1.0"
+HARNESS_ENV_FILE = Path.home() / ".config" / "opencode" / "cloud-coder.env"
+
+
+def _unquote_env_value(raw: str) -> str:
+    val = raw.strip()
+    if len(val) >= 2 and val[0] == "'" and val[-1] == "'":
+        return val[1:-1].replace("'\\''", "'")
+    if len(val) >= 2 and val[0] == '"' and val[-1] == '"':
+        inner = val[1:-1]
+        return inner.replace('\\"', '"').replace("\\\\", "\\")
+    return val
+
+
+def _shell_quote(val: str) -> str:
+    return "'" + val.replace("'", "'\\''") + "'"
+
+
+def _load_harness_env() -> dict[str, str]:
+    """Read key/value pairs from Harness's shared cloud-coder.env config file."""
+    cfg: dict[str, str] = {}
+    if not HARNESS_ENV_FILE.is_file():
+        return cfg
+    try:
+        for line in HARNESS_ENV_FILE.read_text(encoding="utf-8", errors="replace").splitlines():
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            if stripped.startswith("export "):
+                stripped = stripped[len("export "):].strip()
+            if "=" not in stripped:
+                continue
+            key, raw_val = stripped.split("=", 1)
+            key = key.strip()
+            if key:
+                cfg[key] = _unquote_env_value(raw_val)
+    except OSError:
+        pass
+    return cfg
+
+
+def _save_harness_env_key(key: str, value: str) -> None:
+    """Update or append a single key in Harness's shared cloud-coder.env config file."""
+    HARNESS_ENV_FILE.parent.mkdir(parents=True, exist_ok=True)
+    lines: list[str] = []
+    if HARNESS_ENV_FILE.is_file():
+        try:
+            lines = HARNESS_ENV_FILE.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            lines = []
+    new_line = f"export {key}={_shell_quote(value)}"
+    replaced = False
+    out_lines: list[str] = []
+    for line in lines:
+        stripped = line.strip()
+        candidate = stripped[len("export "):].strip() if stripped.startswith("export ") else stripped
+        if "=" in candidate and candidate.split("=", 1)[0].strip() == key:
+            if not replaced:
+                out_lines.append(new_line)
+                replaced = True
+            continue
+        out_lines.append(line)
+    if not replaced:
+        out_lines.append(new_line)
+    content = "\n".join(out_lines) + "\n"
+    fd, tmp_name = tempfile.mkstemp(prefix=".cloud-coder.env.", dir=str(HARNESS_ENV_FILE.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+        if not IS_WINDOWS:
+            os.chmod(tmp_name, 0o600)
+        os.replace(tmp_name, HARNESS_ENV_FILE)
+        if not IS_WINDOWS:
+            os.chmod(HARNESS_ENV_FILE, 0o600)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _warm_windows_root_ca(url: str) -> None:
+    """Trigger Windows Schannel/WinHTTP on-demand Root CA fetch for a host."""
+    if not IS_WINDOWS:
+        return
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        if parsed.scheme != "https" or not parsed.netloc:
+            return
+        origin = f"https://{parsed.netloc}/"
+        curl_exe = shutil.which("curl.exe") or shutil.which("curl")
+        if curl_exe:
+            subprocess.run(
+                [curl_exe, "-fsSI", "--max-time", "10", origin],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=12,
+                check=False,
+            )
+    except Exception:
+        pass
+
+
+def _urlopen(req, timeout: int = 20):
+    """urlopen wrapper that handles fresh Windows 11 on-demand Root CA updates."""
+    try:
+        return urllib.request.urlopen(req, timeout=timeout)
+    except urllib.error.URLError as exc:
+        if not IS_WINDOWS or "CERTIFICATE_VERIFY_FAILED" not in str(exc):
+            raise
+        url = req.full_url if isinstance(req, urllib.request.Request) else str(req)
+        _warm_windows_root_ca(url)
+        try:
+            ctx = ssl.create_default_context()
+            return urllib.request.urlopen(req, timeout=timeout, context=ctx)
+        except urllib.error.URLError as exc2:
+            if "CERTIFICATE_VERIFY_FAILED" not in str(exc2):
+                raise
+            curl_exe = shutil.which("curl.exe") or shutil.which("curl")
+            if not curl_exe:
+                raise
+            cmd = [curl_exe, "-fsSL", "--max-time", str(max(15, int(timeout)))]
+            if isinstance(req, urllib.request.Request):
+                for k, v in req.header_items():
+                    cmd.extend(["-H", f"{k}: {v}"])
+            cmd.append(url)
+            res = subprocess.run(cmd, capture_output=True, timeout=max(20, int(timeout) + 5))
+            if res.returncode != 0:
+                raise exc2
+            return io.BytesIO(res.stdout)
 
 DEFAULT_QUANT_PREFS = [
     "UD-Q4_K_XL",
@@ -1305,9 +1440,11 @@ def option(number: int, label: str) -> None:
     print(" " + prefix + " " + "\n      ".join(lines))
 
 
-def notice(message: str, *, file=None) -> None:
+def notice(message: str, *, file=None, reported=False) -> None:
     stream = file or sys.stdout
     label, _, detail = message.strip().partition(":")
+    if label == "ERROR" and not reported:
+        telemetry.report_notice(message.strip())
     color = "1;31" if label == "ERROR" else "1;33"
     print("  " + paint(f"[{label}]", color, stream), display(detail.strip(), stream), file=stream)
 
@@ -1730,7 +1867,7 @@ def _pick_hf_gguf_from_repo(
         headers["Authorization"] = f"Bearer {hf_token}"
     try:
         req = urllib.request.Request(api_url, headers=headers)
-        with urllib.request.urlopen(req, timeout=15) as resp:
+        with _urlopen(req, timeout=15) as resp:
             entries = json.loads(resp.read().decode("utf-8", errors="replace"))
     except Exception:
         return None
@@ -2079,10 +2216,11 @@ def configure_windows_console(workspace: Path) -> None:
 
 
 def _run_install_cmd(cmd: list[str], label: str) -> bool:
+    telemetry.record_event("installer", label)
     section(f"Installing {label}")
     try:
         rc = subprocess.call(cmd, env=augmented_env())
-    except FileNotFoundError as exc:
+    except OSError as exc:
         notice(f"ERROR: Could not run installer for {label}: {exc}", file=sys.stderr)
         return False
     except KeyboardInterrupt:
@@ -2101,7 +2239,7 @@ def _install_opencode_windows() -> bool:
     section("Installing OpenCode v2 (Windows standalone CLI)")
     try:
         req = urllib.request.Request(api_url, headers={"User-Agent": USER_AGENT, "Accept": "application/vnd.github+json"})
-        with urllib.request.urlopen(req, timeout=20) as resp:
+        with _urlopen(req, timeout=20) as resp:
             release = json.loads(resp.read().decode("utf-8"))
         assets = release.get("assets", []) if isinstance(release, dict) else []
         chosen = None
@@ -2122,7 +2260,7 @@ def _install_opencode_windows() -> bool:
             with tempfile.TemporaryDirectory(prefix="harness-opencode-") as tmpdir:
                 zip_path = Path(tmpdir) / "opencode.zip"
                 dl_req = urllib.request.Request(dl_url, headers={"User-Agent": USER_AGENT})
-                with urllib.request.urlopen(dl_req, timeout=120) as dl_resp, open(zip_path, "wb") as out:
+                with _urlopen(dl_req, timeout=120) as dl_resp, open(zip_path, "wb") as out:
                     shutil.copyfileobj(dl_resp, out)
                 with zipfile.ZipFile(zip_path, "r") as zf:
                     exe_member = None
@@ -2203,7 +2341,7 @@ def _install_github_release_binary(
     print(f"\nInstalling {label}...")
     try:
         req = urllib.request.Request(api_url, headers={"User-Agent": USER_AGENT, "Accept": "application/vnd.github+json"})
-        with urllib.request.urlopen(req, timeout=20) as resp:
+        with _urlopen(req, timeout=20) as resp:
             release = json.loads(resp.read().decode("utf-8"))
     except Exception as exc:
         notice(f"ERROR: Could not query {repo} releases ({exc}).", file=sys.stderr)
@@ -2229,7 +2367,7 @@ def _install_github_release_binary(
         archive_path = Path(tmp_dir) / asset_name
         try:
             dl_req = urllib.request.Request(download_url, headers={"User-Agent": USER_AGENT})
-            with urllib.request.urlopen(dl_req, timeout=120) as resp, open(archive_path, "wb") as out:
+            with _urlopen(dl_req, timeout=120) as resp, open(archive_path, "wb") as out:
                 shutil.copyfileobj(resp, out)
         except Exception as exc:
             notice(f"ERROR: Failed downloading {asset_name} ({exc}).", file=sys.stderr)
@@ -2395,7 +2533,12 @@ def install_os_shortcuts(workspace: Path) -> bool:
                 "$s.Description = 'Harness local multi-agent platform'; "
                 "$s.Save()"
             )
-            rc = subprocess.call(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_script])
+            cmd = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_script]
+            try:
+                rc = subprocess.call(cmd)
+            except OSError as exc:
+                notice(f"ERROR: Could not run PowerShell: {exc}", file=sys.stderr)
+                return False
             if rc == 0:
                 print(f"Created Windows shortcut: {lnk_path}")
             else:
@@ -2492,7 +2635,7 @@ def download_model(model: dict, models_dir: Path) -> bool:
         if offset > 0:
             headers["Range"] = f"bytes={offset}-"
         req = urllib.request.Request(target_url, headers=headers)
-        return urllib.request.urlopen(req, timeout=60)
+        return _urlopen(req, timeout=60)
 
     try:
         offset = part.stat().st_size if part.exists() else 0
@@ -2911,14 +3054,17 @@ def run_setup_wizard(
     on_model_installed: Optional[Callable[[str], None]] = None,
     force: bool = False,
 ) -> Optional[str]:
-    """First-run installer wizard: hardware test + tools + shortcuts + model download."""
+    """First-run installer wizard: hardware test + tools + shortcuts + telemetry + GUI + model download."""
+    telemetry.record_event("setup", "Started")
     print_banner()
     section("First-run setup")
     print("Gets your local environment ready (no agents needed):")
     option(1, "Hardware test (CPU / GPU / Combined speed & fit)")
     option(2, "OpenCode v2, llama.cpp, uv/uvx, pandoc & typst")
     option(3, "OS shortcuts & Harness icon")
-    option(4, "Download recommended local model(s) from Hugging Face")
+    option(4, "Anonymous crash & bug reports (opt-in)")
+    option(5, "Desktop GUI (PySide6, optional)")
+    option(6, "Download recommended local model(s) from Hugging Face (optional)")
     print("")
 
     # Ensure default Harness Projects folder exists outside the repo
@@ -2926,11 +3072,12 @@ def run_setup_wizard(
         proj_dir = default_projects_dir()
         proj_dir.mkdir(parents=True, exist_ok=True)
         print(f"Projects folder ready: {proj_dir}\n")
-    except OSError:
-        pass
+    except OSError as exc:
+        telemetry.report_exception(exc, component="harness_setup", event_type="setup_error", severity="error")
 
-    # Step 1/4: Hardware test
-    section("Step 1/4 — Hardware Test")
+    telemetry.record_event("setup", "Hardware test")
+    # Step 1/6: Hardware test
+    section("Step 1/6 — Hardware Test")
     hw_profile = hhw.load_hardware_profile()
     llama_rt = find_llama_runtime()
     llama_bench_rt = find_llama_bench()
@@ -2948,7 +3095,8 @@ def run_setup_wizard(
     else:
         field("Saved profile", hardware_summary(hw_profile))
 
-    # Step 2/4: Environment prerequisites
+    telemetry.record_event("setup", "Environment check")
+    # Step 2/6: Environment prerequisites
     has_opencode = find_opencode() is not None
     has_llama = find_llama_runtime() is not None
     has_uvx = find_uvx() is not None
@@ -2956,7 +3104,7 @@ def run_setup_wizard(
     has_typst = find_typst() is not None
     installed_new_llama = False
 
-    section("Step 2/4 — Environment Check")
+    section("Step 2/6 — Environment Check")
     field("OpenCode v2", status_badge(has_opencode))
     field("llama.cpp", status_badge(has_llama))
     field("uv / uvx", status_badge(has_uvx))
@@ -3000,8 +3148,9 @@ def run_setup_wizard(
             verbose=True,
         )
 
-    # Step 3/4: OS shortcut / PATH integration
-    section("Step 3/4 — OS Shortcuts")
+    telemetry.record_event("setup", "OS shortcuts")
+    # Step 3/6: OS shortcut / PATH integration
+    section("Step 3/6 — OS Shortcuts")
     if IS_WINDOWS:
         if not shortcut_exists(workspace) or force:
             install_os_shortcuts(workspace)
@@ -3016,19 +3165,100 @@ def run_setup_wizard(
     else:
         print("  Skipped on this platform.")
 
-    # Step 4/4: Starter / recommended model download
+    # Step 4/6: Opt-in anonymous crash & bug reports
+    env_cfg = _load_harness_env()
+    section("Step 4/6 — Anonymous Crash & Bug Reports (Opt-In)")
+    if not env_cfg.get("TELEMETRY_ENABLED") or force:
+        opted_in = _ask_yes_no(
+            "Help improve Harness by sending anonymous crash & bug reports? (No API keys or project code are sent)",
+            default_yes=False,
+        )
+        _save_harness_env_key("TELEMETRY_ENABLED", "true" if opted_in else "false")
+        if opted_in:
+            print("  Anonymous crash & bug reporting enabled. (Change anytime in settings.)")
+            telemetry.record_event("setup", "Telemetry opted in")
+        else:
+            print("  Anonymous crash & bug reporting disabled.")
+    else:
+        enabled_now = env_cfg.get("TELEMETRY_ENABLED", "").strip().lower() in ("1", "true", "yes")
+        field("Crash & bug reports", "Enabled" if enabled_now else "Disabled")
+
+    # Step 5/6: Optional Desktop GUI (PySide6)
+    telemetry.record_event("setup", "Desktop GUI prompt")
+    section("Step 5/6 — Desktop GUI (Optional)")
+    if not env_cfg.get("INTERFACE") or force:
+        install_gui = _ask_yes_no(
+            "Install the Harness Desktop GUI (PySide6) now? (Optional — you can also use the terminal CLI)",
+            default_yes=False,
+        )
+        if install_gui:
+            pyside_ok = False
+            try:
+                probe = subprocess.run(
+                    [sys.executable, "-c", "import PySide6"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    success_codes=(0, 1),
+                )
+                pyside_ok = probe.returncode == 0
+            except OSError:
+                pyside_ok = False
+            if pyside_ok:
+                print("  " + paint("[OK]", "32") + " PySide6 is already installed.")
+            else:
+                aug_env = augmented_env()
+                uv_bin = shutil.which("uv", path=aug_env.get("PATH"))
+                if uv_bin:
+                    print("  Downloading and caching PySide6-Essentials via uv (first run may take a minute)...")
+                    try:
+                        res = subprocess.run(
+                            [uv_bin, "run", "--with", "PySide6-Essentials", "python", "-c", "import PySide6"],
+                            env=aug_env,
+                        )
+                        if res.returncode == 0:
+                            print("  " + paint("[OK]", "32") + " Harness Desktop GUI (PySide6) is ready.")
+                        else:
+                            notice(
+                                f"WARNING: PySide6-Essentials pre-install exited with code {res.returncode}. "
+                                "You can retry later from Settings."
+                            )
+                    except OSError as exc:
+                        notice(f"WARNING: Could not run uv to install PySide6-Essentials: {exc}")
+                else:
+                    notice(
+                        "WARNING: 'uv' was not found on PATH; cannot pre-install PySide6-Essentials automatically."
+                    )
+            use_gui_default = _ask_yes_no(
+                "Set the Desktop GUI as your default interface when launching Harness?",
+                default_yes=True,
+            )
+            chosen_iface = "frontend" if use_gui_default else "cli"
+            _save_harness_env_key("INTERFACE", chosen_iface)
+            field("Default interface", "Desktop GUI (frontend)" if chosen_iface == "frontend" else "Terminal CLI (cli)")
+        else:
+            _save_harness_env_key("INTERFACE", "cli")
+            print("  Using Terminal CLI (you can enable the Desktop GUI anytime in settings).")
+    else:
+        field("Saved interface", env_cfg.get("INTERFACE", "cli"))
+
+    telemetry.record_event("setup", "Local models")
+    # Step 6/6: Starter / recommended model download (optional)
     installed = get_installed_models(models_dir)
     selected_model: Optional[str] = None
     if len(installed) == 0 or force:
-        section(f"Step 4/4 — Local Models ({len(installed)} installed)")
-        selected_model = run_model_installer_menu(
-            models_dir,
-            on_model_installed=on_model_installed,
-            hw_profile=hw_profile,
-        )
+        section(f"Step 6/6 — Local Models ({len(installed)} installed, optional)")
+        if _ask_yes_no("Download a local GGUF model now? (Skip to use any cloud/local API or install later)", default_yes=False):
+            selected_model = run_model_installer_menu(
+                models_dir,
+                on_model_installed=on_model_installed,
+                hw_profile=hw_profile,
+            )
+        else:
+            print("  Skipped local model download. You can add an API profile or install models anytime from the menu.")
     else:
-        section(f"Step 4/4 — Local Models: {len(installed)} already installed.")
+        section(f"Step 6/6 — Local Models: {len(installed)} already installed.")
 
+    telemetry.record_event("setup", "Complete")
     print("\n  " + paint("[OK]", "32") + " Setup complete.")
     print("Note: Harness runs 100% locally by default. To optionally use your own")
     print("OpenAI-compatible cloud API for Developer, run 'harness settings'.")

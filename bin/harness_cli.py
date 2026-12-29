@@ -6,17 +6,21 @@ Uses Python 3 standard library only. Works identically on Linux and Windows.
 
 from __future__ import annotations
 
+import argparse
 import atexit
 import getpass
+import http.client
 import json
 import os
 import re
 import shutil
 import signal
+import socket
 import sqlite3
-import subprocess
+import subprocess as stdlib_subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -27,6 +31,15 @@ from typing import Optional
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
+
+import harness_telemetry as telemetry  # noqa: E402
+from harness_telemetry import processes as subprocess  # noqa: E402
+
+if __name__ == "__main__":
+    telemetry.install_hooks("harness_cli", [
+        "[redacted]" if arg.startswith("--api-key=") or (i and sys.argv[i - 1] == "--api-key") else arg
+        for i, arg in enumerate(sys.argv)
+    ])
 
 import harness_hw as hw  # noqa: E402
 import harness_setup as hs  # noqa: E402
@@ -120,8 +133,12 @@ def usage() -> None:
   cloud       Launch all agents on a saved API profile without a local server
   setup       Run/re-run environment installer, hardware test, and model setup
   models      Browse & download local models from Hugging Face (full catalog)
+  serve       Host an OpenAI-compatible API for an installed local model
+              harness serve [--model <id>] [--host 127.0.0.1|0.0.0.0] [--port 8080] [--api-key <key>]
+                            [--ctx-size <tokens>] [--compute auto|gpu|hybrid|cpu]
   test        Open Tests & Benchmarks menu (hardware test + model speed tests)
   bench       Run hardware tester (or speed test --local-model <id>)
+  bug [message]  Report a bug with diagnostics (prompts if omitted)
   doctor      Show environment, hardware profile, and installed model diagnostics
   settings    Manage stack, API agents, compute mode, local model and folders
   update      Check for and apply Harness updates from git origin
@@ -163,6 +180,7 @@ def load_env_vars() -> dict[str, str]:
         "PROJECTS_DIR": "",
         "MODELS_DIR": "",
         "INTERFACE": "cli",
+        "TELEMETRY_ENABLED": "false",
     }
     if not ENV_FILE.is_file():
         return cfg
@@ -197,6 +215,7 @@ def save_env_vars(cfg: dict[str, str]) -> None:
         f"export PROJECTS_DIR={_shell_quote(cfg.get('PROJECTS_DIR', str(DEFAULT_PROJECTS_DIR)))}",
         f"export MODELS_DIR={_shell_quote(cfg.get('MODELS_DIR', str(hs.default_models_dir())))}",
         f"export INTERFACE={_shell_quote(get_interface(cfg))}",
+        f"export TELEMETRY_ENABLED={_shell_quote(cfg.get('TELEMETRY_ENABLED', 'false'))}",
     ]
     content = "\n".join(lines) + "\n"
     fd, tmp_name = tempfile.mkstemp(prefix=".cloud-coder.env.", dir=str(ENV_FILE.parent))
@@ -306,7 +325,7 @@ def run_frontend() -> bool:
     if sys.stdout.isatty():
         hs.notice("Launching Harness standalone desktop app...")
     try:
-        rc = subprocess.call(cmd, cwd=str(WORKSPACE), env=aug_env)
+        rc = subprocess.call(cmd, cwd=str(WORKSPACE), env=aug_env, success_codes=(0, 42))
     except OSError as exc:
         hs.notice(f"WARNING: Standalone GUI failed to start ({exc}). Using the CLI.")
         return False
@@ -1255,15 +1274,230 @@ def resolve_server_slots(model: dict, slots: int, evaluation: Optional[dict]) ->
     return eff_slots, ctx_per_slot
 
 
+def _check_server_port(port: int) -> None:
+    # Also catch servers still loading or requiring an unknown bearer token.
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=3):
+            print(f"A server is already listening on 127.0.0.1:{port}. Stop it first.", file=sys.stderr)
+    except ConnectionRefusedError:
+        return
+    except OSError as exc:
+        print(f"Cannot check 127.0.0.1:{port}: {exc}", file=sys.stderr)
+    sys.exit(1)
+
+
+def _api_ready(port: int, api_key: str) -> bool:
+    headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+    for path in ("/health", "/v1/models"):
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=1)
+        try:
+            conn.request("GET", path, headers=headers)
+            status = conn.getresponse().status
+            if status == 200:
+                return True
+            if status == 503:
+                return False
+        except (OSError, http.client.HTTPException):
+            return False
+        finally:
+            conn.close()
+    return False
+
+
+def _lan_ip() -> str:
+    try:
+        # Ask the OS which interface it would route through, without sending data.
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.connect(("192.0.2.1", 80))
+            return sock.getsockname()[0]
+    except OSError:
+        return "<LAN-IP>"
+
+
+def local_api_models(models_dir: Path) -> dict[str, dict]:
+    """Include manually installed GGUFs alongside Harness catalog entries."""
+    models = {}
+    known = set()
+    for model in hs.get_installed_models(models_dir):
+        path = hs.resolve_model_gguf_for_bench(model, models_dir)
+        if path:
+            models[model["id"]] = model
+            known.add(path.resolve())
+    for path in sorted(models_dir.rglob("*.[gG][gG][uU][fF]")):
+        if "mmproj" in path.name.lower() or path.resolve() in known:
+            continue
+        shard = re.search(r"-(\d{5})-of-(\d{5})$", path.stem)
+        if shard and shard[1] != "00001":
+            continue
+        label = path.stem[:shard.start()] if shard else path.stem
+        try:
+            if shard:
+                size = sum(
+                    path.with_name(f"{label}-{i:05}-of-{shard[2]}{path.suffix}").stat().st_size
+                    for i in range(1, int(shard[2]) + 1)
+                )
+            else:
+                size = path.stat().st_size
+            if size <= hs.MIN_VALID_GGUF_BYTES or not path.is_file():
+                continue
+            meta = hw.read_gguf_metadata(path)
+        except OSError:
+            continue
+        if not meta or meta.get("arch") == "clip":
+            continue
+        rel = path.relative_to(models_dir)
+        mid = (rel.parent / label).as_posix()
+        if mid in models:
+            mid = rel.as_posix()
+        models[mid] = {
+            "id": mid, "label": label, "rel_path": str(rel), "size_gib": size / 1024**3,
+            "single_ctx": meta.get("train_ctx") or 65536,
+        }
+        if shard:
+            models[mid]["split_layers"] = meta.get("n_layers")
+    return models
+
+
+def evaluate_server_model(
+    model: dict, profile: dict, override: str, slots: int, path: Optional[Path], memory: dict,
+) -> dict:
+    # The GGUF reader reports only the first shard's size. Use the summed size for split models.
+    fit = hw.evaluate_model(
+        model, profile, compute_override=override, slots=slots,
+        model_path=None if "split_layers" in model else path,
+        live_vram_free_gib=memory.get("vram_free_gib"),
+        live_ram_avail_gib=memory.get("ram_avail_gib"),
+    )
+    if "split_layers" in model:
+        fit["n_layers"] = model["split_layers"]
+    return fit
+
+
+def run_local_api_server(
+    model_id="", host="127.0.0.1", port=8080, api_key="", interactive=False, *,
+    gui_stdin=False, ctx_size: Optional[int] = None, compute: Optional[str] = None,
+) -> int:
+    if ctx_size is not None and not 1 <= ctx_size <= 2147483647:
+        print("--ctx-size must be a positive 32-bit integer.", file=sys.stderr)
+        return 1
+    cfg = load_env_vars()
+    models_dir = get_models_dir(cfg)
+    installed = local_api_models(models_dir)
+    if not installed:
+        print("No local models installed. Run 'harness models' to download one.", file=sys.stderr)
+        return 1
+    if not hs.find_llama_runtime():
+        print("llama-server not found. Run 'harness setup' to install it.", file=sys.stderr)
+        return 1
+
+    default = cfg.get("LOCAL_MODEL_ID")
+    if default not in installed:
+        default = next(iter(installed))
+    stop = threading.Event()
+    old_handler = signal.signal(signal.SIGINT, signal.default_int_handler)
+    try:
+        if gui_stdin:
+            # QProcess closes stdin on Stop or GUI exit, including on Windows.
+            api_key = json.loads(sys.stdin.buffer.readline())
+
+            def watch_gui():
+                try:
+                    os.read(sys.stdin.fileno(), 1)
+                except OSError:
+                    pass
+                finally:
+                    stop.set()
+
+            threading.Thread(target=watch_gui, daemon=True).start()
+        if interactive:
+            hs.section("Host Local API Server")
+            if not model_id:
+                ids = list(installed)
+                for n, mid in enumerate(ids, 1):
+                    hs.option(n, mid)
+                choice = hs.read_prompt(f"Model [{ids.index(default) + 1}]: ").strip()
+                if choice:
+                    if not choice.isdecimal() or not 1 <= int(choice) <= len(ids):
+                        print("Invalid model choice.", file=sys.stderr)
+                        return 1
+                    model_id = ids[int(choice) - 1]
+            if host == "127.0.0.1":
+                hs.option(1, "Localhost only (127.0.0.1)")
+                hs.option(2, "LAN / VMs (0.0.0.0)")
+                choice = hs.read_prompt("Bind address [1]: ").strip() or "1"
+                host = {"1": "127.0.0.1", "2": "0.0.0.0"}.get(choice, "")
+            if port == 8080:
+                value = hs.read_prompt("Port [8080]: ").strip() or "8080"
+                port = int(value) if value.isdecimal() else 0
+            if not api_key:
+                api_key = getpass.getpass("Optional API key (Enter for none): ")
+
+        model_id = model_id or default
+        if model_id not in installed:
+            print(f"Model '{model_id}' is not installed. Run 'harness models'.", file=sys.stderr)
+            return 1
+        if host not in ("127.0.0.1", "0.0.0.0") or not 1 <= port <= 65535:
+            print("Choose 127.0.0.1 or 0.0.0.0 and a port from 1 to 65535.", file=sys.stderr)
+            return 1
+        if api_key and (not api_key.isascii() or not api_key.isprintable() or api_key.strip() != api_key):
+            print("Use a printable ASCII key without leading or trailing spaces.", file=sys.stderr)
+            return 1
+        _check_server_port(port)
+
+        profile = ensure_hardware_profile(models_dir)
+        override = "combined" if compute == "hybrid" else compute or get_compute_mode(cfg)
+        ensure_local_server(installed[model_id], models_dir, 1, profile, override,
+                            ctx_size=ctx_size, strict_compute=compute in ("gpu", "hybrid", "cpu"),
+                            api_bind=(host, port), api_key=api_key, stop=stop)
+        local_url = f"http://127.0.0.1:{port}/v1"
+        lan_url = f"http://{_lan_ip()}:{port}/v1" if host == "0.0.0.0" else ""
+        if gui_stdin:
+            print(f"API_READY {model_id} | {local_url}" + (f" | LAN {lan_url}" if lan_url else ""))
+        lines = [f"Model ID: {model_id}", f"Local Base URL: {local_url}"]
+        if lan_url:
+            lines.append(f"LAN Base URL: {lan_url}")
+        lines.extend([
+            f"QEMU VM Base URL: http://10.0.2.2:{port}/v1",
+            "API Key: " + ("required (set)" if api_key else "none (any string works)"),
+            "Click Stop Server to stop the server." if gui_stdin else "Press Ctrl+C to stop the server.",
+        ])
+        width = max(map(len, lines))
+        border = "+" + "-" * (width + 2) + "+"
+        print(border)
+        for line in lines:
+            print(f"| {line:<{width}} |")
+        print(border, flush=True)
+        while _SERVER_PROC.poll() is None:
+            if stop.wait(0.5):
+                return 0
+        return _SERVER_PROC.returncode
+    except KeyboardInterrupt:
+        return 0
+    except SystemExit as exc:
+        return exc.code
+    finally:
+        signal.signal(signal.SIGINT, old_handler)
+        cleanup_server()
+
+
 def ensure_local_server(
     model: dict,
     models_dir: Path,
     slots: int,
     hw_profile: Optional[dict] = None,
     compute_override: str = "auto",
+    *,
+    ctx_size: Optional[int] = None,
+    strict_compute: bool = False,
+    api_bind: Optional[tuple[str, int]] = None,
+    api_key: str = "",
+    stop: Optional[threading.Event] = None,
 ) -> tuple[int, int]:
     """Return context per slot and usable concurrency on the local server."""
     global _SERVER_PROC
+    host, port = api_bind or ("127.0.0.1", 8080)
+    base = f"http://127.0.0.1:{port}"
+    log_path = SERVER_LOG if not api_bind else SERVER_LOG.with_name(f"harness-api-{port}.log")
     model_id = model["id"]
     override = (compute_override or "auto").strip().lower()
 
@@ -1273,23 +1507,17 @@ def ensure_local_server(
     ev: Optional[dict] = None
     launch_config: Optional[dict] = None
     if hw_profile is not None:
-        ev = hw.evaluate_model(
-            model,
-            hw_profile,
-            compute_override=override,
-            slots=slots,
-            model_path=resolved_gguf,
-            live_vram_free_gib=live_mem.get("vram_free_gib"),
-            live_ram_avail_gib=live_mem.get("ram_avail_gib"),
-        )
+        ev = evaluate_server_model(model, hw_profile, override, slots, resolved_gguf, live_mem)
         mode = ev["mode"]
         launch_config = ev.get("launch_config")
     else:
         mode = "Combined"
     eff_slots, ctx_per_slot = resolve_server_slots(model, slots, ev)
+    if ctx_size is not None:
+        ctx_per_slot = ctx_size
     ctx_total = ctx_per_slot * eff_slots
 
-    running_ids = get_running_model_ids()
+    running_ids = None if api_bind else get_running_model_ids()
     if running_ids is not None:
         if model_id in running_ids:
             props = get_running_server_props()
@@ -1331,7 +1559,8 @@ def ensure_local_server(
         )
 
     has_custom_launcher = (
-        bool(model.get("single_launcher"))
+        not api_bind
+        and bool(model.get("single_launcher"))
         and bool(model.get("parallel_launcher"))
         and hs.has_launcher_installed(model)
         and eff_slots <= 2  # stock launcher scripts only cover 1 or 2 slots
@@ -1380,9 +1609,9 @@ def ensure_local_server(
             "--alias",
             model_id,
             "--host",
-            "127.0.0.1",
+            host,
             "--port",
-            "8080",
+            str(port),
             "--ctx-size",
             str(ctx_total),
             "--threads",
@@ -1406,55 +1635,79 @@ def ensure_local_server(
             "q8_0",
             "--jinja",
         ]
-        compute_flags, compute_note = build_compute_flags(
-            mode,
-            override,
-            ev,
-            launch_config,
-            supports_fit,
-            live_mem.get("vram_free_gib"),
-        )
+        if strict_compute:
+            # Explicit serve modes must not be replaced by tuned or automatic offload.
+            mode = {"gpu": "GPU", "cpu": "CPU", "combined": "Combined"}[override]
+            if override == "combined":
+                layers = int((ev or {}).get("n_layers") or 0)
+                if layers < 2:
+                    hs.notice("ERROR: Hybrid requires a known GGUF layer count.", file=sys.stderr)
+                    sys.exit(1)
+                fraction = (ev or {}).get("gpu_fraction") or 0.5
+                ngl = max(1, min(layers - 1, round(layers * fraction)))
+            else:
+                ngl = 999 if override == "gpu" else 0
+            compute_flags = ["--n-gpu-layers", str(ngl)]
+            if supports_fit:
+                compute_flags.extend(["--fit", "off"])
+            compute_note = f"Requested {mode} compute (--n-gpu-layers {ngl})"
+        else:
+            compute_flags, compute_note = build_compute_flags(
+                mode, override, ev, launch_config, supports_fit, live_mem.get("vram_free_gib"),
+            )
         cmd.extend(compute_flags)
         if compute_note:
             print(f"  {compute_note}")
 
         mcp_cfg_raw = os.environ.get("HARNESS_LLAMA_MCP_CONFIG", "").strip()
         mcp_cfg = Path(os.path.expanduser(mcp_cfg_raw)) if mcp_cfg_raw else (Path.home() / "AI" / "mcp" / "servers.json")
-        if mcp_cfg.is_file():
+        if not api_bind and mcp_cfg.is_file():
             cmd.extend(["--mcp-servers-config", str(mcp_cfg)])
         cmd.extend(model.get("extra_flags") or [])
         env = hs.augmented_env()
         env.update(extra_env)
+        if api_key:
+            cmd.extend(["--api-key", api_key])
         print(
             f"Starting local model server ({model['label']}, mode {mode}, "
             f"ctx {ctx_total}, slots {eff_slots}) via {rt_label} ..."
         )
 
-    SERVER_LOG.parent.mkdir(parents=True, exist_ok=True)
+    log_path.parent.mkdir(parents=True, exist_ok=True)
     max_wait = 120
     oom_retries = 0
     while True:
-        log_fh = open(SERVER_LOG, "w", encoding="utf-8", errors="replace")
+        if stop and stop.is_set():
+            raise KeyboardInterrupt
+        _check_server_port(port)
+        log_fh = open(log_path, "w", encoding="utf-8", errors="replace")
         try:
-            _SERVER_PROC = subprocess.Popen(cmd, stdout=log_fh, stderr=subprocess.STDOUT, env=env)
+            # The telemetry wrapper records failed subprocess arguments, including secrets.
+            launch = stdlib_subprocess.Popen if api_key else subprocess.Popen
+            _SERVER_PROC = launch(cmd, stdout=log_fh, stderr=subprocess.STDOUT, env=env)
         except OSError as exc:
             log_fh.close()
             hs.notice(f"ERROR: Failed to launch llama.cpp server: {exc}", file=sys.stderr)
             sys.exit(1)
         log_fh.close()
-        print(f"Server log: {SERVER_LOG} (PID {_SERVER_PROC.pid})")
+        print(f"Server log: {log_path} (PID {_SERVER_PROC.pid})")
 
         should_retry = False
         for waited in range(max_wait):
-            if get_running_model_ids() is not None:
+            if stop and stop.is_set():
+                raise KeyboardInterrupt
+            if api_bind:
+                if _api_ready(port, api_key) and _SERVER_PROC.poll() is None:
+                    return ctx_per_slot, eff_slots
+            elif get_running_model_ids() is not None:
                 print(f"Local model server is ready on http://127.0.0.1:8080 ({waited}s).")
                 usable_slots = _verify_started_server(mode, launch_config, eff_slots, ctx_per_slot)
                 return ctx_per_slot, usable_slots
             if _SERVER_PROC.poll() is not None:
-                tail = _tail_log(SERVER_LOG, 30)
-                if oom_retries < 2 and not use_launcher and _is_oom_server_log(tail):
+                tail = _tail_log(log_path, 30)
+                if not strict_compute and oom_retries < 2 and not use_launcher and _is_oom_server_log(tail):
                     step = _build_oom_reduced_offload_or_ctx_cmd(cmd, eff_slots, supports_fit)
-                    if step is not None:
+                    if step is not None and (ctx_size is None or step[1] is None):
                         fallback_cmd, new_ctx_per_slot, reason = step
                         hs.notice(f"WARNING: llama-server ran out of memory; retrying ({reason})...")
                         cmd = fallback_cmd
@@ -1465,8 +1718,8 @@ def ensure_local_server(
                         _SERVER_PROC = None
                         break
                 hs.notice(
-                    f"ERROR: Local model server exited before becoming ready. Last 20 lines of {SERVER_LOG}:\n"
-                    + _tail_log(SERVER_LOG, 20),
+                    f"ERROR: Local model server exited before becoming ready. Last 20 lines of {log_path}:\n"
+                    + _tail_log(log_path, 20),
                     file=sys.stderr,
                 )
                 _SERVER_PROC = None
@@ -1479,8 +1732,8 @@ def ensure_local_server(
             continue
 
         hs.notice(
-            f"ERROR: Timed out after {max_wait}s waiting for http://127.0.0.1:8080.\n"
-            f"Last 20 lines of {SERVER_LOG}:\n" + _tail_log(SERVER_LOG, 20),
+            f"ERROR: Timed out after {max_wait}s waiting for {base}.\n"
+            f"Last 20 lines of {log_path}:\n" + _tail_log(log_path, 20),
             file=sys.stderr,
         )
         sys.exit(1)
@@ -3153,7 +3406,9 @@ def settings_menu() -> None:
         hs.field("API Storage", f"{API_PROFILES_FILE} (private, never in repo)")
         hs.field("Local Model", local_status)
         hs.field("Compute Mode", compute_mode)
+        telemetry_status = "ON" if cfg.get("TELEMETRY_ENABLED") == "true" else "OFF"
         hs.field("Interface", get_interface(cfg))
+        hs.field("Telemetry", telemetry_status)
         hs.field("Hardware", hw_status)
         hs.field("Projects Dir", proj_dir)
         hs.field("Models Dir", models_dir)
@@ -3171,8 +3426,9 @@ def settings_menu() -> None:
         hs.option(10, "Update Harness (check & pull latest updates)")
         hs.option(11, "Change interface (CLI / Frontend)")
         hs.option(12, "Change execution mode (Focused / Parallel)")
-        hs.option(13, "Back")
-        choice = hs.read_prompt("Choose [1-13]: ").strip()
+        hs.option(13, f"Telemetry: anonymous crash & bug reports (currently {telemetry_status})")
+        hs.option(14, "Back")
+        choice = hs.read_prompt("Choose [1-14]: ").strip()
         if choice == "1":
             select_agent_stack_menu()
         elif choice == "2":
@@ -3202,6 +3458,10 @@ def settings_menu() -> None:
         elif choice == "12":
             select_execution_mode_menu()
         elif choice == "13":
+            cfg["TELEMETRY_ENABLED"] = "false" if cfg.get("TELEMETRY_ENABLED") == "true" else "true"
+            save_env_vars(cfg)
+            print(f"Telemetry set to {'ON' if cfg['TELEMETRY_ENABLED'] == 'true' else 'OFF'}.")
+        elif choice == "14":
             return
         else:
             hs.notice("WARNING: Invalid option.")
@@ -3960,7 +4220,8 @@ def project_menu(cli_local_model: str = "") -> int:
         tests_opt = count + 2
         download_opt = count + 3
         settings_opt = count + 4
-        quit_opt = count + 5
+        serve_opt = count + 5
+        quit_opt = count + 6
 
         print_banner()
         if hw_profile is not None:
@@ -3975,6 +4236,7 @@ def project_menu(cli_local_model: str = "") -> int:
         hs.option(tests_opt, "Tests & Benchmarks (hardware test + speed test downloaded models)")
         hs.option(download_opt, f"Install / Download models (browse ALL {downloadable_count} models on Hugging Face)")
         hs.option(settings_opt, "Settings (stack, API agents, compute mode, folders, update)")
+        hs.option(serve_opt, "Host Local API server (OpenAI-compatible endpoint)")
         hs.option(quit_opt, "Quit")
         choice = hs.read_prompt(f"Choose [1-{quit_opt}]: ").strip()
         if not choice.isdigit():
@@ -4000,6 +4262,9 @@ def project_menu(cli_local_model: str = "") -> int:
             continue
         elif n == settings_opt:
             settings_menu()
+            continue
+        elif n == serve_opt:
+            run_local_api_server(cli_local_model, interactive=True)
             continue
         elif n == quit_opt:
             return 0
@@ -4087,6 +4352,37 @@ def main(argv: list[str]) -> int:
         elif arg == "--pause-on-error":
             _PAUSE_ON_ERROR = True
             i += 1
+        elif arg == "serve" and not cmd:
+            parser = argparse.ArgumentParser(
+                prog="harness serve", allow_abbrev=False,
+                description="Host an installed model as an OpenAI-compatible API.",
+            )
+            parser.add_argument("--model", "--local-model", default=cli_local_model, help="installed model ID")
+            parser.add_argument("--host", choices=("127.0.0.1", "0.0.0.0"), default="127.0.0.1")
+            parser.add_argument("--port", type=int, default=8080)
+            parser.add_argument("--api-key", default="", help="optional bearer token")
+            parser.add_argument("--ctx-size", type=int, help="context size in tokens (default: hardware recommendation)")
+            parser.add_argument("--compute", choices=("auto", "gpu", "hybrid", "cpu"), help="override saved compute mode")
+            parser.add_argument("--gui-stdin", action="store_true", help=argparse.SUPPRESS)
+            args = parser.parse_args(argv[i + 1:])
+            return run_local_api_server(args.model, args.host, args.port, args.api_key,
+                                        gui_stdin=args.gui_stdin, ctx_size=args.ctx_size, compute=args.compute)
+        elif arg == "bug" and not cmd:
+            description = " ".join(argv[i + 1:]).strip()
+            if not description:
+                try:
+                    description = (hs.read_prompt("Describe the bug: ") if sys.stdin.isatty() else sys.stdin.read()).strip()
+                except EOFError:
+                    pass
+            if not description:
+                hs.notice("ERROR: A bug description is required.", file=sys.stderr)
+                return 1
+            report_id = telemetry.submit_manual_bug(description, component="harness_cli", force=True)
+            if not report_id:
+                hs.notice("ERROR: Could not queue bug report.", file=sys.stderr)
+                return 1
+            print(f"Bug report queued. Report ID: {report_id}")
+            return 0
         elif arg in ("local", "api", "cloud", "setup", "models", "test", "tests", "bench", "test-hw", "hardware", "doctor", "settings", "update", "wipe-traces"):
             if cmd:
                 hs.notice(f"ERROR: Unexpected extra command: {arg}", file=sys.stderr)
@@ -4198,7 +4494,7 @@ def main(argv: list[str]) -> int:
         if cli_stack or cli_exec:
             save_env_vars(cfg)
         ensure_hardware_profile(get_models_dir(cfg), force=False)
-        if not ensure_ready_for_launch(allow_interactive=True, require_local_model=not bool(get_saved_api_profiles())):
+        if not ensure_ready_for_launch(allow_interactive=True, require_local_model=False):
             return 1
         if cli_target_dir:
             target_dir = resolve_target_dir(cli_target_dir)
@@ -4280,10 +4576,19 @@ if __name__ == "__main__":
         exit_code = main(sys.argv[1:])
     except KeyboardInterrupt:
         exit_code = 130
+    except SystemExit as exc:
+        exit_code = exc.code if isinstance(exc.code, int) else int(exc.code is not None)
+        raise
     except StackError as exc:
-        hs.notice(f"ERROR: {exc}", file=sys.stderr)
+        telemetry.report_exception(exc, event_type="stack_error", severity="error")
+        hs.notice(f"ERROR: {exc}", file=sys.stderr, reported=True)
         exit_code = 1
+    except Exception:
+        exit_code = 1
+        raise  # sys.excepthook reports the original traceback.
     finally:
+        if exit_code not in (0, 130):
+            telemetry.report_event(f"Harness exited with code {exit_code}", event_type="nonzero_exit", exit_code=exit_code)
         cleanup_runtime()
         cleanup_server()
         if _PAUSE_ON_ERROR and exit_code not in (0, 129, 130, 143) and sys.stdin.isatty():
