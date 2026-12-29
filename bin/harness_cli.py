@@ -208,7 +208,7 @@ def _change_interface() -> None:
     hs.field("Current", get_interface(cfg))
     print("")
     hs.option(1, "cli       (terminal menu, default)")
-    hs.option(2, "frontend  (browser dashboard when you run 'harness')")
+    hs.option(2, "frontend  (standalone Qt desktop app)")
     choice = hs.read_prompt("Choose [1-2]: ").strip()
     if choice not in ("1", "2"):
         hs.notice("WARNING: Invalid selection. No change made.")
@@ -216,24 +216,46 @@ def _change_interface() -> None:
     cfg["INTERFACE"] = "cli" if choice == "1" else "frontend"
     save_env_vars(cfg)
     hs.notice(f"Interface updated to: {cfg['INTERFACE']}")
+    if cfg["INTERFACE"] == "frontend":
+        ans = hs.read_prompt("Launch standalone desktop app now? [Y/n]: ").strip().lower()
+        if ans in ("", "y", "yes"):
+            run_frontend()
 
 
-def run_frontend() -> None:
-    """Serve the dashboard until Ctrl+C; the caller then continues in the CLI."""
-    app_dir = WORKSPACE / "dashboard-prototype"
-    npm = shutil.which("npm")
-    if npm is None or not (app_dir / "node_modules" / "vite").is_dir():
-        hs.notice(f"WARNING: Frontend unavailable (needs Node.js, then 'npm install' in {app_dir}). Using the CLI.")
-        return
-    hs.notice("Starting the Harness dashboard. Press Ctrl+C to return to the CLI.")
-    # Ctrl+C should stop the dashboard only, not exit Harness.
-    previous = signal.signal(signal.SIGINT, lambda *_: None)
+def run_frontend() -> bool:
+    """Launch the standalone Qt desktop app.
+
+    Returns True if the user closed the GUI normally (caller should exit),
+    or False if the GUI is unavailable or the user chose 'Switch to CLI & Exit'.
+    """
+    gui_script = SCRIPT_DIR / "harness_gui.py"
+    if not gui_script.is_file():
+        hs.notice(f"WARNING: Standalone GUI not found at {gui_script}. Using the CLI.")
+        return False
+
+    cmd: Optional[list[str]] = None
     try:
-        subprocess.call([npm, "run", "dev", "--", "--open"], cwd=str(app_dir))
+        import PySide6  # type: ignore  # noqa: F401
+        cmd = [sys.executable, str(gui_script)]
+    except ImportError:
+        uv = shutil.which("uv")
+        if uv:
+            cmd = [uv, "run", "--with", "PySide6-Essentials", "python", str(gui_script)]
+
+    if cmd is None:
+        hs.notice("WARNING: Standalone GUI requires 'uv' or PySide6. Falling back to the CLI.")
+        return False
+
+    hs.notice("Launching Harness standalone desktop app...")
+    try:
+        rc = subprocess.call(cmd, cwd=str(WORKSPACE))
     except OSError as exc:
-        hs.notice(f"WARNING: Frontend failed to start ({exc}). Using the CLI.")
-    finally:
-        signal.signal(signal.SIGINT, previous)
+        hs.notice(f"WARNING: Standalone GUI failed to start ({exc}). Using the CLI.")
+        return False
+    # Exit code 42 means the user explicitly clicked "Switch to CLI & Exit"
+    if rc == 42:
+        return False
+    return rc == 0
 
 
 def get_agent_stack(cfg: Optional[dict[str, str]] = None, override: str = "") -> str:
@@ -3593,7 +3615,8 @@ def main(argv: list[str]) -> int:
         cfg = load_env_vars()
         plain = not (cli_target_dir or cli_stack or cli_local_model or cli_api_profile or cli_api_model)
         if plain and get_interface(cfg) == "frontend" and sys.stdin.isatty():
-            run_frontend()
+            if run_frontend():
+                return 0
         if cli_stack:
             cfg["AGENT_STACK"] = cli_stack
             save_env_vars(cfg)
