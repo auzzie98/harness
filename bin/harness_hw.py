@@ -11,7 +11,9 @@ import json
 import os
 import platform
 import re
+import signal
 import socket
+import stat
 import statistics
 import struct
 import subprocess
@@ -137,13 +139,113 @@ _GPU_BW_TABLE: list[tuple[str, float]] = [
 ]
 
 
+# Child tools get only what they need; host secrets are never inherited.
+_CHILD_ENV_NAMES = frozenset("""
+PATH HOME USER LOGNAME SHELL LANG LANGUAGE TZ TMPDIR TEMP TMP TERM COLORTERM TERM_PROGRAM NO_COLOR FORCE_COLOR
+DISPLAY WAYLAND_DISPLAY XAUTHORITY DBUS_SESSION_BUS_ADDRESS LD_LIBRARY_PATH HSA_OVERRIDE_GFX_VERSION
+NVIDIA_VISIBLE_DEVICES LLAMA_SERVER_BIN LLAMA_BENCH_BIN LLAMA_THREADS HARNESS_LLAMA_MCP_CONFIG
+HTTP_PROXY HTTPS_PROXY NO_PROXY ALL_PROXY SSL_CERT_FILE SSL_CERT_DIR NODE_EXTRA_CA_CERTS
+LOCALAPPDATA APPDATA SYSTEMROOT SYSTEMDRIVE WINDIR COMSPEC PATHEXT USERPROFILE USERNAME HOMEDRIVE HOMEPATH
+PROGRAMFILES PROGRAMFILES(X86) PROGRAMDATA PSMODULEPATH
+""".split())
+_CHILD_ENV_PREFIXES = ("LC_", "XDG_", "CUDA_", "ROCR_", "HIP_", "VK_", "GGML_")
+
+
+def child_env(extra: Optional[dict[str, str]] = None) -> dict[str, str]:
+    """Return an allowlisted copy of the environment, plus explicit additions."""
+    env = {
+        k: v for k, v in os.environ.items()
+        if k.upper() in _CHILD_ENV_NAMES or k.upper().startswith(_CHILD_ENV_PREFIXES)
+    }
+    env.update(extra or {})
+    return env
+
+
+def spawn_server(cmd: list[str], **kwargs) -> subprocess.Popen:
+    """Popen a server in its own process group so wrappers and children die with it."""
+    if not IS_WINDOWS:
+        kwargs["start_new_session"] = True
+    return subprocess.Popen(cmd, **kwargs)
+
+
+def stop_process_tree(proc: Optional[subprocess.Popen], timeout: float = 15.0) -> None:
+    """Terminate, then kill, a spawn_server() process and its group, and reap it."""
+    if proc is None:
+        return
+
+    def _signal_group(sig) -> None:
+        pid = getattr(proc, "pid", None)
+        if not IS_WINDOWS and isinstance(pid, int) and pid > 1:
+            try:
+                os.killpg(pid, sig)
+            except OSError:
+                pass
+
+    try:
+        if IS_WINDOWS:
+            if proc.poll() is None:
+                subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                               capture_output=True, timeout=10, check=False)
+        else:
+            _signal_group(signal.SIGTERM)
+            if proc.poll() is None:
+                proc.terminate()
+        proc.wait(timeout=timeout)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    finally:
+        # Runs even if a second interrupt arrives while waiting.
+        if not IS_WINDOWS:
+            _signal_group(signal.SIGKILL)
+        try:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+
+def open_private_log(path: Path):
+    """Open a 0600 log for writing, refusing symlinks, hard links and other users' files."""
+    if path.is_symlink():
+        raise OSError(f"Refusing to write through symlink: {path}")
+    flags = os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(path, flags, 0o600)
+    try:
+        info = os.fstat(fd)
+        if not IS_WINDOWS:
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
+                raise OSError(f"Refusing unsafe log file: {path}")
+            os.fchmod(fd, 0o600)
+        os.ftruncate(fd, 0)
+        return os.fdopen(fd, "w", encoding="utf-8", errors="replace")
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def quarantine_corrupt(path: Path) -> None:
+    """Move an unreadable state file aside so a later save cannot destroy it."""
+    target = path.with_name(f"{path.name}.corrupt.{time.time_ns()}")
+    try:
+        os.replace(path, target)
+    except OSError as exc:
+        print(f"WARNING: {path} is corrupt and could not be moved aside: {exc}", file=sys.stderr)
+        return
+    print(f"WARNING: {path} is corrupt. It was preserved as {target}. "
+          "Fix it and rename it back to recover your settings.", file=sys.stderr)
+
+
 def load_hardware_profile() -> Optional[dict]:
     """Load persisted hardware profile (v2 or legacy v1), or None if missing/corrupt."""
     if not HW_PROFILE_FILE.is_file():
         return None
     try:
         data = json.loads(HW_PROFILE_FILE.read_text(encoding="utf-8", errors="replace"))
-    except (OSError, json.JSONDecodeError):
+    except json.JSONDecodeError:
+        quarantine_corrupt(HW_PROFILE_FILE)
+        return None
+    except OSError:
         return None
     if not isinstance(data, dict) or data.get("version") not in (1, PROFILE_VERSION):
         return None
@@ -189,7 +291,7 @@ def _run_text(cmd: list[str], timeout: float = 5.0, env: Optional[dict[str, str]
             text=True,
             errors="replace",
             timeout=timeout,
-            env=env,
+            env=child_env() if env is None else env,
         )
         return (proc.stdout or "") + ("\n" + proc.stderr if proc.returncode != 0 and proc.stderr else "")
     except (OSError, subprocess.SubprocessError):
@@ -344,7 +446,7 @@ def _probe_llama_devices(
 ) -> tuple[list[str], Optional[dict]]:
     if not llama_server_cmd:
         return ([], None)
-    merged_env = dict(os.environ)
+    merged_env = child_env()
     if llama_env:
         merged_env.update(llama_env)
     out = _run_text(list(llama_server_cmd) + ["--list-devices"], timeout=10.0, env=merged_env)
@@ -1105,7 +1207,7 @@ def _probe_llama_server_supports_fit(
     cache_key = " ".join(str(x) for x in server_cmd)
     if cache_key in _FIT_SUPPORT_CACHE:
         return _FIT_SUPPORT_CACHE[cache_key]
-    merged_env = dict(os.environ)
+    merged_env = child_env()
     if extra_env:
         merged_env.update(extra_env)
     out = _run_text(list(server_cmd) + ["--help"], timeout=8.0, env=merged_env)
@@ -1204,7 +1306,7 @@ def _bench_via_llama_server(
 ) -> Optional[dict]:
     """Benchmark a model using llama-server with realistic runtime context, KV, and slot flags."""
     port = _pick_ephemeral_port()
-    merged_env = dict(os.environ)
+    merged_env = child_env()
     if extra_env:
         merged_env.update(extra_env)
 
@@ -1255,7 +1357,7 @@ def _bench_via_llama_server(
         os.close(fd)
         log_path = Path(tmp_log)
         with log_path.open("w", encoding="utf-8", errors="replace") as log_fh:
-            proc = subprocess.Popen(
+            proc = spawn_server(
                 cmd,
                 stdout=log_fh,
                 stderr=subprocess.STDOUT,
@@ -1353,15 +1455,7 @@ def _bench_via_llama_server(
     except Exception:
         return None
     finally:
-        if proc is not None and proc.poll() is None:
-            try:
-                proc.terminate()
-                proc.wait(timeout=10)
-            except Exception:
-                try:
-                    proc.kill()
-                except OSError:
-                    pass
+        stop_process_tree(proc, timeout=10)
         if log_path is not None:
             try:
                 log_path.unlink()
@@ -1380,7 +1474,7 @@ def _run_llama_bench_once(
     reps: int,
     timeout: float,
 ) -> Optional[dict]:
-    merged_env = dict(os.environ)
+    merged_env = child_env()
     if extra_env:
         merged_env.update(extra_env)
 
@@ -1929,7 +2023,7 @@ def run_llama_bench_comparison(
     """Run short llama-bench tests comparing CPU / Combined / GPU on an installed GGUF."""
     if not llama_bench_cmd or not model_path.is_file():
         return None
-    merged_env = dict(os.environ)
+    merged_env = child_env()
     if extra_env:
         merged_env.update(extra_env)
 

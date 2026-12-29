@@ -731,8 +731,11 @@ class TestCustomStacksAndAgentFiles(unittest.TestCase):
             [(r["action"], r["resource"], r["effect"]) for r in rules],
             [
                 ("*", "*", "deny"),
-                ("read", "*.env", "deny"),
-                ("read", "*.env.*", "deny"),
+                *(
+                    (tool, resource, effect)
+                    for tool in ("read", "grep", "glob")
+                    for resource, effect in (("*.env", "deny"), ("*.env.*", "deny"), ("*.env.example", "allow"))
+                ),
                 ("skill", "doc-check", "allow"),
             ],
         )

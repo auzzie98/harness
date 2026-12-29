@@ -24,6 +24,24 @@ fi
 
 CTX_PER_SLOT=$((CTX_TOTAL / SLOTS))
 
+# Extra args must never override the managed bind, port, model, or key.
+# An API key belongs in the LLAMA_API_KEY environment variable, never in argv.
+EXTRA_ARGS=()
+while (( $# > 0 )); do
+    FLAG="${1%%=*}"
+    case "${FLAG//_/-}" in
+        --host|-h|--port|-m|--model|-mu|--model-url|-a|--alias|--api-key|--api-key-file|-hf|-hfr|--hf-repo|-hff|--hf-file|-hft|--hf-token|-dr|--docker-repo|--models-dir|--models-preset)
+            echo "WARNING: Ignoring extra flag managed by Harness: $FLAG" >&2
+            if [[ "$1" != *=* && "$FLAG" != "-h" && $# -gt 1 && "$2" != -* ]]; then
+                shift
+            fi
+            ;;
+        *) EXTRA_ARGS+=("$1") ;;
+    esac
+    shift
+done
+set -- ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
+
 export PATH="$HOME/.local/bin:$HOME/.llama-app:$PATH"
 
 LLAMA_CMD=()

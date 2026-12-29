@@ -46,8 +46,8 @@ Shell-capable agents (`Solo`, `worker`, `developer`) can reach anything your use
 - One `llama.cpp` server at `http://127.0.0.1:8080/v1` is shared by all local agents. Never run a second one: it duplicates memory use.
 - Concurrency comes from llama.cpp slots. **Focused** mode uses one slot; **Parallel** mode requests two or more, subject to memory.
 - Compute mode is `auto`, `gpu`, `combined` or `cpu`, based on the saved hardware profile.
-- No silent cloud fallback: agents use an API only when you launch in `api` or `cloud` mode.
-- Web research uses keyless `duckduckgo` and `fetch` MCP servers run through `uvx`.
+- **No silent cloud fallback:** inference is local by default; agents send prompts to an external API only in opt-in `api` or `cloud` mode (or custom per-agent API routes).
+- **Expected network activity:** Harness sends no background telemetry itself, but uses the network for the optional 24-hour startup update check (`git ls-remote origin`, disabled via Settings or `HARNESS_NO_UPDATE_CHECK=1`), initial tool installation, on-demand Hugging Face model downloads, and keyless `duckduckgo` and `fetch` MCP servers run through `uvx` (plus `webfetch`) when web-capable agents perform research.
 
 ## Models
 

@@ -15,10 +15,12 @@ if defined PY_CMD goto :have_python
 echo.
 echo Harness requires Python 3.10+, which was not found on this PC.
 set "INSTALL_PY="
-set /p "INSTALL_PY=Install Python 3.12 automatically now? [Y/n]: "
-if "%INSTALL_PY%"=="" set "INSTALL_PY=Y"
-if /i not "%INSTALL_PY:~0,1%"=="Y" goto :check_python_after_install
+set /p "INSTALL_PY=Install Python 3.12 automatically now? [y/N]: "
+if not defined INSTALL_PY goto :check_python_after_install
+setlocal EnableDelayedExpansion
+if /i not "!INSTALL_PY!"=="Y" if /i not "!INSTALL_PY!"=="YES" goto :check_python_after_install
 
+endlocal
 where winget >nul 2>&1
 if not errorlevel 1 (
     echo Installing Python 3.12 via winget...
@@ -34,9 +36,10 @@ echo winget did not complete Python installation; downloading official Python 3.
 powershell -NoProfile -ExecutionPolicy Bypass -Command ^
     "$ErrorActionPreference='Stop'; " ^
     "$url='https://www.python.org/ftp/python/3.12.8/python-3.12.8-amd64.exe'; " ^
-    "$exe=Join-Path $env:TEMP 'python-3.12.8-amd64.exe'; " ^
+    "$exe=Join-Path $env:TEMP ([guid]::NewGuid().ToString()+'.exe'); " ^
     "Write-Host ('Downloading ' + $url + '...'); " ^
-    "Invoke-WebRequest -Uri $url -OutFile $exe; " ^
+    "Invoke-WebRequest -Uri $url -OutFile $exe -MaximumRedirection 0; " ^
+    "$sig=Get-AuthenticodeSignature $exe; if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'CN=Python Software Foundation,') { throw 'Invalid Python installer signature' }; " ^
     "Write-Host 'Installing Python 3.12.8 (per-user, adding to PATH)...'; " ^
     "$p=Start-Process -FilePath $exe -ArgumentList '/quiet','InstallAllUsers=0','PrependPath=1','Include_test=0' -Wait -PassThru; " ^
     "exit $p.ExitCode"

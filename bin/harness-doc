@@ -1,14 +1,101 @@
 #!/usr/bin/env python3
-"""Run fixed document conversions without forwarding the Harness API key."""
+"""Run fixed document conversions with a minimal allowlisted environment."""
 
 import argparse
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import tempfile
 
 TEMPLATES = Path(__file__).resolve().parents[1] / ".opencode/skills/document-generation/templates"
+
+_ALLOWED_ENV_KEYS = frozenset({
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "LANG",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "LOCALAPPDATA",
+    "APPDATA",
+    "SYSTEMROOT",
+    "USERPROFILE",
+})
+_ALLOWED_ENV_PREFIXES = ("LC_", "XDG_", "FONTCONFIG_")
+
+
+def _minimal_env() -> dict[str, str]:
+    env: dict[str, str] = {}
+    for key, val in os.environ.items():
+        upper = key.upper()
+        if upper in _ALLOWED_ENV_KEYS or upper.startswith(_ALLOWED_ENV_PREFIXES):
+            env[key] = val
+    env.pop("CLOUD_CODER_API_KEY", None)
+    extra_bins = [str(Path.home() / ".local" / "bin")]
+    if os.name == "nt":
+        local_app = os.environ.get("LOCALAPPDATA")
+        if local_app:
+            extra_bins.insert(0, str(Path(local_app) / "Harness" / "bin"))
+    path_key = next((k for k in env if k.upper() == "PATH"), "PATH")
+    env[path_key] = os.pathsep.join([*extra_bins, env.get(path_key, "")])
+    return env
+
+
+def _has_symlink_component(path: Path) -> bool:
+    """Return True if path or any of its parent components is a symlink."""
+    cur = Path(os.path.abspath(str(path)))
+    while True:
+        try:
+            st = os.lstat(cur)
+        except FileNotFoundError:
+            pass
+        else:
+            if stat.S_ISLNK(st.st_mode):
+                return True
+        parent = cur.parent
+        if parent == cur:
+            break
+        cur = parent
+    return False
+
+
+def _aliases_source(dest: Path, src: Path) -> bool:
+    """Return True if dest resolves to or shares the same file as src."""
+    try:
+        if dest.resolve() == src.resolve():
+            return True
+    except OSError:
+        return True
+    try:
+        if dest.exists() and os.path.samefile(dest, src):
+            return True
+    except OSError:
+        pass
+    return False
+
+
+def _atomic_run(dest: Path, build_cmd, run) -> None:
+    """Write output to a temp file in dest.parent and atomically replace dest."""
+    if not dest.parent.is_dir():
+        raise OSError(f"output directory does not exist: {dest.parent}")
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{dest.stem}.", suffix=dest.suffix, dir=str(dest.parent))
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        run(*build_cmd(tmp_path))
+        if not tmp_path.is_file() or tmp_path.stat().st_size == 0:
+            raise OSError(f"conversion produced no output file: {dest}")
+        os.replace(tmp_path, dest)
+    finally:
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except OSError:
+            pass
 
 
 def main():
@@ -17,46 +104,88 @@ def main():
     parser.add_argument("source", type=Path, nargs="?")
     parser.add_argument("output", type=Path, help="Output file, or PNG prefix for preview")
     args = parser.parse_args()
-    env = os.environ.copy()
-    env.pop("CLOUD_CODER_API_KEY", None)
-    extra_bins = [str(Path.home() / ".local" / "bin")]
-    if os.name == "nt":
-        local_app = os.environ.get("LOCALAPPDATA")
-        if local_app:
-            extra_bins.insert(0, str(Path(local_app) / "Harness" / "bin"))
-    env["PATH"] = os.pathsep.join([*extra_bins, env.get("PATH", "")])
+    env = _minimal_env()
 
     def run(*command):
         subprocess.run(command, env=env, check=True)
 
-    dest = args.output.absolute()
+    dest = Path(os.path.abspath(str(args.output)))
+    if _has_symlink_component(dest):
+        parser.error("output path must not be or traverse a symlink")
+
     if args.action == "reference":
         if args.source or dest.suffix.lower() != ".docx":
             parser.error("expected reference OUTPUT.docx")
-        run("uv", "run", "--no-project", "--no-config", "--with", "python-docx",
-            "python", "-I", TEMPLATES / "docx_helpers.py", dest)
+        if dest.is_dir():
+            parser.error("output path must be a file, not a directory")
+        _atomic_run(
+            dest,
+            lambda tmp: (
+                "uv", "run", "--no-project", "--no-config", "--with", "python-docx",
+                "python", "-I", TEMPLATES / "docx_helpers.py", tmp,
+            ),
+            run,
+        )
         return
 
     if not args.source or not args.source.is_file():
         parser.error("provide an existing local input file")
     src = args.source.resolve()
+    if _aliases_source(dest, src):
+        parser.error("output path must not alias the input file")
+
     ext = src.suffix.lower()
     if args.action == "docx" and ext in (".md", ".markdown") and dest.suffix.lower() == ".docx":
-        run("pandoc", "--sandbox", src, "--reference-doc", TEMPLATES / "reference.docx", "-o", dest)
+        if dest.is_dir():
+            parser.error("output path must be a file, not a directory")
+        _atomic_run(
+            dest,
+            lambda tmp: ("pandoc", "--sandbox", src, "--reference-doc", TEMPLATES / "reference.docx", "-o", tmp),
+            run,
+        )
     elif args.action == "pdf" and ext in (".md", ".markdown", ".typ") and dest.suffix.lower() == ".pdf":
+        if dest.is_dir():
+            parser.error("output path must be a file, not a directory")
         if ext == ".typ":
-            run("typst", "compile", src, dest)
+            _atomic_run(dest, lambda tmp: ("typst", "compile", src, tmp), run)
         else:
-            run("pandoc", "--sandbox", src, "--pdf-engine=typst", "-o", dest)
+            _atomic_run(dest, lambda tmp: ("pandoc", "--sandbox", src, "--pdf-engine=typst", "-o", tmp), run)
     elif args.action == "preview" and ext in (".pdf", ".docx"):
+        if dest.is_dir():
+            parser.error("preview output prefix must not be an existing directory")
+        if not dest.parent.is_dir():
+            parser.error(f"output directory does not exist: {dest.parent}")
         with tempfile.TemporaryDirectory() as work:
+            pdf_src = src
             if ext == ".docx":
                 run(shutil.which("soffice") or "libreoffice", "--headless", "--convert-to",
                     "pdf", "--outdir", work, src)
-                src = Path(work) / src.with_suffix(".pdf").name
-                if not src.is_file():
+                pdf_src = Path(work) / src.with_suffix(".pdf").name
+                if not pdf_src.is_file():
                     parser.error("office conversion produced no PDF")
-            run("pdftoppm", "-scale-to", "1200", "-png", src, dest)
+            tmp_prefix = Path(work) / (dest.name or "page")
+            run("pdftoppm", "-scale-to", "1200", "-png", pdf_src, tmp_prefix)
+            generated = sorted(Path(work).glob(f"{tmp_prefix.name}-*.png"))
+            if not generated:
+                parser.error("preview produced no PNG files")
+            for png in generated:
+                target = dest.parent / png.name
+                if _has_symlink_component(target):
+                    parser.error(f"refusing to overwrite symlink: {target}")
+                if _aliases_source(target, src):
+                    parser.error("preview output must not alias the input file")
+                fd, tmp_name = tempfile.mkstemp(prefix=f".{target.stem}.", suffix=".png", dir=str(dest.parent))
+                os.close(fd)
+                tmp_png = Path(tmp_name)
+                try:
+                    shutil.copyfile(png, tmp_png)
+                    os.replace(tmp_png, target)
+                finally:
+                    try:
+                        if tmp_png.exists():
+                            tmp_png.unlink()
+                    except OSError:
+                        pass
     else:
         parser.error("expected Markdown to DOCX/PDF, Typst to PDF, or DOCX/PDF to preview")
 

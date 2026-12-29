@@ -4,10 +4,12 @@
 import argparse
 import datetime
 import json
+import math
 import os
 import re
 import sqlite3
 import sys
+import urllib.parse
 
 def default_db_path():
     if os.name == "nt":
@@ -30,18 +32,102 @@ DEFAULT_DB = default_db_path()
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT_DIR = os.path.realpath(os.getcwd())
 
+MAX_TREE_DEPTH = 64
+
+_BEGIN_PRIV_KEY_RE = re.compile(r"-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----")
+_END_PRIV_KEY_RE = re.compile(r"-----END [A-Z0-9 ]{0,40}PRIVATE KEY-----")
+
 REDACT_PATTERNS = [
-    (re.compile(r"(CLOUD_CODER_API_KEY\s*=\s*)([^\s'\"`]+)"), r"\1[REDACTED]"),
-    (re.compile(r"(CLOUD_CODER_API_KEY\s*=\s*['\"])([^'\"]+)(['\"])"), r"\1[REDACTED]\3"),
-    (re.compile(r"(Bearer\s+)[A-Za-z0-9._~+/=-]+", re.IGNORECASE), r"\1[REDACTED]"),
-    (re.compile(r"\bsk-[A-Za-z0-9_-]{16,}\b"), "[REDACTED]"),
+    # Authorization header values (Bearer/Basic/Token or bare value)
+    (
+        re.compile(
+            r"(?i)\b(authorization\s*:\s*)(?:(?:Bearer|Basic|Token)\s+)?[^\s'\"`,;\r\n]+"
+        ),
+        r"\1[REDACTED]",
+    ),
+    # Standalone Bearer tokens
+    (re.compile(r"(?i)\b(Bearer\s+)[A-Za-z0-9._~+/=-]+"), r"\1[REDACTED]"),
+    # Quoted key-value credentials (supports short values and JSON "key": "val")
+    (
+        re.compile(
+            r"(?i)\b(CLOUD_CODER_API_KEY|api[_-]?key|access[_-]?token|refresh[_-]?token|"
+            r"auth[_-]?token|client[_-]?secret|token|secret|password|passwd|key)"
+            r"(['\"]?\s*[=:]\s*)(['\"])([^'\"\r\n]+)\3"
+        ),
+        r"\1\2\3[REDACTED]\3",
+    ),
+    # Unquoted key-value credentials (supports short values)
+    (
+        re.compile(
+            r"(?i)\b(CLOUD_CODER_API_KEY|api[_-]?key|access[_-]?token|refresh[_-]?token|"
+            r"auth[_-]?token|client[_-]?secret|token|secret|password|passwd|key)"
+            r"(['\"]?\s*[=:]\s*)(?!['\"])([^\s'\"`,;\]\}\r\n]+)"
+        ),
+        r"\1\2[REDACTED]",
+    ),
+    # JWTs (2- or 3-segment base64url starting with eyJ)
+    (re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]{8,})?\b"), "[REDACTED]"),
+    # AWS-style access key IDs
+    (re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"), "[REDACTED]"),
+    # Known token prefixes
+    (re.compile(r"\b(?:sk-|gh[pousr]_|github_pat_|hf_)[A-Za-z0-9_-]{16,}\b"), "[REDACTED]"),
+    # Tilde home paths
+    (re.compile(r"(?<![A-Za-z0-9_./~-])~/[^\s'\"`,;<>\]\)\}\r\n]+"), "~/[REDACTED]"),
 ]
+
+
+def _safe_str(val, default=""):
+    if val is None:
+        return default
+    if isinstance(val, str):
+        return val
+    if isinstance(val, (bytes, bytearray)):
+        return val.decode("utf-8", errors="replace")
+    return str(val)
+
+
+def _safe_int(val, default=0):
+    if val is None or isinstance(val, bool):
+        return default
+    if isinstance(val, int):
+        return val
+    try:
+        f = float(val)
+        if not math.isfinite(f):
+            return default
+        return int(f)
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
+def _redact_private_keys(text):
+    """Redact PEM private-key blocks and headers in linear time without backtracking."""
+    if "PRIVATE KEY-----" not in text:
+        return text
+    parts = []
+    pos = 0
+    length = len(text)
+    while pos < length:
+        bm = _BEGIN_PRIV_KEY_RE.search(text, pos)
+        if not bm:
+            parts.append(text[pos:])
+            break
+        parts.append(text[pos : bm.start()])
+        em = _END_PRIV_KEY_RE.search(text, bm.end())
+        if em:
+            parts.append("[REDACTED]")
+            pos = em.end()
+        else:
+            parts.append("[REDACTED]")
+            pos = bm.end()
+    return "".join(parts)
 
 
 def redact(text):
     if not text:
         return ""
-    out = str(text)
+    out = _safe_str(text)
+    out = _redact_private_keys(out)
     for pat, repl in REDACT_PATTERNS:
         out = pat.sub(repl, out)
     return out
@@ -50,9 +136,11 @@ def redact(text):
 def parse_json(raw):
     if isinstance(raw, (dict, list)):
         return raw
-    if not raw:
+    if not raw or not isinstance(raw, (str, bytes, bytearray)):
         return {}
     try:
+        if isinstance(raw, (bytes, bytearray)):
+            raw = raw.decode("utf-8", errors="replace")
         return json.loads(raw)
     except Exception:
         return {}
@@ -61,42 +149,77 @@ def parse_json(raw):
 def format_model(raw):
     if not raw:
         return "unknown"
-    if isinstance(raw, str):
-        stripped = raw.strip()
+    if isinstance(raw, (str, bytes, bytearray)):
+        stripped = _safe_str(raw).strip()
         if not stripped.startswith("{"):
             return stripped or "unknown"
         obj = parse_json(stripped)
     elif isinstance(raw, dict):
         obj = raw
     else:
-        return str(raw)
+        return _safe_str(raw) or "unknown"
     if not isinstance(obj, dict):
         return "unknown"
-    provider = obj.get("providerID") or obj.get("provider") or ""
-    mid = obj.get("id") or obj.get("modelID") or obj.get("model") or ""
+    provider = _safe_str(obj.get("providerID") or obj.get("provider"))
+    mid = _safe_str(obj.get("id") or obj.get("modelID") or obj.get("model"))
     if provider and mid:
         return f"{provider}/{mid}"
-    return str(mid or provider or "unknown")
+    return mid or provider or "unknown"
 
 
 def fmt_ts(ms):
-    if not ms:
+    if ms is None or ms == "" or isinstance(ms, bool):
         return "?"
     try:
-        dt = datetime.datetime.fromtimestamp(float(ms) / 1000.0)
+        val = float(ms)
+        if not math.isfinite(val) or val <= 0:
+            return "?"
+        dt = datetime.datetime.fromtimestamp(val / 1000.0)
         return dt.strftime("%Y-%m-%d %H:%M")
-    except Exception:
-        return str(ms)
+    except (TypeError, ValueError, OverflowError, OSError):
+        return "?"
+
+
+def _table_exists(conn, table_name):
+    row = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=? LIMIT 1",
+        (table_name,),
+    ).fetchone()
+    return row is not None
+
+
+def _has_messages(conn):
+    return _table_exists(conn, "session_message")
+
+
+def _has_parts(conn):
+    return _table_exists(conn, "session_part")
 
 
 def open_ro(db_path):
     if not os.path.exists(db_path):
         raise SystemExit(f"ERROR: OpenCode database not found: {db_path}")
-    uri = f"file:{db_path}?mode=ro"
-    conn = sqlite3.connect(uri, uri=True, timeout=5.0)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA query_only = ON;")
-    return conn
+    if not os.path.isfile(db_path):
+        raise SystemExit(f"ERROR: OpenCode database path is not a file: {db_path}")
+    abs_path = os.path.abspath(db_path)
+    quoted = urllib.parse.quote(abs_path.replace("\\", "/"), safe="/:")
+    uri = f"file:{quoted}?mode=ro"
+    try:
+        conn = sqlite3.connect(uri, uri=True, timeout=5.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA query_only = ON;")
+        if not _table_exists(conn, "session_v2"):
+            conn.close()
+            raise SystemExit(
+                f"ERROR: OpenCode database is empty or missing required table 'session_v2': {db_path}"
+            )
+        return conn
+    except sqlite3.OperationalError as exc:
+        if "locked" in str(exc).lower() or "busy" in str(exc).lower():
+            raise SystemExit(f"ERROR: OpenCode database is locked ({db_path}): {exc}")
+        raise SystemExit(f"ERROR: Cannot open OpenCode database ({db_path}): {exc}")
+    except (sqlite3.Error, OSError) as exc:
+        raise SystemExit(f"ERROR: Corrupt or unreadable OpenCode database ({db_path}): {exc}")
 
 
 def get_children(conn, parent_id):
@@ -114,14 +237,31 @@ def get_children(conn, parent_id):
 
 
 def collect_descendants(conn, parent_id):
+    """Iteratively collect descendant sessions with cycle protection and a depth cap."""
     out = []
-    for child in get_children(conn, parent_id):
-        out.append(child)
-        out.extend(collect_descendants(conn, child["id"]))
+    visited = {_safe_str(parent_id)}
+    stack = []
+    for child in reversed(get_children(conn, parent_id)):
+        cid = _safe_str(child["id"])
+        if cid and cid not in visited:
+            visited.add(cid)
+            stack.append((child, child["id"], 1))
+    while stack:
+        row, cur_id, depth = stack.pop()
+        out.append(row)
+        if depth >= MAX_TREE_DEPTH:
+            continue
+        for child in reversed(get_children(conn, cur_id)):
+            cid = _safe_str(child["id"])
+            if cid and cid not in visited:
+                visited.add(cid)
+                stack.append((child, child["id"], depth + 1))
     return out
 
 
 def get_assistant_agents(conn, session_id):
+    if not _has_messages(conn):
+        return []
     rows = conn.execute(
         """
         SELECT data
@@ -134,7 +274,7 @@ def get_assistant_agents(conn, session_id):
     seen = []
     for row in rows:
         mdata = parse_json(row["data"])
-        agent = (mdata.get("agent") or "").strip() if isinstance(mdata, dict) else ""
+        agent = _safe_str(mdata.get("agent")).strip() if isinstance(mdata, dict) else ""
         if agent and agent not in seen:
             seen.append(agent)
     return seen
@@ -144,7 +284,7 @@ META_AGENTS = {"prompter", "session trace", "session-trace"}
 
 
 def _norm_agent(name):
-    return (name or "").strip().lower()
+    return _safe_str(name).strip().lower()
 
 
 def is_pure_prompter(conn, row, children):
@@ -159,17 +299,18 @@ def display_agent(conn, row, children):
         agents = get_assistant_agents(conn, row["id"])
         if agents:
             return "+".join(agents)
-    return row["agent"] or "?"
+    return _safe_str(row["agent"]) or "?"
 
 
 def total_tokens(row, children):
-    total = (row["tokens_input"] or 0) + (row["tokens_output"] or 0)
+    total = _safe_int(row["tokens_input"]) + _safe_int(row["tokens_output"])
     for child in children:
-        total += (child["tokens_input"] or 0) + (child["tokens_output"] or 0)
+        total += _safe_int(child["tokens_input"]) + _safe_int(child["tokens_output"])
     return total
 
 
 def fmt_tokens(n):
+    n = _safe_int(n)
     if n >= 10000:
         return f"{round(n / 1000)}k"
     if n >= 1000:
@@ -178,7 +319,8 @@ def fmt_tokens(n):
 
 
 def project_name(directory):
-    return os.path.basename((directory or "").rstrip("/\\")) or directory or "?"
+    clean = _safe_str(directory)
+    return os.path.basename(clean.rstrip("/\\")) or clean or "?"
 
 
 def print_session_table(conn, items):
@@ -190,9 +332,9 @@ def print_session_table(conn, items):
             child_str = f"{len(children)} ({', '.join(parts)})"
         else:
             child_str = "0"
-        title = (row["title"] or "(untitled)").replace("|", "\\|").replace("\n", " ")
+        title = redact(_safe_str(row["title"]) or "(untitled)").replace("|", "\\|").replace("\n", " ")
         print(
-            f"| `{row['id']}` | {fmt_ts(row['time_updated'])} | {project_name(row['directory'])} "
+            f"| `{_safe_str(row['id'])}` | {fmt_ts(row['time_updated'])} | {redact(project_name(row['directory']))} "
             f"| {display_agent(conn, row, children)} | `{parent_model}` | {fmt_tokens(total_tokens(row, children))} "
             f"| {child_str} | {title} |"
         )
@@ -274,15 +416,16 @@ def cmd_search(conn, args):
     ).fetchall()
 
     user_texts = {}
-    for urow in conn.execute("SELECT session_id, data FROM session_message WHERE type = 'user'"):
-        mdata = parse_json(urow["data"])
-        text = (mdata.get("text") or "") if isinstance(mdata, dict) else ""
-        if text:
-            sid = urow["session_id"]
-            if sid in user_texts:
-                user_texts[sid] += " " + text.lower()
-            else:
-                user_texts[sid] = text.lower()
+    if _has_messages(conn):
+        for urow in conn.execute("SELECT session_id, data FROM session_message WHERE type = 'user'"):
+            mdata = parse_json(urow["data"])
+            text = _safe_str(mdata.get("text")) if isinstance(mdata, dict) else ""
+            if text:
+                sid = _safe_str(urow["session_id"])
+                if sid in user_texts:
+                    user_texts[sid] += " " + text.lower()
+                else:
+                    user_texts[sid] = text.lower()
 
     needle = (args.model or "").strip().lower()
     scored = []
@@ -297,27 +440,27 @@ def cmd_search(conn, args):
                 continue
 
         agent_str = display_agent(conn, row, children)
-        child_titles = " ".join(c["title"] or "" for c in children)
+        child_titles = " ".join(_safe_str(c["title"]) for c in children)
         child_models_str = " ".join(child_models)
         meta_text = " ".join(
             [
-                row["id"] or "",
-                row["directory"] or "",
-                row["title"] or "",
+                _safe_str(row["id"]),
+                _safe_str(row["directory"]),
+                _safe_str(row["title"]),
                 parent_model,
                 agent_str,
                 child_titles,
                 child_models_str,
             ]
         ).lower()
-        user_text = user_texts.get(row["id"], "")
+        user_text = user_texts.get(_safe_str(row["id"]), "")
 
         any_hits = sum(1 for tok in tokens if tok in meta_text or tok in user_text)
         if any_hits == 0:
             continue
         meta_hits = sum(1 for tok in tokens if tok in meta_text)
         phrase_hit = 1 if (len(tokens) > 1 and raw_query in (meta_text + " " + user_text)) else 0
-        scored.append(((phrase_hit, any_hits, meta_hits, row["time_updated"] or 0), (row, parent_model, children)))
+        scored.append(((phrase_hit, any_hits, meta_hits, _safe_int(row["time_updated"], 0)), (row, parent_model, children)))
 
     if not scored:
         print("No matching sessions found.")
@@ -378,7 +521,7 @@ def resolve_session(conn, target, target_dir):
     if len(matches) == 1:
         return matches[0]
     if len(matches) > 1:
-        ids = ", ".join(m["id"] for m in matches)
+        ids = ", ".join(_safe_str(m["id"]) for m in matches)
         raise SystemExit(f"ERROR: Ambiguous session prefix '{target}'. Matches: {ids}")
     raise SystemExit(f"ERROR: Session not found: {target}")
 
@@ -403,10 +546,14 @@ def extract_tool_content(content):
 
 
 def fmt_duration(created_ms, updated_ms):
-    if not created_ms or not updated_ms:
+    if created_ms is None or updated_ms is None or isinstance(created_ms, bool) or isinstance(updated_ms, bool):
         return "?"
     try:
-        elapsed = float(updated_ms) - float(created_ms)
+        cval = float(created_ms)
+        uval = float(updated_ms)
+        if not (math.isfinite(cval) and math.isfinite(uval)) or cval <= 0 or uval <= 0:
+            return "?"
+        elapsed = uval - cval
         if elapsed < 0:
             return "?"
         secs = int(round(elapsed / 1000.0))
@@ -415,7 +562,7 @@ def fmt_duration(created_ms, updated_ms):
         if secs < 3600:
             return f"{secs // 60}m{secs % 60:02d}s"
         return f"{secs // 3600}h{(secs % 3600) // 60:02d}m"
-    except Exception:
+    except (TypeError, ValueError, OverflowError):
         return "?"
 
 
@@ -458,6 +605,9 @@ def collect_session_stats(conn, row):
         "reply_turns": 0,
         "reply_chars": 0,
     }
+    if not _has_messages(conn):
+        return stats
+    has_parts = _has_parts(conn)
     messages = conn.execute(
         """
         SELECT id, type, seq, data
@@ -480,6 +630,8 @@ def collect_session_stats(conn, row):
         elif mtype == "assistant":
             if isinstance(mdata, dict) and mdata.get("finish") == "length":
                 stats["length_stops"] += 1
+            if not has_parts:
+                continue
             parts = conn.execute(
                 """
                 SELECT ordinal, type, data
@@ -495,7 +647,7 @@ def collect_session_stats(conn, row):
                 if not isinstance(pdata, dict):
                     continue
                 if ptype == "reasoning":
-                    rtext = (pdata.get("text") or "").strip()
+                    rtext = _safe_str(pdata.get("text")).strip()
                     if rtext:
                         rlen = len(rtext)
                         stats["thinking_turns"] += 1
@@ -503,9 +655,10 @@ def collect_session_stats(conn, row):
                         if rlen > stats["max_thinking_chars"]:
                             stats["max_thinking_chars"] = rlen
                 elif ptype == "tool":
-                    tname = pdata.get("name") or "tool"
-                    state = pdata.get("state") or {}
-                    status = state.get("status") or "unknown"
+                    tname = _safe_str(pdata.get("name")) or "tool"
+                    raw_state = pdata.get("state")
+                    state = raw_state if isinstance(raw_state, dict) else {}
+                    status = _safe_str(state.get("status")) or "unknown"
                     key = f"{tname}(err)" if status == "error" else tname
                     stats["tool_counts"][key] = stats["tool_counts"].get(key, 0) + 1
                     stats["tool_total"] += 1
@@ -515,7 +668,7 @@ def collect_session_stats(conn, row):
                         if err:
                             stats["tool_errors"].append(f"{tname}: {redact(format_error_obj(err))}")
                 elif ptype == "text":
-                    ttext = (pdata.get("text") or "").strip()
+                    ttext = _safe_str(pdata.get("text")).strip()
                     if ttext:
                         stats["reply_turns"] += 1
                         stats["reply_chars"] += len(ttext)
@@ -526,10 +679,10 @@ def cmd_stats(conn, args):
     target_dir = os.path.realpath(args.dir or DEFAULT_DIR)
     root = resolve_session(conn, args.session, target_dir)
     children = collect_descendants(conn, root["id"])
-    title = root["title"] or "(untitled)"
-    print(f"# Session Stats `{root['id']}`")
+    title = redact(_safe_str(root["title"]) or "(untitled)")
+    print(f"# Session Stats `{_safe_str(root['id'])}`")
     print(f"- **Title:** {title}")
-    print(f"- **Project:** {project_name(root['directory'])} | **Model:** `{format_model(root['model'])}`")
+    print(f"- **Project:** {redact(project_name(root['directory']))} | **Model:** `{format_model(root['model'])}`")
     print(
         f"- **Duration:** {fmt_duration(root['time_created'], root['time_updated'])} | "
         f"**Total Tokens (in+out, incl. children):** {fmt_tokens(total_tokens(root, children))} | "
@@ -566,11 +719,11 @@ def cmd_stats(conn, args):
         if st["tool_err_count"]:
             flags.append(f"{st['tool_err_count']}x tool-err")
         flag_str = ", ".join(flags) if flags else "ok"
-        rtitle = (row["title"] or "(untitled)").replace("|", "\\|").replace("\n", " ")
+        rtitle = redact(_safe_str(row["title"]) or "(untitled)").replace("|", "\\|").replace("\n", " ")
         print(
-            f"| {role} | `{row['id']}` | {display_agent(conn, row, row_children)} "
+            f"| {role} | `{_safe_str(row['id'])}` | {display_agent(conn, row, row_children)} "
             f"| `{format_model(row['model'])}` | {fmt_duration(row['time_created'], row['time_updated'])} "
-            f"| {fmt_tokens(row['tokens_input'] or 0)}/{fmt_tokens(row['tokens_output'] or 0)} "
+            f"| {fmt_tokens(row['tokens_input'])}/{fmt_tokens(row['tokens_output'])} "
             f"| {tool_str} "
             f"| {st['thinking_turns']} / {fmt_tokens(st['thinking_chars'])} / {fmt_tokens(st['max_thinking_chars'])} "
             f"| {flag_str} | {rtitle} |"
@@ -591,19 +744,22 @@ def render_session(conn, row, max_tool_chars, max_thinking_chars=1200, full_read
     row_children = [] if is_child else collect_descendants(conn, sid)
     sess_agent = display_agent(conn, row, row_children)
     sess_model = format_model(row["model"])
-    title = row["title"] or "(untitled)"
+    title = redact(_safe_str(row["title"]) or "(untitled)")
     if is_child:
-        print(f"\n---\n\n## Subagent Session `{sid}` (parent: `{row['parent_id']}`)")
+        print(f"\n---\n\n## Subagent Session `{_safe_str(sid)}` (parent: `{_safe_str(row['parent_id'])}`)")
     else:
-        print(f"# Session `{sid}`")
+        print(f"# Session `{_safe_str(sid)}`")
     print(f"- **Title:** {title}")
     print(f"- **Agent:** `{sess_agent}` | **Model:** `{sess_model}`")
     print(f"- **Created:** {fmt_ts(row['time_created'])} | **Updated:** {fmt_ts(row['time_updated'])}")
     print(
         f"- **Tokens (in/out/reasoning):** "
-        f"{row['tokens_input'] or 0} / {row['tokens_output'] or 0} / {row['tokens_reasoning'] or 0}"
+        f"{_safe_int(row['tokens_input'])} / {_safe_int(row['tokens_output'])} / {_safe_int(row['tokens_reasoning'])}"
     )
 
+    if not _has_messages(conn):
+        return
+    has_parts = _has_parts(conn)
     messages = conn.execute(
         """
         SELECT id, type, seq, data
@@ -617,22 +773,26 @@ def render_session(conn, row, max_tool_chars, max_thinking_chars=1200, full_read
     for msg in messages:
         mtype = msg["type"]
         mdata = parse_json(msg["data"])
+        if not isinstance(mdata, dict):
+            mdata = {}
         if mtype == "user":
-            text = redact((mdata.get("text") or "").strip())
+            text = redact(_safe_str(mdata.get("text")).strip())
             print("\n### [USER]")
             print(text if text else "(empty)")
             files = mdata.get("files")
             if files:
-                print(f"- Files: `{json.dumps(files, ensure_ascii=False)}`")
+                print(f"- Files: `{redact(json.dumps(files, ensure_ascii=False))}`")
         elif mtype == "synthetic":
             print("\n### [SYSTEM · synthetic continuation after output limit]")
         elif mtype == "idle":
-            err = mdata.get("error") if isinstance(mdata, dict) else None
+            err = mdata.get("error")
             if err:
                 print(f"\n> **[SESSION ERROR: {redact(format_error_obj(err))}]**")
         elif mtype == "assistant":
-            m_agent = mdata.get("agent") or sess_agent
+            m_agent = _safe_str(mdata.get("agent")) or sess_agent
             m_model = format_model(mdata.get("model")) if mdata.get("model") else sess_model
+            if not has_parts:
+                continue
             parts = conn.execute(
                 """
                 SELECT ordinal, type, data
@@ -648,21 +808,24 @@ def render_session(conn, row, max_tool_chars, max_thinking_chars=1200, full_read
             for part in parts:
                 ptype = part["type"]
                 pdata = parse_json(part["data"])
+                if not isinstance(pdata, dict):
+                    continue
                 if ptype == "reasoning":
-                    rtext = redact((pdata.get("text") or "").strip())
+                    rtext = redact(_safe_str(pdata.get("text")).strip())
                     if rtext:
                         print("\n**[THINKING]**")
                         print(trim_thinking(rtext, max_thinking_chars))
                 elif ptype == "tool":
-                    tname = pdata.get("name") or "tool"
-                    state = pdata.get("state") or {}
-                    status = state.get("status") or "unknown"
+                    tname = _safe_str(pdata.get("name")) or "tool"
+                    raw_state = pdata.get("state")
+                    state = raw_state if isinstance(raw_state, dict) else {}
+                    status = _safe_str(state.get("status")) or "unknown"
                     print(f"\n**[TOOL · {tname} · {status}]**")
                     tinput = state.get("input")
                     if tinput is not None:
                         if tname in ("shell", "bash") and isinstance(tinput, dict) and tinput.get("command"):
                             print("```sh")
-                            print(redact(tinput["command"]))
+                            print(redact(_safe_str(tinput["command"])))
                             print("```")
                         else:
                             print(f"- Input: `{redact(json.dumps(tinput, ensure_ascii=False))}`")
@@ -682,11 +845,11 @@ def render_session(conn, row, max_tool_chars, max_thinking_chars=1200, full_read
                             print(clean_out)
                             print("```")
                 elif ptype == "text":
-                    ttext = redact((pdata.get("text") or "").strip())
+                    ttext = redact(_safe_str(pdata.get("text")).strip())
                     if ttext:
                         print("\n**[REPLY]**")
                         print(ttext)
-            if isinstance(mdata, dict) and mdata.get("finish") == "length":
+            if mdata.get("finish") == "length":
                 print("\n> **[STOPPED: hit output token limit (`finish=length`)]**")
 
 
@@ -708,10 +871,10 @@ def cmd_show(conn, args):
             print("| Subagent ID | Agent | Model | Tokens | Title |")
             print("| :--- | :--- | :--- | :--- | :--- |")
             for child in children:
-                ctok = (child["tokens_input"] or 0) + (child["tokens_output"] or 0)
-                ctitle = (child["title"] or "(untitled)").replace("|", "\\|").replace("\n", " ")
+                ctok = _safe_int(child["tokens_input"]) + _safe_int(child["tokens_output"])
+                ctitle = redact(_safe_str(child["title"]) or "(untitled)").replace("|", "\\|").replace("\n", " ")
                 print(
-                    f"| `{child['id']}` | {child['agent'] or '?'} | `{format_model(child['model'])}` "
+                    f"| `{_safe_str(child['id'])}` | {_safe_str(child['agent']) or '?'} | `{format_model(child['model'])}` "
                     f"| {fmt_tokens(ctok)} | {ctitle} |"
                 )
     else:
@@ -797,6 +960,14 @@ def main():
             sys.stdout.close()
         except Exception:
             pass
+    except sqlite3.OperationalError as exc:
+        if "locked" in str(exc).lower() or "busy" in str(exc).lower():
+            raise SystemExit(f"ERROR: OpenCode database is locked: {exc}")
+        raise SystemExit(f"ERROR: SQLite operational error: {exc}")
+    except sqlite3.DatabaseError as exc:
+        raise SystemExit(f"ERROR: Corrupt or invalid OpenCode database: {exc}")
+    except sqlite3.Error as exc:
+        raise SystemExit(f"ERROR: SQLite error: {exc}")
     finally:
         conn.close()
 

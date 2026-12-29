@@ -25,8 +25,26 @@ permissions:
   - action: glob
     resource: "*"
     effect: allow
+  - action: glob
+    resource: "*.env"
+    effect: deny
+  - action: glob
+    resource: "*.env.*"
+    effect: deny
+  - action: glob
+    resource: "*.env.example"
+    effect: allow
   - action: grep
     resource: "*"
+    effect: allow
+  - action: grep
+    resource: "*.env"
+    effect: deny
+  - action: grep
+    resource: "*.env.*"
+    effect: deny
+  - action: grep
+    resource: "*.env.example"
     effect: allow
   - action: edit
     resource: "*"

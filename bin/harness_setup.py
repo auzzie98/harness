@@ -6,13 +6,13 @@ Uses Python 3 standard library only so it runs cleanly on fresh Linux and Window
 
 from __future__ import annotations
 
-import io
+import hashlib
+import http.client
 import json
 import os
 import platform
 import re
 import shutil
-import ssl
 import struct
 import subprocess
 import sys
@@ -24,7 +24,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Callable, Optional
 
 _SCRIPT_DIR = Path(__file__).resolve().parent
@@ -38,7 +38,6 @@ IS_MACOS = sys.platform == "darwin"
 IS_LINUX = sys.platform.startswith("linux")
 
 MIN_VALID_GGUF_BYTES = 10 * 1024 * 1024
-MIN_DOWNLOAD_GGUF_BYTES = 50 * 1024 * 1024
 DOWNLOAD_CHUNK_BYTES = 1024 * 1024
 USER_AGENT = "harness-installer/1.0"
 HARNESS_ENV_FILE = Path.home() / ".config" / "opencode" / "cloud-coder.env"
@@ -134,69 +133,76 @@ def _warm_windows_root_ca(url: str) -> None:
         curl_exe = shutil.which("curl.exe") or shutil.which("curl")
         if curl_exe:
             subprocess.run(
-                [curl_exe, "-fsSI", "--max-time", "10", origin],
+                [curl_exe, "-q", "-fsSI", "--max-time", "10", origin],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
-                timeout=12,
+                timeout=12, env=_setup_env(),
                 check=False,
             )
     except Exception:
         pass
 
 
+def _setup_env() -> dict[str, str]:
+    allowed = {
+        "PATH", "HOME", "USER", "LOGNAME", "SHELL", "TERM", "LANG", "LC_ALL", "LC_CTYPE",
+        "TMP", "TEMP", "TMPDIR", "USERPROFILE", "USERNAME", "SYSTEMROOT", "WINDIR",
+        "COMSPEC", "PATHEXT", "APPDATA", "LOCALAPPDATA", "PROGRAMDATA", "PROGRAMFILES",
+        "PROGRAMFILES(X86)", "PROCESSOR_ARCHITECTURE", "XDG_DATA_HOME", "XDG_CONFIG_HOME",
+        "XDG_CACHE_HOME", "SSL_CERT_FILE", "SSL_CERT_DIR", "PYTHONUTF8",
+    }
+    return {k: v for k, v in augmented_env().items() if k.upper() in allowed}
+
+
+def _origin(url: str):
+    parsed = urllib.parse.urlsplit(url)
+    host = parsed.hostname
+    if not host or parsed.username is not None or not (
+        parsed.scheme == "https" or
+        (parsed.scheme == "http" and host in {"localhost", "127.0.0.1", "::1"})
+    ):
+        raise ValueError("Downloads require HTTPS except on loopback")
+    return parsed.scheme, host, parsed.port or (443 if parsed.scheme == "https" else 80)
+
+
+class _SafeRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        cross_origin = _origin(newurl) != _origin(req.full_url)
+        redirected = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if cross_origin and redirected is not None:
+            for name, _ in redirected.header_items():
+                if name.lower() not in {"user-agent", "accept", "range", "if-range"}:
+                    redirected.remove_header(name)
+        return redirected
+
+
 def _urlopen(req, timeout: int = 20):
-    """urlopen wrapper that handles fresh Windows 11 on-demand Root CA updates."""
+    url = req.full_url if isinstance(req, urllib.request.Request) else str(req)
+    _origin(url)
+    opener = urllib.request.build_opener(_SafeRedirect())
     try:
-        return urllib.request.urlopen(req, timeout=timeout)
+        return opener.open(req, timeout=timeout)
     except urllib.error.URLError as exc:
         if not IS_WINDOWS or "CERTIFICATE_VERIFY_FAILED" not in str(exc):
             raise
-        url = req.full_url if isinstance(req, urllib.request.Request) else str(req)
         _warm_windows_root_ca(url)
-        try:
-            ctx = ssl.create_default_context()
-            return urllib.request.urlopen(req, timeout=timeout, context=ctx)
-        except urllib.error.URLError as exc2:
-            if "CERTIFICATE_VERIFY_FAILED" not in str(exc2):
-                raise
-            curl_exe = shutil.which("curl.exe") or shutil.which("curl")
-            if not curl_exe:
-                raise
-            cmd = [curl_exe, "-fsSL", "--max-time", str(max(15, int(timeout)))]
-            if isinstance(req, urllib.request.Request):
-                for k, v in req.header_items():
-                    cmd.extend(["-H", f"{k}: {v}"])
-            cmd.append(url)
-            res = subprocess.run(cmd, capture_output=True, timeout=max(20, int(timeout) + 5))
-            if res.returncode != 0:
-                raise exc2
-            return io.BytesIO(res.stdout)
+        return urllib.request.build_opener(_SafeRedirect()).open(req, timeout=timeout)
 
-DEFAULT_QUANT_PREFS = [
-    "UD-Q4_K_XL",
-    "MXFP4",
-    "Q4_K_M",
-    "IQ4_XS",
-    "Q4_K_S",
-    "Q4_0",
-    "Q5_K_M",
-    "Q6_K",
-]
 
 TIER_LABELS = {
-    "1-Tiny": "Tiny (1B–2B)",
-    "2-Small": "Small (3B–4B)",
-    "3-Medium": "Medium (7B–8B)",
+    "1-Tiny": "Tiny (1B–2.3B)",
+    "2-Small": "Small (3B–4.5B)",
+    "3-Medium": "Medium (7B–8.2B)",
     "4-Mid": "Mid (9B–16B)",
     "5-Large": "Large (20B–35B)",
 }
 
 CUSTOM_MODELS_FILE = Path.home() / ".config" / "opencode" / "custom-models.json"
 
-# Unified local model catalog (all 9 existing model IDs and rel_paths preserved).
-# Every model includes verified Hugging Face GGUF source info for on-demand download.
+# Sizes are HF file bytes / 2**30. Tool flags reflect chat templates, not runtime tests.
+# Omit the flag when template support is unknown.
 BUILTIN_LOCAL_MODELS: list[dict] = [
-    # --- Tier 1: Tiny (1B–2B) ---
+    # --- Tier 1: Tiny (1B–2.3B) ---
     {
         "id": "llama-3.2-1b",
         "label": "Llama-3.2-1B Instruct",
@@ -214,12 +220,13 @@ BUILTIN_LOCAL_MODELS: list[dict] = [
         "reasoning": "Basic",
         "orch": "Basic",
         "review": "Basic",
+        "tools": True,
         "extra_flags": ["--top-p", "0.9", "--repeat-penalty", "1.05"],
         "starter": False,
         "hf_repo": "unsloth/Llama-3.2-1B-Instruct-GGUF",
         "hf_fallback_repos": ["bartowski/Llama-3.2-1B-Instruct-GGUF"],
         "hf_file": "Llama-3.2-1B-Instruct-Q4_K_M.gguf",
-        "size_gib": 0.81,
+        "size_gib": 0.75,
         "vram_hint": "~1.3 GiB",
         "starter_blurb": "Tiny 1B · ultra-fast on CPU laptops · extraction & routing",
     },
@@ -240,12 +247,13 @@ BUILTIN_LOCAL_MODELS: list[dict] = [
         "reasoning": "Basic",
         "orch": "Basic",
         "review": "Basic",
+        "tools": False,
         "extra_flags": ["--top-p", "0.9", "--repeat-penalty", "1.05"],
         "starter": False,
         "hf_repo": "unsloth/LFM2-1.2B-GGUF",
         "hf_fallback_repos": [],
         "hf_file": "LFM2-1.2B-Q4_K_M.gguf",
-        "size_gib": 0.75,
+        "size_gib": 0.68,
         "vram_hint": "~1.2 GiB",
         "starter_blurb": "Compact Liquid AI hybrid · smallest footprint in catalog",
     },
@@ -266,12 +274,13 @@ BUILTIN_LOCAL_MODELS: list[dict] = [
         "reasoning": "Moderate",
         "orch": "Basic",
         "review": "Basic",
+        "tools": True,
         "extra_flags": ["--top-p", "0.95", "--top-k", "20", "--min-p", "0.0"],
         "starter": False,
         "hf_repo": "unsloth/Qwen3-1.7B-GGUF",
         "hf_fallback_repos": ["bartowski/Qwen_Qwen3-1.7B-GGUF"],
         "hf_file": "Qwen3-1.7B-UD-Q4_K_XL.gguf",
-        "size_gib": 1.15,
+        "size_gib": 1.06,
         "vram_hint": "~1.8 GiB",
         "starter_blurb": "Snappy tiny Qwen3 · strong for its size on CPU laptops",
     },
@@ -292,16 +301,17 @@ BUILTIN_LOCAL_MODELS: list[dict] = [
         "reasoning": "Basic",
         "orch": "Basic",
         "review": "Basic",
+        "tools": True,
         "extra_flags": ["--top-p", "0.95", "--min-p", "0.01"],
         "starter": False,
         "hf_repo": "AtomicChat/Aion-1.0-Instruct-2.3B-GGUF",
         "hf_fallback_repos": ["mradermacher/Aion-1.0-Instruct-2.3B-GGUF"],
-        "hf_file": "Aion-1.0-Instruct-2.3B-Q4_K_M.gguf",
-        "size_gib": 1.60,
+        "hf_file": "Aion-1.0-Instruct-2.3B-AD-Q4_K_M.gguf",
+        "size_gib": 1.47,
         "vram_hint": "~2.2 GiB",
         "starter_blurb": "Microsoft Aion-1.0-Instruct (2.3B release) · compact edge model",
     },
-    # --- Tier 2: Small (3B–4B) ---
+    # --- Tier 2: Small (3B–4.5B) ---
     {
         "id": "qwen2.5-coder-3b",
         "label": "Qwen2.5-Coder-3B Q4",
@@ -319,12 +329,13 @@ BUILTIN_LOCAL_MODELS: list[dict] = [
         "reasoning": "Moderate",
         "orch": "Moderate",
         "review": "Moderate",
+        "tools": True,
         "extra_flags": ["--top-p", "0.95", "--min-p", "0.01"],
         "starter": False,
         "hf_repo": "bartowski/Qwen2.5-Coder-3B-Instruct-GGUF",
         "hf_fallback_repos": ["Qwen/Qwen2.5-Coder-3B-Instruct-GGUF"],
         "hf_file": "Qwen2.5-Coder-3B-Instruct-Q4_K_M.gguf",
-        "size_gib": 1.93,
+        "size_gib": 1.80,
         "vram_hint": "~2.9 GiB",
         "starter_blurb": "Compact coder · great balance for CPU-only / 4 GB GPU laptops",
     },
@@ -339,18 +350,19 @@ BUILTIN_LOCAL_MODELS: list[dict] = [
         "parallel_ctx": 32768,
         "params_b": 2.3,
         "active_b": 2.3,
-        "tier": "2-Small",
+        "tier": "1-Tiny",
         "role": "Daily chat, lightweight tasks",
         "speed": "Fast",
         "reasoning": "Moderate",
         "orch": "Moderate",
         "review": "Moderate",
+        "tools": True,
         "extra_flags": ["--top-p", "0.95", "--top-k", "64", "--min-p", "0.0", "--reasoning-budget", "1024"],
         "starter": False,
         "hf_repo": "unsloth/gemma-4-E2B-it-GGUF",
         "hf_fallback_repos": ["bartowski/google_gemma-4-E2B-it-GGUF"],
         "hf_file": "gemma-4-E2B-it-UD-Q4_K_XL.gguf",
-        "size_gib": 3.10,
+        "size_gib": 2.97,
         "vram_hint": "~4.0 GiB",
         "starter_blurb": "Compact Gemma 4 · fast daily driver on small GPUs / CPU",
     },
@@ -371,12 +383,13 @@ BUILTIN_LOCAL_MODELS: list[dict] = [
         "reasoning": "Good",
         "orch": "Moderate",
         "review": "Moderate",
+        "tools": True,
         "extra_flags": ["--top-p", "0.95", "--min-p", "0.01"],
         "starter": False,
         "hf_repo": "unsloth/Phi-4-mini-instruct-GGUF",
         "hf_fallback_repos": ["bartowski/microsoft_Phi-4-mini-instruct-GGUF"],
         "hf_file": "Phi-4-mini-instruct-Q4_K_M.gguf",
-        "size_gib": 2.49,
+        "size_gib": 2.32,
         "vram_hint": "~3.5 GiB",
         "starter_blurb": "Microsoft 3.8B · sharp logic in a tiny 2.5 GiB download",
     },
@@ -397,12 +410,13 @@ BUILTIN_LOCAL_MODELS: list[dict] = [
         "reasoning": "Good",
         "orch": "Good",
         "review": "Moderate",
+        "tools": True,
         "extra_flags": ["--top-p", "0.95", "--top-k", "20", "--min-p", "0.0"],
         "starter": True,
         "hf_repo": "unsloth/Qwen3-4B-GGUF",
         "hf_fallback_repos": ["bartowski/Qwen_Qwen3-4B-GGUF"],
         "hf_file": "Qwen3-4B-UD-Q4_K_XL.gguf",
-        "size_gib": 2.50,
+        "size_gib": 2.37,
         "vram_hint": "~3.6 GiB",
         "starter_blurb": "Top laptop starter · 2.5 GiB · best speed/quality on CPU & 4 GB GPUs",
     },
@@ -423,8 +437,9 @@ BUILTIN_LOCAL_MODELS: list[dict] = [
         "reasoning": "Moderate",
         "orch": "Good",
         "review": "Moderate",
+        "tools": True,
         "extra_flags": ["--top-p", "0.95", "--top-k", "64", "--min-p", "0.0", "--reasoning-budget", "2048"],
-        "starter": True,
+        "starter": False,
         "hf_repo": "unsloth/gemma-4-E4B-it-GGUF",
         "hf_fallback_repos": ["bartowski/google_gemma-4-E4B-it-GGUF"],
         "hf_file": "gemma-4-E4B-it-UD-Q6_K_XL.gguf",
@@ -432,7 +447,7 @@ BUILTIN_LOCAL_MODELS: list[dict] = [
         "vram_hint": "~6.2 GiB VRAM",
         "starter_blurb": "Lightest Gemma · 128K ctx · fastest on laptops / 8 GB GPUs",
     },
-    # --- Tier 3: Medium (7B–8B) ---
+    # --- Tier 3: Medium (7B–8.2B) ---
     {
         "id": "qwen2.5-coder-7b",
         "label": "Qwen2.5-Coder-7B Q4",
@@ -450,12 +465,13 @@ BUILTIN_LOCAL_MODELS: list[dict] = [
         "reasoning": "Good",
         "orch": "Good",
         "review": "Good",
+        "tools": True,
         "extra_flags": ["--top-p", "0.95", "--min-p", "0.01"],
         "starter": False,
         "hf_repo": "bartowski/Qwen2.5-Coder-7B-Instruct-GGUF",
         "hf_fallback_repos": [],
         "hf_file": "Qwen2.5-Coder-7B-Instruct-Q4_K_M.gguf",
-        "size_gib": 4.68,
+        "size_gib": 4.36,
         "vram_hint": "~6.0 GiB",
         "starter_blurb": "Strong 7B coder · sweet spot for 6–8 GB GPUs",
     },
@@ -482,7 +498,7 @@ BUILTIN_LOCAL_MODELS: list[dict] = [
         "hf_repo": "unsloth/DeepSeek-R1-Distill-Qwen-7B-GGUF",
         "hf_fallback_repos": ["bartowski/DeepSeek-R1-Distill-Qwen-7B-GGUF"],
         "hf_file": "DeepSeek-R1-Distill-Qwen-7B-Q4_K_M.gguf",
-        "size_gib": 4.68,
+        "size_gib": 4.36,
         "vram_hint": "~6.0 GiB",
         "starter_blurb": "Compact R1 reasoning distill · strong chain-of-thought",
     },
@@ -503,12 +519,13 @@ BUILTIN_LOCAL_MODELS: list[dict] = [
         "reasoning": "Excellent",
         "orch": "Good",
         "review": "Very Good",
+        "tools": True,
         "extra_flags": ["--top-p", "0.95", "--top-k", "20", "--min-p", "0.0"],
         "starter": False,
         "hf_repo": "unsloth/DeepSeek-R1-0528-Qwen3-8B-GGUF",
         "hf_fallback_repos": ["bartowski/deepseek-ai_DeepSeek-R1-0528-Qwen3-8B-GGUF"],
         "hf_file": "DeepSeek-R1-0528-Qwen3-8B-UD-Q4_K_XL.gguf",
-        "size_gib": 5.03,
+        "size_gib": 4.77,
         "vram_hint": "~6.5 GiB",
         "starter_blurb": "Updated R1-0528 Qwen3 8B · very fast with huge context headroom",
     },
@@ -535,7 +552,7 @@ BUILTIN_LOCAL_MODELS: list[dict] = [
         "hf_repo": "unsloth/DeepSeek-R1-Distill-Llama-8B-GGUF",
         "hf_fallback_repos": ["bartowski/DeepSeek-R1-Distill-Llama-8B-GGUF"],
         "hf_file": "DeepSeek-R1-Distill-Llama-8B-Q4_K_M.gguf",
-        "size_gib": 4.92,
+        "size_gib": 4.58,
         "vram_hint": "~6.4 GiB",
         "starter_blurb": "Llama-3.1 8B R1 distill · fast & roomy for long context",
     },
@@ -556,12 +573,13 @@ BUILTIN_LOCAL_MODELS: list[dict] = [
         "reasoning": "Good",
         "orch": "Good",
         "review": "Good",
+        "tools": True,
         "extra_flags": ["--top-p", "0.9", "--repeat-penalty", "1.05"],
         "starter": False,
         "hf_repo": "bartowski/Meta-Llama-3.1-8B-Instruct-GGUF",
         "hf_fallback_repos": [],
         "hf_file": "Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf",
-        "size_gib": 4.92,
+        "size_gib": 4.58,
         "vram_hint": "~6.4 GiB",
         "starter_blurb": "Reliable 8B workhorse · solid general assistant",
     },
@@ -582,12 +600,13 @@ BUILTIN_LOCAL_MODELS: list[dict] = [
         "reasoning": "Very Good",
         "orch": "Good",
         "review": "Good",
+        "tools": True,
         "extra_flags": ["--top-p", "0.95", "--top-k", "20", "--min-p", "0.0"],
         "starter": False,
         "hf_repo": "unsloth/Qwen3-8B-GGUF",
         "hf_fallback_repos": ["bartowski/Qwen_Qwen3-8B-GGUF"],
         "hf_file": "Qwen3-8B-UD-Q4_K_XL.gguf",
-        "size_gib": 5.03,
+        "size_gib": 4.78,
         "vram_hint": "~6.5 GiB",
         "starter_blurb": "Strong modern 8B · balanced coding & reasoning",
     },
@@ -609,8 +628,9 @@ BUILTIN_LOCAL_MODELS: list[dict] = [
         "reasoning": "Very Good",
         "orch": "Good",
         "review": "Very Good",
+        "tools": True,
         "extra_flags": ["--top-p", "0.95", "--top-k", "20", "--min-p", "0.0", "--repeat-penalty", "1.0"],
-        "starter": True,
+        "starter": False,
         "hf_repo": "unsloth/Qwen3.5-9B-GGUF",
         "hf_fallback_repos": [],
         "hf_file": "Qwen3.5-9B-UD-Q4_K_XL.gguf",
@@ -635,12 +655,13 @@ BUILTIN_LOCAL_MODELS: list[dict] = [
         "reasoning": "Very Good",
         "orch": "Good",
         "review": "Good",
+        "tools": True,
         "extra_flags": ["--top-p", "0.95", "--min-p", "0.01"],
         "starter": False,
         "hf_repo": "ornith-ai/Ornith-1.5-9B-GGUF",
         "hf_fallback_repos": ["ornith-ai/Ornith-1.0-9B-GGUF", "AtomicChat/Ornith-9B-GGUF"],
         "hf_file": "Ornith-1.5-9B-Q4_K_M.gguf",
-        "size_gib": 5.60,
+        "size_gib": 5.38,
         "vram_hint": "~7.2 GiB",
         "starter_blurb": "Ornith 1.5 9B · strong mid-size reasoning & chat",
     },
@@ -661,12 +682,13 @@ BUILTIN_LOCAL_MODELS: list[dict] = [
         "reasoning": "Very Good",
         "orch": "Good",
         "review": "Good",
+        "tools": True,
         "extra_flags": ["--top-p", "0.95", "--min-p", "0.0"],
         "starter": False,
-        "hf_repo": "ggml-org/MiMo-V2.6-Distill-Qwen-9B-GGUF",
-        "hf_fallback_repos": ["bartowski/MiMo-V2.6-Distill-Qwen-9B-GGUF"],
+        "hf_repo": "bartowski/MiMo-V2.6-Distill-Qwen-9B-GGUF",
+        "hf_fallback_repos": [],
         "hf_file": "MiMo-V2.6-Distill-Qwen-9B-Q4_K_M.gguf",
-        "size_gib": 5.60,
+        "size_gib": 5.44,
         "vram_hint": "~7.2 GiB",
         "starter_blurb": "MiMo-V2.6 9B Qwen distill · compact reasoning model",
     },
@@ -687,6 +709,7 @@ BUILTIN_LOCAL_MODELS: list[dict] = [
         "reasoning": "Excellent",
         "orch": "Excellent",
         "review": "Very Good",
+        "tools": True,
         "extra_flags": ["--top-p", "0.95", "--top-k", "64", "--min-p", "0.0", "--reasoning-budget", "2048"],
         "starter": True,
         "hf_repo": "unsloth/gemma-4-12B-it-qat-GGUF",
@@ -719,7 +742,7 @@ BUILTIN_LOCAL_MODELS: list[dict] = [
         "hf_repo": "unsloth/gemma-3-12b-it-GGUF",
         "hf_fallback_repos": ["bartowski/google_gemma-3-12b-it-GGUF"],
         "hf_file": "gemma-3-12b-it-UD-Q4_K_XL.gguf",
-        "size_gib": 7.30,
+        "size_gib": 6.92,
         "vram_hint": "~9.2 GiB",
         "starter_blurb": "Gemma 3 12B instruct · proven solid mid-size model",
     },
@@ -740,12 +763,13 @@ BUILTIN_LOCAL_MODELS: list[dict] = [
         "reasoning": "Good",
         "orch": "Good",
         "review": "Good",
+        "tools": True,
         "extra_flags": ["--top-p", "0.95", "--min-p", "0.01"],
         "starter": False,
         "hf_repo": "bartowski/Mistral-Nemo-Instruct-2407-GGUF",
         "hf_fallback_repos": [],
         "hf_file": "Mistral-Nemo-Instruct-2407-Q4_K_M.gguf",
-        "size_gib": 7.48,
+        "size_gib": 6.96,
         "vram_hint": "~9.3 GiB",
         "starter_blurb": "Mistral Nemo 12B · clean tool-use & long context",
     },
@@ -766,6 +790,7 @@ BUILTIN_LOCAL_MODELS: list[dict] = [
         "reasoning": "Good",
         "orch": "Excellent",
         "review": "Good",
+        "tools": True,
         "extra_flags": ["--top-p", "0.95", "--min-p", "0.01", "--repeat-penalty", "1.0"],
         "starter": False,
         "hf_repo": "unsloth/Ministral-3-14B-Instruct-2512-GGUF",
@@ -792,12 +817,13 @@ BUILTIN_LOCAL_MODELS: list[dict] = [
         "reasoning": "Very Good",
         "orch": "Good",
         "review": "Very Good",
+        "tools": True,
         "extra_flags": ["--top-p", "0.95", "--min-p", "0.01"],
         "starter": False,
         "hf_repo": "bartowski/Qwen2.5-Coder-14B-Instruct-GGUF",
         "hf_fallback_repos": [],
         "hf_file": "Qwen2.5-Coder-14B-Instruct-Q4_K_M.gguf",
-        "size_gib": 8.99,
+        "size_gib": 8.37,
         "vram_hint": "~10.9 GiB",
         "starter_blurb": "Classic 14B coding specialist · great on 12 GB GPUs",
     },
@@ -818,12 +844,13 @@ BUILTIN_LOCAL_MODELS: list[dict] = [
         "reasoning": "Excellent",
         "orch": "Very Good",
         "review": "Very Good",
+        "tools": True,
         "extra_flags": ["--top-p", "0.95", "--top-k", "20", "--min-p", "0.0"],
         "starter": False,
         "hf_repo": "unsloth/Qwen3-14B-GGUF",
         "hf_fallback_repos": ["bartowski/Qwen_Qwen3-14B-GGUF"],
         "hf_file": "Qwen3-14B-UD-Q4_K_XL.gguf",
-        "size_gib": 9.00,
+        "size_gib": 8.53,
         "vram_hint": "~10.9 GiB",
         "starter_blurb": "Strong dense 14B · top fit on 12 GB VRAM GPUs",
     },
@@ -850,7 +877,7 @@ BUILTIN_LOCAL_MODELS: list[dict] = [
         "hf_repo": "unsloth/phi-4-GGUF",
         "hf_fallback_repos": ["bartowski/phi-4-GGUF"],
         "hf_file": "phi-4-Q4_K_M.gguf",
-        "size_gib": 9.05,
+        "size_gib": 8.28,
         "vram_hint": "~11.0 GiB",
         "starter_blurb": "Microsoft Phi-4 14B · strong math & reasoning quality",
     },
@@ -877,7 +904,7 @@ BUILTIN_LOCAL_MODELS: list[dict] = [
         "hf_repo": "unsloth/DeepSeek-R1-Distill-Qwen-14B-GGUF",
         "hf_fallback_repos": ["bartowski/DeepSeek-R1-Distill-Qwen-14B-GGUF"],
         "hf_file": "DeepSeek-R1-Distill-Qwen-14B-Q4_K_M.gguf",
-        "size_gib": 8.99,
+        "size_gib": 8.37,
         "vram_hint": "~10.9 GiB",
         "starter_blurb": "R1 14B reasoning distill · sharp debugging & logic",
     },
@@ -904,7 +931,7 @@ BUILTIN_LOCAL_MODELS: list[dict] = [
         "hf_repo": "bartowski/DeepSeek-Coder-V2-Lite-Instruct-GGUF",
         "hf_fallback_repos": [],
         "hf_file": "DeepSeek-Coder-V2-Lite-Instruct-Q4_K_M.gguf",
-        "size_gib": 10.36,
+        "size_gib": 9.65,
         "vram_hint": "~12.0 GiB",
         "starter_blurb": "MoE 16B (2.4B active) · very fast decode when loaded",
     },
@@ -926,13 +953,14 @@ BUILTIN_LOCAL_MODELS: list[dict] = [
         "reasoning": "Excellent",
         "orch": "Very Good",
         "review": "Very Good",
+        "tools": True,
         "extra_flags": ["--top-p", "1.0", "--min-p", "0.0"],
         "starter": False,
-        "hf_repo": "unsloth/gpt-oss-20b-GGUF",
+        "hf_repo": "ggml-org/gpt-oss-20b-GGUF",
         "hf_fallback_repos": ["bartowski/openai_gpt-oss-20b-GGUF"],
         "hf_file": "gpt-oss-20b-MXFP4.gguf",
         "quant_prefs": ["MXFP4", "Q4_K_M", "UD-Q4_K_XL"],
-        "size_gib": 11.60,
+        "size_gib": 11.28,
         "vram_hint": "~13.5 GiB",
         "starter_blurb": "OpenAI open-weight 21B MoE (3.6B active) · native MXFP4",
     },
@@ -958,7 +986,7 @@ BUILTIN_LOCAL_MODELS: list[dict] = [
         "hf_repo": "bartowski/Codestral-22B-v0.1-GGUF",
         "hf_fallback_repos": [],
         "hf_file": "Codestral-22B-v0.1-Q4_K_M.gguf",
-        "size_gib": 13.30,
+        "size_gib": 12.42,
         "vram_hint": "~15.5 GiB",
         "starter_blurb": "Mistral Codestral 22B · strong multi-language coding",
     },
@@ -979,6 +1007,7 @@ BUILTIN_LOCAL_MODELS: list[dict] = [
         "reasoning": "Very Good",
         "orch": "Good",
         "review": "Excellent",
+        "tools": True,
         "extra_flags": ["--top-p", "0.95", "--min-p", "0.01", "--repeat-penalty", "1.0"],
         "starter": False,
         "hf_repo": "unsloth/Devstral-Small-2-24B-Instruct-2512-GGUF",
@@ -1006,12 +1035,13 @@ BUILTIN_LOCAL_MODELS: list[dict] = [
         "reasoning": "Very Good",
         "orch": "Very Good",
         "review": "Very Good",
+        "tools": False,
         "extra_flags": ["--top-p", "0.95", "--min-p", "0.01"],
         "starter": False,
         "hf_repo": "bartowski/mistralai_Mistral-Small-3.1-24B-Instruct-2503-GGUF",
         "hf_fallback_repos": [],
         "hf_file": "mistralai_Mistral-Small-3.1-24B-Instruct-2503-Q4_K_M.gguf",
-        "size_gib": 14.34,
+        "size_gib": 13.35,
         "vram_hint": "~16.5 GiB",
         "starter_blurb": "Dense 24B workhorse · best on 16–24 GB GPUs",
     },
@@ -1032,12 +1062,13 @@ BUILTIN_LOCAL_MODELS: list[dict] = [
         "reasoning": "Excellent",
         "orch": "Excellent",
         "review": "Very Good",
+        "tools": True,
         "extra_flags": ["--top-p", "0.95", "--top-k", "64", "--min-p", "0.0", "--reasoning-budget", "2048"],
-        "starter": False,
+        "starter": True,
         "hf_repo": "unsloth/gemma-4-26B-A4B-it-qat-GGUF",
         "hf_fallback_repos": ["unsloth/gemma-4-26B-A4B-it-GGUF"],
         "hf_file": "gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf",
-        "size_gib": 15.80,
+        "size_gib": 13.27,
         "vram_hint": "~18 GiB (or GPU+RAM)",
         "starter_blurb": "Gemma 4 MoE (4B active) · very fast per-token decode",
     },
@@ -1058,12 +1089,13 @@ BUILTIN_LOCAL_MODELS: list[dict] = [
         "reasoning": "Excellent",
         "orch": "Very Good",
         "review": "Very Good",
+        "tools": True,
         "extra_flags": ["--top-p", "0.95", "--min-p", "0.0"],
         "starter": False,
         "hf_repo": "unsloth/Inkling-2-Mini-GGUF",
         "hf_fallback_repos": ["ggml-org/Inkling-2-Mini-GGUF"],
         "hf_file": "Inkling-2-Mini-UD-Q4_K_XL.gguf",
-        "size_gib": 15.50,
+        "size_gib": 16.42,
         "vram_hint": "~18 GiB (or GPU+RAM)",
         "starter_blurb": "26B MoE (5B active) · strong reasoning & fast generation",
     },
@@ -1084,6 +1116,7 @@ BUILTIN_LOCAL_MODELS: list[dict] = [
         "reasoning": "Very Good",
         "orch": "Good",
         "review": "Very Good",
+        "tools": True,
         "extra_flags": ["--top-p", "0.95", "--top-k", "20", "--min-p", "0.0", "--repeat-penalty", "1.0"],
         "starter": False,
         "hf_repo": "unsloth/Qwen3.8-27B-GGUF",
@@ -1111,6 +1144,7 @@ BUILTIN_LOCAL_MODELS: list[dict] = [
         "reasoning": "Excellent",
         "orch": "Very Good",
         "review": "Excellent",
+        "tools": True,
         "extra_flags": ["--top-p", "0.95", "--top-k", "20", "--min-p", "0.0", "--repeat-penalty", "1.0"],
         "starter": False,
         "hf_repo": "unsloth/Qwen3.8-27B-GGUF",
@@ -1138,12 +1172,13 @@ BUILTIN_LOCAL_MODELS: list[dict] = [
         "reasoning": "Excellent",
         "orch": "Very Good",
         "review": "Excellent",
+        "tools": True,
         "extra_flags": ["--top-p", "0.95", "--top-k", "20", "--min-p", "0.0"],
         "starter": False,
         "hf_repo": "unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF",
         "hf_fallback_repos": [],
         "hf_file": "Qwen3-Coder-30B-A3B-Instruct-UD-Q4_K_XL.gguf",
-        "size_gib": 17.70,
+        "size_gib": 16.45,
         "vram_hint": "~20 GiB (or GPU+RAM)",
         "starter_blurb": "30B coding MoE (3.3B active) · flagship local coder",
     },
@@ -1164,6 +1199,7 @@ BUILTIN_LOCAL_MODELS: list[dict] = [
         "reasoning": "Excellent",
         "orch": "Very Good",
         "review": "Excellent",
+        "tools": True,
         "extra_flags": ["--reasoning-effort", "high"],
         "starter": False,
         "hf_repo": "meta-models/Muse-Glimmer-1.5-30B-GGUF",
@@ -1190,12 +1226,13 @@ BUILTIN_LOCAL_MODELS: list[dict] = [
         "reasoning": "Excellent",
         "orch": "Excellent",
         "review": "Excellent",
+        "tools": True,
         "extra_flags": ["--top-p", "0.95", "--top-k", "64", "--min-p", "0.0", "--reasoning-budget", "2048"],
         "starter": False,
         "hf_repo": "unsloth/gemma-4-31B-it-GGUF",
         "hf_fallback_repos": ["bartowski/google_gemma-4-31B-it-GGUF"],
         "hf_file": "gemma-4-31B-it-UD-Q4_K_XL.gguf",
-        "size_gib": 18.60,
+        "size_gib": 17.53,
         "vram_hint": "~21 GiB (or GPU+RAM)",
         "starter_blurb": "Gemma 4 31B dense · max quality for 24 GB+ GPUs",
     },
@@ -1222,7 +1259,7 @@ BUILTIN_LOCAL_MODELS: list[dict] = [
         "hf_repo": "unsloth/DeepSeek-R1-Distill-Qwen-32B-GGUF",
         "hf_fallback_repos": ["bartowski/DeepSeek-R1-Distill-Qwen-32B-GGUF"],
         "hf_file": "DeepSeek-R1-Distill-Qwen-32B-Q4_K_M.gguf",
-        "size_gib": 19.85,
+        "size_gib": 18.49,
         "vram_hint": "~22 GiB (or GPU+RAM)",
         "starter_blurb": "Heavyweight 32B R1 distill · hybrid GPU+RAM for tough reasoning",
     },
@@ -1230,7 +1267,7 @@ BUILTIN_LOCAL_MODELS: list[dict] = [
         "id": "qwen4-35b",
         "label": "Qwen4-35B-A3B Q4_K_M",
         "kind": "launcher",
-        "rel_path": "Qwen4-35B-A3B-UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL.gguf",
+        "rel_path": "Qwen4-35B-A3B-Q4_K_M/Qwen4-35B-A3B-Q4_K_M.gguf",
         "single_launcher": "~/.local/bin/qwen-server",
         "parallel_launcher": "~/.local/bin/qwen-parallel",
         "single_ctx": 65536,
@@ -1243,13 +1280,14 @@ BUILTIN_LOCAL_MODELS: list[dict] = [
         "reasoning": "Excellent",
         "orch": "Excellent",
         "review": "Very Good",
+        "tools": True,
         "extra_flags": [],
         "starter": False,
-        "hf_repo": "unsloth/Qwen4-35B-A3B-GGUF",
-        "hf_fallback_repos": ["ggml-org/Qwen4-35B-A3B-GGUF", "bartowski/Qwen4-35B-A3B-GGUF"],
-        "hf_file": "Qwen4-35B-A3B-UD-Q4_K_XL.gguf",
-        "size_gib": 19.80,
-        "vram_hint": "~10.3–21 GiB",
+        "hf_repo": "bartowski/Qwen4-35B-A3B-GGUF",
+        "hf_fallback_repos": [],
+        "hf_file": "Qwen4-35B-A3B-Q4_K_M.gguf",
+        "size_gib": 34.75,
+        "vram_hint": "~37 GiB (or GPU+RAM)",
         "starter_blurb": "Qwen4 35B MoE (3B active) · Harness default workstation model",
     },
 ]
@@ -1257,48 +1295,77 @@ BUILTIN_LOCAL_MODELS: list[dict] = [
 LOCAL_MODELS: list[dict] = []
 
 
+def _relative_gguf(value: object) -> bool:
+    if not isinstance(value, str) or not value.lower().endswith(".gguf"):
+        return False
+    return not PureWindowsPath(value).anchor and all(
+        part and not part.endswith((" ", ".")) and ":" not in part
+        and not re.fullmatch(r"(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³]|conin\$|conout\$) *(?:\..*)?", part, re.I)
+        and part.isprintable()
+        for part in re.split(r"[\\/]", value)
+    )
+
+
+def _valid_repo(repo: str) -> bool:
+    return isinstance(repo, str) and bool(re.fullmatch(r"[\w-][\w.-]*/[\w-][\w.-]*", repo))
+
+
 def _normalize_custom_model(entry: object) -> Optional[dict]:
-    """Validate and normalize a user-defined custom model entry from custom-models.json."""
+    """Validate JSON types before using custom data in prompts, paths or commands."""
     if not isinstance(entry, dict):
         return None
-    mid = str(entry.get("id") or "").strip()
-    label = str(entry.get("label") or "").strip()
-    rel_path = str(entry.get("rel_path") or "").strip()
-    if not mid or not label or not rel_path:
+    strings = ("id", "label", "name", "kind", "rel_path", "tier", "role", "speed",
+               "reasoning", "orch", "review", "hf_repo", "repo", "hf_file", "filename",
+               "vram_hint", "starter_blurb")
+    for key in strings:
+        if key in entry and (not isinstance(entry[key], str) or not entry[key].isprintable()):
+            return None
+    for key in ("single_launcher", "parallel_launcher"):
+        value = entry.get(key)
+        if value is not None and (not isinstance(value, str) or not value.isprintable()):
+            return None
+    for key in ("extra_flags", "hf_fallback_repos", "quant_prefs"):
+        values = entry.get(key, [])
+        if not isinstance(values, list) or not all(isinstance(v, str) and v.isprintable() for v in values):
+            return None
+    for key in ("tools", "starter"):
+        if key in entry and type(entry[key]) is not bool:
+            return None
+    for key in ("single_ctx", "parallel_ctx"):
+        if key in entry and (type(entry[key]) is not int or not 0 < entry[key] <= 2**31 - 1):
+            return None
+    for key in ("params_b", "active_b", "size_gib"):
+        value = entry.get(key, 1)
+        if type(value) not in (int, float) or not 0 <= value <= 1_000_000 or (not value and key != "size_gib"):
+            return None
+
+    mid = entry.get("id", "").strip()
+    label = entry.get("label", entry.get("name", "")).strip()
+    rel = entry.get("rel_path", "").replace("\\", "/")
+    repo = entry.get("hf_repo", entry.get("repo", "")).strip()
+    filename = entry.get("hf_file", entry.get("filename", "")).strip()
+    if not mid or not label or not _relative_gguf(rel):
         return None
-    params_b = float(entry.get("params_b") or 8.0)
-    active_b = float(entry.get("active_b") or params_b)
-    tier = str(entry.get("tier") or "5-Large")
-    if tier not in TIER_LABELS:
-        tier = "5-Large"
+    if entry.get("tier", "5-Large") not in TIER_LABELS or entry.get("kind", "gguf") not in ("launcher", "gguf"):
+        return None
+    if bool(repo) != bool(filename) or (repo and (not _valid_repo(repo) or not _relative_gguf(filename))):
+        return None
+    if not all(_valid_repo(r) for r in entry.get("hf_fallback_repos", [])):
+        return None
+    params = entry.get("params_b", 8.0)
     return {
-        "id": mid,
-        "label": label,
-        "kind": str(entry.get("kind") or "gguf"),
-        "rel_path": rel_path,
-        "single_launcher": entry.get("single_launcher"),
-        "parallel_launcher": entry.get("parallel_launcher"),
-        "single_ctx": int(entry.get("single_ctx") or 65536),
-        "parallel_ctx": int(entry.get("parallel_ctx") or 32768),
-        "params_b": params_b,
-        "active_b": active_b,
-        "tier": tier,
-        "role": str(entry.get("role") or "Custom user model"),
-        "speed": str(entry.get("speed") or "Fast"),
-        "reasoning": str(entry.get("reasoning") or "Very Good"),
-        "orch": str(entry.get("orch") or "Very Good"),
-        "review": str(entry.get("review") or "Very Good"),
-        "tools": bool(entry.get("tools", True)),
-        "extra_flags": list(entry.get("extra_flags") or []),
-        "starter": bool(entry.get("starter", False)),
-        "hf_repo": str(entry.get("hf_repo") or "").strip(),
-        "hf_fallback_repos": list(entry.get("hf_fallback_repos") or []),
-        "hf_file": str(entry.get("hf_file") or "").strip(),
-        "quant_prefs": list(entry.get("quant_prefs") or []),
-        "size_gib": float(entry.get("size_gib") or 0.0),
-        "vram_hint": str(entry.get("vram_hint") or ""),
-        "starter_blurb": str(entry.get("starter_blurb") or "Custom user model"),
-        "custom": True,
+        "id": mid, "label": label, "kind": entry.get("kind", "gguf"), "rel_path": rel,
+        "single_launcher": entry.get("single_launcher"), "parallel_launcher": entry.get("parallel_launcher"),
+        "single_ctx": entry.get("single_ctx", 65536), "parallel_ctx": entry.get("parallel_ctx", 32768),
+        "params_b": params, "active_b": entry.get("active_b", params),
+        "tier": entry.get("tier", "5-Large"), "role": entry.get("role", "Custom user model"),
+        "speed": entry.get("speed", "Fast"), "reasoning": entry.get("reasoning", "Very Good"),
+        "orch": entry.get("orch", "Very Good"), "review": entry.get("review", "Very Good"),
+        "tools": entry.get("tools"), "extra_flags": entry.get("extra_flags", []),
+        "starter": entry.get("starter", False), "hf_repo": repo, "hf_file": filename,
+        "hf_fallback_repos": entry.get("hf_fallback_repos", []), "quant_prefs": entry.get("quant_prefs", []),
+        "size_gib": entry.get("size_gib", 0.0), "vram_hint": entry.get("vram_hint", ""),
+        "starter_blurb": entry.get("starter_blurb", "Custom user model"), "custom": True,
     }
 
 
@@ -1308,19 +1375,23 @@ def load_custom_models(path: Optional[Path] = None) -> list[dict]:
     if not target.is_file():
         return []
     try:
-        raw = json.loads(target.read_text(encoding="utf-8", errors="replace"))
-    except (OSError, json.JSONDecodeError):
+        raw = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError) as exc:
+        print(f"WARNING: Ignoring {target} (left unchanged): {exc}", file=sys.stderr)
         return []
     items = raw.get("models") if isinstance(raw, dict) else raw
     if not isinstance(items, list):
+        print(f"WARNING: Expected a model list in {target} (left unchanged)", file=sys.stderr)
         return []
     out: list[dict] = []
     seen: set[str] = set()
-    for item in items:
+    for index, item in enumerate(items, 1):
         norm = _normalize_custom_model(item)
         if norm is not None and norm["id"] not in seen:
             seen.add(norm["id"])
             out.append(norm)
+        else:
+            print(f"WARNING: Skipping invalid or duplicate model #{index} in {target}", file=sys.stderr)
     return out
 
 
@@ -1421,6 +1492,10 @@ def divider(width: int) -> None:
 _TERM_THEME_APPLIED = False
 
 
+def _interactive_stdin() -> bool:
+    return bool(sys.stdin and not sys.stdin.closed and sys.stdin.isatty())
+
+
 def apply_terminal_theme() -> None:
     """Set Harness midnight-alpine terminal colors (OSC 10/11/12) on interactive TTYs."""
     global _TERM_THEME_APPLIED
@@ -1428,7 +1503,7 @@ def apply_terminal_theme() -> None:
         return
     if os.environ.get("HARNESS_NO_TERM_THEME", "").strip().lower() in ("1", "true", "yes"):
         return
-    if not (sys.stdin.isatty() and sys.stdout.isatty() and _supports_color()):
+    if not (_interactive_stdin() and sys.stdout.isatty() and _supports_color()):
         return
     try:
         sys.stdout.write("\033]11;#0A091A\007\033]10;#F2F5FF\007\033]12;#5CECC0\007")
@@ -1455,14 +1530,14 @@ def clear_screen() -> None:
     if not sys.stdout.isatty():
         return
     if IS_WINDOWS:
-        os.system("cls")
+        subprocess.call(["cmd", "/d", "/c", "cls"], env=_setup_env())
     else:
         sys.stdout.write("\033[2J\033[3J\033[H")
         sys.stdout.flush()
 
 
 def show_launch_splash(require_tty: bool = True):
-    if require_tty and not (sys.stdin.isatty() and sys.stdout.isatty()):
+    if require_tty and not (_interactive_stdin() and sys.stdout.isatty()):
         return None
     try:
         import harness_splash
@@ -1504,16 +1579,18 @@ def field(label: str, value) -> None:
 
 
 def read_prompt(label: str) -> str:
+    if not sys.stdin or sys.stdin.closed:
+        raise EOFError
     marker = "›" if _unicode() else ">"
     spacing = "\n  " if label.startswith("\n") else "  "
     return input(spacing + rgb(marker, *MINT, bold=True) + " " + rgb(display(label).strip(), *SNOW) + " ")
 
 
 def pause_enter() -> None:
-    if sys.stdout.isatty() and sys.stdin.isatty():
+    if sys.stdout.isatty() and _interactive_stdin():
         try:
             read_prompt("Press Enter to continue...")
-        except EOFError:
+        except (EOFError, OSError, ValueError):
             pass
 
 
@@ -1808,9 +1885,17 @@ def is_model_downloadable(model: dict) -> bool:
 
 def model_file_path(model: dict, models_dir: Path) -> Optional[Path]:
     rel = model.get("rel_path")
-    if not rel:
+    if not _relative_gguf(rel):
         return None
-    return Path(models_dir) / Path(rel)
+    try:
+        root = Path(models_dir).resolve()
+        dest = root / rel.replace("\\", "/")
+        resolved = dest.resolve()
+        if dest.is_symlink() or resolved == root or not resolved.is_relative_to(root):
+            return None
+        return resolved
+    except (OSError, RuntimeError, ValueError):
+        return None
 
 
 def launcher_path(raw: Optional[str]) -> Optional[Path]:
@@ -1834,16 +1919,20 @@ def has_launcher_installed(model: dict) -> bool:
     )
 
 
+def _valid_local_gguf(path: Optional[Path]) -> bool:
+    try:
+        if not path or not path.is_file() or path.stat().st_size <= MIN_VALID_GGUF_BYTES:
+            return False
+        with open(path, "rb", opener=_nofollow) as src:
+            return src.read(4) == b"GGUF"
+    except OSError:
+        return False
+
+
 def is_model_installed(model: dict, models_dir: Path) -> bool:
     if model.get("single_launcher") and model.get("parallel_launcher") and has_launcher_installed(model):
         return True
-    p = model_file_path(model, models_dir)
-    if p is not None:
-        try:
-            return p.is_file() and p.stat().st_size > MIN_VALID_GGUF_BYTES
-        except OSError:
-            return False
-    return False
+    return _valid_local_gguf(model_file_path(model, models_dir))
 
 
 def get_installed_models(models_dir: Path) -> list[dict]:
@@ -1853,12 +1942,8 @@ def get_installed_models(models_dir: Path) -> list[dict]:
 def resolve_model_gguf_for_bench(model: dict, models_dir: Path) -> Optional[Path]:
     """Return a valid GGUF path for benchmarking, including from local launcher scripts."""
     direct = model_file_path(model, models_dir)
-    if direct is not None:
-        try:
-            if direct.is_file() and direct.stat().st_size > MIN_VALID_GGUF_BYTES:
-                return direct
-        except OSError:
-            pass
+    if _valid_local_gguf(direct):
+        return direct
 
     for key in ("single_launcher", "parallel_launcher"):
         lpath = launcher_path(model.get(key))
@@ -1921,18 +2006,66 @@ def model_supports_tools(model: dict, models_dir: Optional[Path] = None) -> bool
         gguf = resolve_model_gguf_for_bench(model, models_dir)
         if gguf is not None:
             detected = gguf_chat_template_supports_tools(gguf)
-            if detected is False:
-                return False
-    return bool(model.get("tools", True))
+            if detected is not None:
+                return detected
+    return model.get("tools") is True
 
 
 def get_hf_url(model: dict, repo: Optional[str] = None, filename: Optional[str] = None) -> Optional[str]:
     use_repo = repo or model.get("hf_repo")
     use_file = filename or model.get("hf_file")
-    if not use_repo or not use_file:
+    if not use_repo or not _valid_repo(use_repo) or not _main_gguf(use_file):
         return None
     encoded_file = urllib.parse.quote(str(use_file), safe="/")
     return f"https://huggingface.co/{use_repo}/resolve/main/{encoded_file}"
+
+
+def _main_gguf(filename: str) -> bool:
+    return (_relative_gguf(filename) and "\\" not in filename and not re.search(
+        r"draft|mmproj|imatrix|projector|(?:^|[-_./])(?:mtp|aux|auxiliary|vocab|tokenizer)(?:[-_./]|$)|-\d+-of-\d+\.gguf$",
+        filename, re.I,
+    ))
+
+
+def _hf_open(url: str, token: str, headers: dict, timeout: int):
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, **headers})
+    try:
+        return _urlopen(req, timeout=timeout)
+    except urllib.error.HTTPError as exc:
+        if (exc.code not in (401, 403) or not token or exc.geturl() != url
+                or _origin(url) != ("https", "huggingface.co", 443)):
+            raise
+        exc.close()
+    req.add_unredirected_header("Authorization", f"Bearer {token}")
+    return _urlopen(req, timeout=timeout)
+
+
+def _hf_metadata(repo: str, filename: str, token: str) -> tuple[int, str]:
+    if not _valid_repo(repo) or not _main_gguf(filename):
+        raise ValueError("Expected a single main GGUF filename and owner/repository")
+    folder = filename.rpartition("/")[0]
+    url = f"https://huggingface.co/api/models/{repo}/tree/main"
+    if folder:
+        url += "/" + urllib.parse.quote(folder)
+    with _hf_open(url, token, {"Accept": "application/json"}, 15) as resp:
+        entries = json.loads(resp.read(8 * 1024**2))
+    if not isinstance(entries, list):
+        raise ValueError("Invalid Hugging Face directory listing")
+    for entry in entries:
+        if not isinstance(entry, dict) or entry.get("type") != "file" or entry.get("path") != filename:
+            continue
+        lfs = entry.get("lfs") or {}
+        if not isinstance(lfs, dict):
+            raise ValueError("Invalid LFS metadata")
+        size = lfs.get("size", entry.get("size"))
+        if (type(size) is not int or size != entry.get("size", size)
+                or not 256 * 1024**2 <= size <= 128 * 1024**3):
+            raise ValueError("Missing or unsafe main model size (allowed 256 MiB to 128 GiB)")
+        digest = lfs.get("sha256") or lfs.get("oid") or ""
+        if not isinstance(digest, str) or (digest and not re.fullmatch(r"(?:sha256:)?[0-9a-fA-F]{64}", digest)):
+            raise ValueError("Invalid LFS SHA256")
+        return size, digest.removeprefix("sha256:").lower()
+    raise ValueError(f"Exact file missing from {repo}: {filename}")
 
 
 def _pick_hf_gguf_from_repo(
@@ -1941,61 +2074,15 @@ def _pick_hf_gguf_from_repo(
     quant_prefs: list[str],
     hf_token: str = "",
 ) -> Optional[tuple[str, str, str]]:
-    """Query Hugging Face tree API and pick the best matching GGUF file in repo."""
-    api_url = f"https://huggingface.co/api/models/{repo}/tree/main"
-    headers = {"User-Agent": USER_AGENT, "Accept": "application/json"}
-    if hf_token:
-        headers["Authorization"] = f"Bearer {hf_token}"
+    """Only accept the explicitly named complete model."""
+    url = get_hf_url({}, repo, preferred_file)
+    if not url:
+        return None
     try:
-        req = urllib.request.Request(api_url, headers=headers)
-        with _urlopen(req, timeout=15) as resp:
-            entries = json.loads(resp.read().decode("utf-8", errors="replace"))
-    except Exception:
+        _hf_metadata(repo, preferred_file, hf_token)
+    except (OSError, ValueError, http.client.HTTPException):
         return None
-
-    if not isinstance(entries, list):
-        return None
-
-    ggufs: list[str] = []
-    split_ggufs: list[str] = []
-    for entry in entries:
-        if not isinstance(entry, dict) or entry.get("type") != "file":
-            continue
-        path = str(entry.get("path") or "")
-        low = path.lower()
-        if not low.endswith(".gguf"):
-            continue
-        if "mmproj" in low or "imatrix" in low:
-            continue
-        if re.search(r"-\d{5}-of-\d{5}\.gguf$", low):
-            split_ggufs.append(path)
-        else:
-            ggufs.append(path)
-
-    pool = ggufs if ggufs else split_ggufs
-    if not pool:
-        return None
-
-    # Exact case-insensitive filename match first.
-    if preferred_file:
-        pref_low = preferred_file.lower()
-        for fname in pool:
-            if fname.lower() == pref_low or Path(fname).name.lower() == Path(pref_low).name:
-                return (repo, fname, get_hf_url({}, repo=repo, filename=fname) or "")
-
-    # Otherwise match quant preference tokens in order.
-    prefs = quant_prefs or DEFAULT_QUANT_PREFS
-    for tok in prefs:
-        tok_low = tok.lower()
-        matches = [f for f in pool if tok_low in f.lower()]
-        if matches:
-            chosen = sorted(matches, key=len)[0]
-            return (repo, chosen, get_hf_url({}, repo=repo, filename=chosen) or "")
-
-    # Final fallback: smallest-name q4 file or first available GGUF.
-    q4_matches = [f for f in pool if "q4" in f.lower() or "mxfp4" in f.lower()]
-    chosen = sorted(q4_matches if q4_matches else pool, key=len)[0]
-    return (repo, chosen, get_hf_url({}, repo=repo, filename=chosen) or "")
+    return repo, preferred_file, url
 
 
 def resolve_hf_source(
@@ -2003,27 +2090,13 @@ def resolve_hf_source(
     hf_token: str = "",
     skip_direct: bool = False,
 ) -> Optional[tuple[str, str, str]]:
-    """Return (repo, filename, download_url) for a model, using HF tree API fallback."""
-    primary_repo = model.get("hf_repo")
-    preferred_file = model.get("hf_file")
-    if not skip_direct and primary_repo and preferred_file:
-        url = get_hf_url(model, repo=primary_repo, filename=preferred_file)
-        if url:
-            return (str(primary_repo), str(preferred_file), url)
-
-    repos: list[str] = []
-    if primary_repo:
-        repos.append(str(primary_repo))
-    for alt in model.get("hf_fallback_repos") or []:
-        if alt and str(alt) not in repos:
-            repos.append(str(alt))
-
-    quant_prefs = list(model.get("quant_prefs") or DEFAULT_QUANT_PREFS)
-    for repo in repos:
-        hit = _pick_hf_gguf_from_repo(repo, preferred_file, quant_prefs, hf_token=hf_token)
-        if hit is not None:
-            return hit
-    return None
+    repo, filename = model.get("hf_repo"), model.get("hf_file")
+    url = get_hf_url(model)
+    if not url:
+        return None
+    if skip_direct:
+        return _pick_hf_gguf_from_repo(repo, filename, [], hf_token)
+    return repo, filename, url
 
 
 def _is_executable_file(path: Path) -> bool:
@@ -2296,144 +2369,55 @@ def configure_windows_console(workspace: Path) -> None:
         pass
 
 
-def _run_install_cmd(cmd: list[str], label: str) -> bool:
-    section(f"Installing {label}")
-    try:
-        rc = subprocess.call(cmd, env=augmented_env())
-    except OSError as exc:
-        notice(f"ERROR: Could not run installer for {label}: {exc}", file=sys.stderr)
-        return False
-    except KeyboardInterrupt:
-        print(f"\nCancelled {label} installation.")
-        return False
-    if rc != 0:
-        notice(f"ERROR: {label} installer exited with code {rc}.", file=sys.stderr)
-        return False
-    return True
-
-
-def _install_opencode_windows() -> bool:
-    machine = platform.machine().lower()
-    arch_tokens = ("arm64", "aarch64") if "arm" in machine or "aarch64" in machine else ("x64", "amd64", "x86_64")
-    api_url = "https://api.github.com/repos/anomalyco/opencode/releases/latest"
-    section("Installing OpenCode v2 (AI coding engine)")
-    try:
-        req = urllib.request.Request(api_url, headers={"User-Agent": USER_AGENT, "Accept": "application/vnd.github+json"})
-        with _urlopen(req, timeout=20) as resp:
-            release = json.loads(resp.read().decode("utf-8"))
-        assets = release.get("assets", []) if isinstance(release, dict) else []
-        chosen = None
-        for asset in assets:
-            if not isinstance(asset, dict):
-                continue
-            name = str(asset.get("name", "")).lower()
-            if "windows" not in name or not name.endswith(".zip") or "desktop" in name:
-                continue
-            if any(tok in name for tok in arch_tokens):
-                chosen = asset
-                break
-        if chosen and chosen.get("browser_download_url"):
-            dl_url = str(chosen["browser_download_url"])
-            print(f"Downloading {chosen.get('name')}...")
-            dest_dir = Path.home() / ".opencode" / "bin"
-            dest_dir.mkdir(parents=True, exist_ok=True)
-            with tempfile.TemporaryDirectory(prefix="harness-opencode-") as tmpdir:
-                zip_path = Path(tmpdir) / "opencode.zip"
-                dl_req = urllib.request.Request(dl_url, headers={"User-Agent": USER_AGENT})
-                with _urlopen(dl_req, timeout=120) as dl_resp, open(zip_path, "wb") as out:
-                    shutil.copyfileobj(dl_resp, out)
-                with zipfile.ZipFile(zip_path, "r") as zf:
-                    exe_member = None
-                    for member in zf.namelist():
-                        if Path(member).name.lower() == "opencode.exe":
-                            exe_member = member
-                            break
-                    if not exe_member:
-                        raise RuntimeError("opencode.exe not found inside downloaded archive")
-                    out_exe = dest_dir / "opencode.exe"
-                    with zf.open(exe_member) as src, open(out_exe, "wb") as dst:
-                        shutil.copyfileobj(src, dst)
-            print(f"Installed OpenCode to {dest_dir / 'opencode.exe'}")
-            return True
-    except Exception as exc:
-        notice(f"NOTE: Direct download failed ({exc}). Trying npm installer instead...", file=sys.stderr)
-
-    npm_bin = shutil.which("npm", path=augmented_env().get("PATH", ""))
-    if npm_bin:
-        return _run_install_cmd([npm_bin, "install", "-g", "@opencode/cli"], "OpenCode v2 (AI coding engine via npm)")
-
-    notice(
-        "ERROR: Could not automatically install OpenCode on Windows.\n"
-        "Please install it manually from https://github.com/anomalyco/opencode/releases\n"
-        "or install Node.js and run: npm install -g @opencode/cli",
-        file=sys.stderr,
-    )
-    return False
-
-
 def install_opencode() -> bool:
+    arch = "arm64" if platform.machine().lower() in ("arm64", "aarch64") else "x64"
     if IS_WINDOWS:
-        return _install_opencode_windows()
-    if not shutil.which("curl"):
-        notice("ERROR: 'curl' is required to install OpenCode. Install curl and retry.", file=sys.stderr)
-        return False
-    ok = _run_install_cmd(["bash", "-c", "curl -fsSL https://opencode.ai/v2/install | bash"], "OpenCode v2 (AI coding engine)")
-    return ok and find_opencode() is not None
+        asset = f"opencode-windows-{arch}.zip"
+    elif IS_MACOS:
+        asset = f"opencode-darwin-{arch}.zip"
+    else:
+        musl = "-musl" if list(Path("/lib").glob("ld-musl-*.so.*")) else ""
+        asset = f"opencode-linux-{arch}{musl}.tar.gz"
+    return _install_github_release_binary(
+        "anomalyco/opencode", "opencode", lambda n: n == asset, "OpenCode v2",
+        tag="v2.7.0", directory=Path.home() / ".opencode" / "bin",
+    ) and find_opencode() is not None
 
 
 def install_llama_cpp() -> bool:
-    if IS_WINDOWS:
-        ok = _run_install_cmd(
-            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", "irm https://llama.app/install.ps1 | iex"],
-            "llama.cpp (runs local AI models)",
-        )
-        return ok and find_llama_runtime() is not None
-    if not shutil.which("curl"):
-        notice("ERROR: 'curl' is required to install llama.cpp. Install curl and retry.", file=sys.stderr)
+    section("Installing llama.cpp (runs local AI models)")
+    script = "install.ps1" if IS_WINDOWS else "install.sh"
+    expected = (
+        "33ad03992b251c6c723186902ff451dc5e2650d029696ad9e0f4186c5e2c67b9" if IS_WINDOWS else
+        "9ff1a7b3e834974ac23800158ef8d0c7742dac84eaa3c7e111fe11c7df10335e"
+    )
+    try:
+        with _urlopen(f"https://llama.app/{script}") as resp:
+            data = resp.read(1024 * 1024)
+        if hashlib.sha256(data).hexdigest() != expected:
+            raise ValueError("llama.app installer changed. Update Harness before retrying.")
+        with tempfile.TemporaryDirectory(prefix="harness-llama-") as tmp:
+            path = Path(tmp) / script
+            path.write_bytes(data)
+            cmd = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File"] if IS_WINDOWS else ["sh"]
+            env = _setup_env()
+            env["LLAMA_VERSION"] = "b13719"
+            subprocess.run([*cmd, str(path)], env=env, check=True)
+            return find_llama_runtime() is not None
+    except (OSError, ValueError, http.client.HTTPException, subprocess.CalledProcessError) as exc:
+        notice(f"ERROR: Could not install llama.cpp: {exc}", file=sys.stderr)
         return False
-    ok = _run_install_cmd(["sh", "-c", "curl -LsSf https://llama.app/install.sh | sh"], "llama.cpp (runs local AI models)")
-    return ok and find_llama_runtime() is not None
 
 
 def install_uv() -> bool:
-    if IS_WINDOWS:
-        ok = _run_install_cmd(
-            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", "irm https://astral.sh/uv/install.ps1 | iex"],
-            "uv / uvx (web tools, Word docs & Desktop App helper)",
-        )
-        return ok and find_uvx() is not None
-    if not shutil.which("curl"):
-        notice("ERROR: 'curl' is required to install uv. Install curl and retry.", file=sys.stderr)
-        return False
-    ok = _run_install_cmd(["sh", "-c", "curl -LsSf https://astral.sh/uv/install.sh | sh"], "uv / uvx (web tools, Word docs & Desktop App helper)")
-    return ok and find_uvx() is not None
-
-
-def _github_release_assets_html_fallback(repo: str) -> list[dict[str, str]]:
-    """Fallback release asset discovery via github.com HTML (avoids api.github.com 60/hr 403 rate limit)."""
-    latest_url = f"https://github.com/{repo}/releases/latest"
-    req = urllib.request.Request(latest_url, headers={"User-Agent": USER_AGENT})
-    with _urlopen(req, timeout=20) as resp:
-        final_url = resp.geturl() if hasattr(resp, "geturl") else latest_url
-        body = resp.read().decode("utf-8", errors="replace")
-    m = re.search(r"/releases/tag/([^/?#<>\s\"\']+)", final_url) or re.search(
-        rf"/{re.escape(repo)}/releases/tag/([^/?#<>\s\"\']+)", body
+    arch = "aarch64" if platform.machine().lower() in ("arm64", "aarch64") else "x86_64"
+    target = "pc-windows-msvc.zip" if IS_WINDOWS else (
+        "apple-darwin.tar.gz" if IS_MACOS else "unknown-linux-musl.tar.gz"
     )
-    if not m:
-        return []
-    tag = m.group(1)
-    assets_url = f"https://github.com/{repo}/releases/expanded_assets/{tag}"
-    req2 = urllib.request.Request(assets_url, headers={"User-Agent": USER_AGENT})
-    with _urlopen(req2, timeout=20) as resp2:
-        html = resp2.read().decode("utf-8", errors="replace")
-    assets: list[dict[str, str]] = []
-    seen: set[str] = set()
-    for href in re.findall(rf'href="(/{re.escape(repo)}/releases/download/[^"]+)"', html):
-        name = urllib.parse.unquote(href.rsplit("/", 1)[-1])
-        if name and name not in seen:
-            seen.add(name)
-            assets.append({"name": name, "browser_download_url": f"https://github.com{href}"})
-    return assets
+    return _install_github_release_binary(
+        "astral-sh/uv", "uv", lambda n: n == f"uv-{arch}-{target}", "uv / uvx",
+        tag="0.14.0", directory=Path.home() / ".local" / "bin", extra=("uvx",),
+    ) and find_uvx() is not None
 
 
 def _install_github_release_binary(
@@ -2441,85 +2425,61 @@ def _install_github_release_binary(
     binary_name: str,
     asset_matcher: Callable[[str], bool],
     label: str,
+    *,
+    tag: str,
+    directory: Optional[Path] = None,
+    extra: tuple[str, ...] = (),
 ) -> bool:
-    """Download a prebuilt binary archive from GitHub Releases into the managed bin dir."""
-    exe_name = f"{binary_name}.exe" if IS_WINDOWS else binary_name
-    api_url = f"https://api.github.com/repos/{repo}/releases/latest"
-    print(f"\nInstalling {label}...")
-    assets_list: list[dict] = []
+    """Verify the tagged release archive before extracting named binaries."""
+    print(f"\nInstalling {label} {tag}...")
+    url = f"https://api.github.com/repos/{repo}/releases/tags/{tag}"
     try:
-        req = urllib.request.Request(api_url, headers={"User-Agent": USER_AGENT, "Accept": "application/vnd.github+json"})
-        with _urlopen(req, timeout=20) as resp:
-            release = json.loads(resp.read().decode("utf-8"))
-            assets_list = list(release.get("assets", []))
+        with _urlopen(urllib.request.Request(url, headers={"User-Agent": USER_AGENT})) as resp:
+            release = json.loads(resp.read(4 * 1024**2))
+        asset = next((a for a in release["assets"] if asset_matcher(a["name"])), None)
+        if not asset or release["tag_name"] != tag:
+            raise ValueError("No matching release asset for this platform")
+        size = asset["size"]
+        digest = asset.get("digest", "")
+        if not 0 < size <= 1024**3 or not re.fullmatch(r"sha256:[a-f0-9]{64}", digest or ""):
+            raise ValueError("Missing or unsafe release size or SHA256")
+        bin_dir = directory or _managed_bin_dir()
+        bin_dir.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=bin_dir) as tmp:
+            archive = Path(tmp) / "archive"
+            sha = hashlib.sha256()
+            with _urlopen(asset["browser_download_url"], timeout=120) as resp, archive.open("xb") as out:
+                _check_binary(resp, size)
+                for chunk in iter(lambda: resp.read(DOWNLOAD_CHUNK_BYTES), b""):
+                    if out.tell() + len(chunk) > size:
+                        raise ValueError("Oversized release download")
+                    out.write(chunk)
+                    sha.update(chunk)
+            if archive.stat().st_size != size or "sha256:" + sha.hexdigest() != digest:
+                raise ValueError("Release size or SHA256 mismatch")
+
+            for name in (binary_name, *extra):
+                exe = name + ".exe" if IS_WINDOWS else name
+                staged, dest = Path(tmp) / exe, bin_dir / exe
+                _check_file(dest)
+                if asset["name"].endswith(".zip"):
+                    with zipfile.ZipFile(archive) as zf:
+                        member = next(i for i in zf.infolist() if Path(i.filename).name == exe and not i.is_dir())
+                        with zf.open(member) as src, staged.open("xb") as out:
+                            shutil.copyfileobj(src, out)
+                else:
+                    with tarfile.open(archive) as tf:
+                        member = next(i for i in tf if i.isfile() and Path(i.name).name == exe)
+                        with tf.extractfile(member) as src, staged.open("xb") as out:
+                            shutil.copyfileobj(src, out)
+                if not IS_WINDOWS:
+                    staged.chmod(0o755)
+                os.replace(staged, dest)
+                print(f"  Installed {exe} -> {dest}")
+        return True
     except Exception as exc:
-        # Fallback to non-API github.com release page (avoids 60/hr unauthenticated 403 rate limits)
-        try:
-            assets_list = _github_release_assets_html_fallback(repo)
-        except Exception:
-            assets_list = []
-        if not assets_list:
-            notice(f"ERROR: Could not query {repo} releases ({exc}).", file=sys.stderr)
-            return False
-
-    download_url = ""
-    asset_name = ""
-    for asset in assets_list:
-        name = str(asset.get("name", ""))
-        if asset_matcher(name):
-            download_url = str(asset.get("browser_download_url", ""))
-            asset_name = name
-            break
-    if not download_url:
-        notice(f"ERROR: No matching {label} release asset found for this OS/architecture.", file=sys.stderr)
+        notice(f"ERROR: Could not install {label} {tag}: {exc}", file=sys.stderr)
         return False
-
-    bin_dir = _managed_bin_dir()
-    bin_dir.mkdir(parents=True, exist_ok=True)
-    dest = bin_dir / exe_name
-
-    with tempfile.TemporaryDirectory(prefix=f"harness-{binary_name}-") as tmp_dir:
-        archive_path = Path(tmp_dir) / asset_name
-        try:
-            dl_req = urllib.request.Request(download_url, headers={"User-Agent": USER_AGENT})
-            with _urlopen(dl_req, timeout=120) as resp, open(archive_path, "wb") as out:
-                shutil.copyfileobj(resp, out)
-        except Exception as exc:
-            notice(f"ERROR: Failed downloading {asset_name} ({exc}).", file=sys.stderr)
-            return False
-
-        extracted_bytes: Optional[bytes] = None
-        try:
-            if asset_name.endswith(".zip"):
-                with zipfile.ZipFile(archive_path) as zf:
-                    for info in zf.infolist():
-                        if not info.is_dir() and Path(info.filename).name.lower() == exe_name.lower():
-                            extracted_bytes = zf.read(info)
-                            break
-            else:
-                with tarfile.open(archive_path, "r:*") as tf:
-                    for member in tf.getmembers():
-                        if member.isfile() and Path(member.name).name.lower() == exe_name.lower():
-                            fobj = tf.extractfile(member)
-                            if fobj is not None:
-                                extracted_bytes = fobj.read()
-                            break
-        except Exception as exc:
-            notice(f"ERROR: Failed extracting {asset_name} ({exc}).", file=sys.stderr)
-            return False
-
-        if not extracted_bytes:
-            notice(f"ERROR: Could not locate '{exe_name}' inside {asset_name}.", file=sys.stderr)
-            return False
-
-        tmp_dest = bin_dir / f".{exe_name}.tmp-{os.getpid()}"
-        tmp_dest.write_bytes(extracted_bytes)
-        if not IS_WINDOWS:
-            os.chmod(tmp_dest, 0o755)
-        os.replace(tmp_dest, dest)
-
-    print(f"  Installed {label} -> {dest}")
-    return True
 
 
 def install_pandoc() -> bool:
@@ -2533,7 +2493,7 @@ def install_pandoc() -> bool:
     else:
         suffix = "-linux-arm64.tar.gz" if is_arm else "-linux-amd64.tar.gz"
         matcher = lambda n: n.endswith(suffix)
-    return _install_github_release_binary("jgm/pandoc", "pandoc", matcher, "Pandoc (Word & PDF documents)") and (
+    return _install_github_release_binary("jgm/pandoc", "pandoc", matcher, "Pandoc (Word & PDF documents)", tag="3.15") and (
         find_pandoc() is not None
     )
 
@@ -2549,7 +2509,7 @@ def install_typst() -> bool:
     else:
         target = "typst-aarch64-unknown-linux-musl.tar.xz" if is_arm else "typst-x86_64-unknown-linux-musl.tar.xz"
         matcher = lambda n: n == target
-    return _install_github_release_binary("typst/typst", "typst", matcher, "Typst (PDF documents)") and (
+    return _install_github_release_binary("typst/typst", "typst", matcher, "Typst (PDF documents)", tag="v0.15.1") and (
         find_typst() is not None
     )
 
@@ -2569,6 +2529,22 @@ def shortcut_exists(workspace: Path) -> bool:
     return True
 
 
+def _publish_shortcut(staged: Path, dest: Path) -> None:
+    _check_file(staged)
+    _check_file(dest)
+    if dest.exists():
+        with open(dest, "rb", opener=_nofollow) as old:
+            if dest.stat().st_size == staged.stat().st_size and old.read() == staged.read_bytes():
+                return
+            old.seek(0)
+            with tempfile.NamedTemporaryFile(dir=dest.parent, prefix=dest.name + ".", suffix=".bak",
+                                             delete=False) as backup:
+                shutil.copyfileobj(old, backup)
+            print(f"Saved previous shortcut to {backup.name}")
+    _check_file(dest)
+    os.replace(staged, dest)
+
+
 def install_os_shortcuts(workspace: Path) -> bool:
     if IS_LINUX:
         try:
@@ -2576,14 +2552,13 @@ def install_os_shortcuts(workspace: Path) -> bool:
             bin_dir.mkdir(parents=True, exist_ok=True)
             link_path = bin_dir / "harness"
             target = workspace / "bin" / "harness"
-            if link_path.is_symlink() or link_path.exists():
-                if link_path.is_symlink() and link_path.resolve() == target.resolve():
-                    pass
-                else:
-                    link_path.unlink()
-                    link_path.symlink_to(target)
+            if link_path.is_symlink():
+                if link_path.readlink() != target:
+                    raise OSError(f"Refusing to replace symlink: {link_path}")
             else:
-                link_path.symlink_to(target)
+                _check_file(link_path)
+                if link_path.exists():
+                    raise OSError(f"Existing command preserved: {link_path}")
 
             apps_dir = Path.home() / ".local" / "share" / "applications"
             apps_dir.mkdir(parents=True, exist_ok=True)
@@ -2601,7 +2576,13 @@ def install_os_shortcuts(workspace: Path) -> bool:
             ]
             if icon_path.is_file():
                 lines.append(f"Icon={icon_path}")
-            desktop_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            _check_file(desktop_file)
+            with tempfile.TemporaryDirectory(dir=apps_dir) as tmp:
+                staged = Path(tmp) / desktop_file.name
+                staged.write_text("\n".join(lines) + "\n", encoding="utf-8")
+                _publish_shortcut(staged, desktop_file)
+            if not link_path.is_symlink():
+                link_path.symlink_to(target)
             print(f"Added 'harness' terminal command: {link_path}")
             print(f"Added Harness to Applications menu: {desktop_file}")
             return True
@@ -2638,26 +2619,27 @@ def install_os_shortcuts(workspace: Path) -> bool:
                 notice(f"ERROR: Could not create directory for shortcut {lnk_path}: {exc}", file=sys.stderr)
                 all_ok = False
                 continue
-            ps_lnk = str(lnk_path).replace("'", "''")
-            ps_script = (
-                "$ws = New-Object -ComObject WScript.Shell; "
-                f"$s = $ws.CreateShortcut('{ps_lnk}'); "
-                f"$s.TargetPath = '{ps_target}'; "
-                f"$s.WorkingDirectory = '{ps_workdir}'; "
-                f"{icon_line}"
-                "$s.Description = 'Harness local multi-agent platform'; "
-                "$s.Save()"
-            )
-            cmd = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_script]
             try:
-                rc = subprocess.call(cmd)
-            except OSError as exc:
-                notice(f"ERROR: Could not run PowerShell: {exc}", file=sys.stderr)
-                return False
-            if rc == 0:
+                _check_file(lnk_path)
+                with tempfile.TemporaryDirectory(dir=lnk_path.parent) as tmp:
+                    staged = Path(tmp) / lnk_path.name
+                    ps_lnk = str(staged).replace("'", "''")
+                    ps_script = (
+                        "$ErrorActionPreference = 'Stop'; "
+                        "$ws = New-Object -ComObject WScript.Shell; "
+                        f"$s = $ws.CreateShortcut('{ps_lnk}'); "
+                        f"$s.TargetPath = '{ps_target}'; "
+                        f"$s.WorkingDirectory = '{ps_workdir}'; "
+                        f"{icon_line}"
+                        "$s.Description = 'Harness local multi-agent platform'; "
+                        "$s.Save()"
+                    )
+                    cmd = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_script]
+                    subprocess.run(cmd, env=_setup_env(), check=True)
+                    _publish_shortcut(staged, lnk_path)
                 print(f"Created Windows shortcut: {lnk_path}")
-            else:
-                notice(f"ERROR: Could not create Windows shortcut: {lnk_path}", file=sys.stderr)
+            except (OSError, subprocess.CalledProcessError) as exc:
+                notice(f"ERROR: Could not create Windows shortcut {lnk_path}: {exc}", file=sys.stderr)
                 all_ok = False
         _notify_windows_shell_icon_change()
         return all_ok
@@ -2669,7 +2651,7 @@ def ensure_windows_shortcuts_auto(workspace: Path) -> None:
     """Automatically create Desktop & Start Menu shortcuts (with icon) on Windows."""
     if not IS_WINDOWS:
         return
-    if not shortcut_exists(workspace):
+    if not shortcut_exists(workspace) and _ask_yes_no("Create Desktop and Start Menu shortcuts?"):
         print("Setting up Windows Desktop & Start Menu shortcuts with Harness icon...")
         install_os_shortcuts(workspace)
 
@@ -2691,117 +2673,144 @@ def _format_eta(seconds: float) -> str:
 
 def _ask_yes_no(prompt: str, default_yes: bool = True) -> bool:
     suffix = " [Y/n]: " if default_yes else " [y/N]: "
+    if not _interactive_stdin():
+        return False
     try:
         ans = read_prompt(prompt + suffix).strip().lower()
-    except EOFError:
-        return default_yes
+    except (EOFError, OSError, ValueError):
+        return False
     if not ans:
         return default_yes
     return ans in ("y", "yes")
 
 
-def download_model(model: dict, models_dir: Path) -> bool:
-    """Download a GGUF model from Hugging Face with resume & Tree API fallback."""
-    dest = model_file_path(model, models_dir)
-    if dest is None:
-        notice(f"ERROR: Model '{model['id']}' does not have a configured local storage path.", file=sys.stderr)
-        return False
+def _check_file(path: Path) -> None:
+    if path.is_symlink() or (path.exists() and (not path.is_file() or path.stat().st_nlink != 1)):
+        raise OSError(f"Refusing linked or non-regular file: {path}")
 
-    if is_model_installed(model, models_dir):
-        print(f"Already installed: {model['label']}")
-        return True
 
-    hf_token = (os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN") or "").strip()
-    source = resolve_hf_source(model, hf_token=hf_token, skip_direct=False)
-    if source is None:
-        notice(f"ERROR: Could not find a downloadable model file on Hugging Face for '{model['id']}'.", file=sys.stderr)
-        return False
+def _nofollow(path, flags):
+    return os.open(path, flags | getattr(os, "O_NOFOLLOW", 0), 0o600)
 
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    size_gib = float(model.get("size_gib") or 0.0)
-    if size_gib > 0:
+
+def _check_binary(resp, expected: int) -> None:
+    mime = resp.headers.get("Content-Type", "").split(";")[0].strip().lower()
+    if mime and mime not in {"application/octet-stream", "binary/octet-stream",
+                             "application/gguf", "application/x-gguf", "application/zip",
+                             "application/x-xz", "application/gzip", "application/x-gzip"}:
+        raise ValueError(f"Unexpected download content type {mime}")
+    length = resp.headers.get("Content-Length")
+    if length is not None and int(length) != expected:
+        raise ValueError(f"Response length differs from expected {expected} bytes")
+
+
+def _resume_stream(url, token, identity, part, meta):
+    size = identity["size"]
+    headers = {}
+    if identity["sha256"] and part.exists() and meta.exists():
         try:
-            usage = shutil.disk_usage(dest.parent)
-            needed_bytes = int((size_gib + 1.0) * (1024 ** 3))
-            if usage.free < needed_bytes:
-                notice(
-                    f"WARNING: Low disk space at {dest.parent} "
-                    f"(free: {_format_bytes(usage.free)}, recommended: {_format_bytes(needed_bytes)})."
-                )
-                if not _ask_yes_no("Continue downloading anyway?", default_yes=False):
-                    return False
-        except OSError:
+            with open(meta, "rb", opener=_nofollow) as src:
+                saved = json.loads(src.read(8192))
+            etag = saved.get("etag") if isinstance(saved, dict) else None
+            offset = part.stat().st_size
+            if (isinstance(etag, str) and re.fullmatch(r'"[!#-~]+"', etag)
+                    and saved == {**identity, "etag": etag} and 4 <= offset < size):
+                headers = {"Range": f"bytes={offset}-", "If-Range": etag}
+        except (ValueError, RecursionError):
             pass
+    if headers:
+        try:
+            resp = _hf_open(url, token, headers, 60)
+        except urllib.error.HTTPError as exc:
+            if exc.code != 416:
+                raise
+            exc.close()
+        else:
+            if resp.status == 200:
+                return resp, 0
+            if (resp.status == 206 and resp.headers.get("ETag") == etag
+                    and resp.headers.get("Content-Range") == f"bytes {offset}-{size - 1}/{size}"):
+                return resp, offset
+            resp.close()
+    return _hf_open(url, token, {}, 60), 0
 
-    part = dest.with_suffix(dest.suffix + ".part")
+
+def download_model(model: dict, models_dir: Path) -> bool:
+    """Install one exact HF file, resuming only verifiable partial downloads."""
+    dest = model_file_path(model, models_dir)
+    source = resolve_hf_source(model)
+    if dest is None or source is None:
+        notice(f"ERROR: Unsafe path or invalid source: {model.get('hf_repo')} / {model.get('hf_file')}", file=sys.stderr)
+        return False
     repo, filename, url = source
+    part = dest.with_suffix(dest.suffix + ".part")
+    meta = part.with_suffix(".part.meta.json")
+    token = (os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN") or "").strip()
 
-    print("")
-    section(f"Downloading {model['label']} from Hugging Face")
-    field("Source", f"{repo} / {filename}")
-    field("Target", dest)
-    if size_gib > 0:
-        field("Size", f"~{size_gib:.2f} GiB")
-
-    def _open_stream(target_url: str, offset: int):
-        headers = {"User-Agent": USER_AGENT}
-        if hf_token:
-            headers["Authorization"] = f"Bearer {hf_token}"
-        if offset > 0:
-            headers["Range"] = f"bytes={offset}-"
-        req = urllib.request.Request(target_url, headers=headers)
-        return _urlopen(req, timeout=60)
+    def check_paths():
+        if model_file_path(model, models_dir) != dest:
+            raise OSError("Model path changed or escaped the models directory")
+        for path in (dest, part, meta):
+            _check_file(path)
 
     try:
-        offset = part.stat().st_size if part.exists() else 0
-        try:
-            resp = _open_stream(url, offset)
-        except urllib.error.HTTPError as exc:
-            if exc.code == 416 and offset > 0:
-                print("Previous partial download could not be resumed; restarting cleanly...")
-                offset = 0
-                if part.exists():
-                    part.unlink()
-                resp = _open_stream(url, 0)
-            elif exc.code == 404:
-                print("Direct download link not found; searching Hugging Face for a matching model file...")
-                fallback = resolve_hf_source(model, hf_token=hf_token, skip_direct=True)
-                if fallback is None:
-                    raise
-                repo, filename, url = fallback
-                print(f"  Fallback source: {repo} / {filename}")
-                offset = 0
-                if part.exists():
-                    part.unlink()
-                resp = _open_stream(url, 0)
-            else:
-                raise
+        check_paths()
+        if is_model_installed(model, models_dir):
+            print(f"Already installed: {model['label']}")
+            return True
+        if not _interactive_stdin():
+            notice("WARNING: Download requires interactive confirmation.")
+            return False
+        total_bytes, digest = _hf_metadata(repo, filename, token)
+        section(f"Download {model['label']} from Hugging Face")
+        field("Source", f"{repo} / {filename}")
+        field("Target", dest)
+        field("Size", _format_bytes(total_bytes))
+        if not digest:
+            notice("WARNING: No published SHA256. Only file size and GGUF header can be verified.")
+        profile = hhw.load_hardware_profile()
+        if profile and not hhw.evaluate_model({**model, "size_gib": total_bytes / 1024**3}, profile)["fits"]:
+            _explain_memory(profile)
+            notice("WARNING: Too Big for available memory. This model may fail to load.")
+        if not _ask_yes_no(f"Download {_format_bytes(total_bytes)} now?", default_yes=False):
+            return False
 
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        check_paths()
+        if shutil.disk_usage(dest.parent).free < total_bytes + 1024**3:
+            if not _ask_yes_no("Low disk space. Continue anyway?", default_yes=False):
+                return False
+        identity = {"url": url, "size": total_bytes, "sha256": digest}
+        resp, offset = _resume_stream(url, token, identity, part, meta)
         with resp:
-            status = getattr(resp, "status", resp.getcode())
-            content_length_raw = resp.headers.get("Content-Length")
-            content_length = int(content_length_raw) if content_length_raw and content_length_raw.isdigit() else 0
-
-            if status == 206 and offset > 0:
-                mode = "ab"
-                downloaded = offset
-                total_bytes = offset + content_length if content_length > 0 else 0
+            if resp.status != (206 if offset else 200):
+                raise ValueError(f"Unexpected HTTP status {resp.status}")
+            _check_binary(resp, total_bytes - offset)
+            check_paths()
+            if offset:
                 print(f"Resuming from {_format_bytes(offset)}...")
             else:
-                mode = "wb"
-                offset = 0
-                downloaded = 0
-                total_bytes = content_length
-
+                meta.unlink(missing_ok=True)
+                part.unlink(missing_ok=True)
+                with open(meta, "x", encoding="utf-8", opener=_nofollow) as out:
+                    json.dump({**identity, "etag": resp.headers.get("ETag")}, out)
+            downloaded = offset
             start_time = time.monotonic()
             session_bytes = 0
             last_print = 0.0
 
-            with open(part, mode) as out:
+            with open(part, "ab" if offset else "xb", opener=_nofollow) as out:
+                if os.fstat(out.fileno()).st_size != offset or os.fstat(out.fileno()).st_nlink != 1:
+                    raise OSError("Partial file changed")
                 while True:
                     chunk = resp.read(DOWNLOAD_CHUNK_BYTES)
                     if not chunk:
                         break
+                    if downloaded + len(chunk) > total_bytes or (not downloaded and chunk[:4] != b"GGUF"):
+                        out.close()
+                        part.unlink()
+                        meta.unlink()
+                        raise ValueError("Invalid GGUF header or oversized response")
                     out.write(chunk)
                     n = len(chunk)
                     downloaded += n
@@ -2830,22 +2839,25 @@ def download_model(model: dict, models_dir: Path) -> bool:
                         last_print = now
 
         print("")
+        check_paths()
         final_size = part.stat().st_size
-        if final_size < MIN_DOWNLOAD_GGUF_BYTES:
-            notice(
-                f"ERROR: Downloaded file is unexpectedly small ({final_size} bytes). "
-                "Check the Hugging Face URL or network connection.",
-                file=sys.stderr,
-            )
-            return False
-        if total_bytes > 0 and final_size != total_bytes:
-            notice(
-                f"ERROR: Incomplete download ({final_size} of {total_bytes} bytes). "
-                f"Partial file kept at {part} — re-run to resume.",
-                file=sys.stderr,
-            )
-            return False
-
+        if final_size != total_bytes:
+            raise OSError(f"Incomplete download ({final_size} of {total_bytes} bytes)")
+        with open(part, "rb", opener=_nofollow) as src:
+            valid = src.read(4) == b"GGUF"
+            if valid and digest:
+                print("Verifying SHA256...")
+                src.seek(0)
+                sha = hashlib.sha256()
+                for chunk in iter(lambda: src.read(DOWNLOAD_CHUNK_BYTES), b""):
+                    sha.update(chunk)
+                valid = sha.hexdigest() == digest
+        check_paths()
+        if not valid:
+            part.unlink()
+            meta.unlink()
+            raise ValueError("GGUF header or SHA256 mismatch. Removed corrupt download.")
+        meta.unlink()
         os.replace(part, dest)
         print(f"  {status_badge(True)} {model['label']} ({_format_bytes(final_size)}) -> {dest}")
         print(
@@ -2864,12 +2876,8 @@ def download_model(model: dict, models_dir: Path) -> bool:
             file=sys.stderr,
         )
         return False
-    except (urllib.error.URLError, OSError, TimeoutError) as exc:
-        notice(
-            f"\nERROR: Network or disk error during download: {exc}\n"
-            f"Partial file (if any) kept at {part} — re-run to resume.",
-            file=sys.stderr,
-        )
+    except (OSError, ValueError, RecursionError, http.client.HTTPException) as exc:
+        notice(f"ERROR: Cannot install {repo} / {filename}: {exc}", file=sys.stderr)
         return False
 
 
@@ -2936,6 +2944,15 @@ def print_doctor(workspace: Path, models_dir: Path) -> None:
     print("")
 
 
+def _explain_memory(profile: dict) -> None:
+    ram = profile.get("ram_avail_gib")
+    vram = profile.get("vram_free_gib")
+    field("Available RAM", f"{ram:.2f} GiB" if isinstance(ram, (int, float)) else "unknown")
+    field("Free VRAM", f"{vram:.2f} GiB" if isinstance(vram, (int, float)) else "unknown")
+    print("  Too Big means the model and context exceed usable memory after system reserves.")
+    print("  Shared graphics memory counts once. Close other apps and repeat the hardware check.")
+
+
 def run_model_installer_menu(
     models_dir: Path,
     on_model_installed: Optional[Callable[[str], None]] = None,
@@ -2998,20 +3015,20 @@ def run_model_installer_menu(
         field("Save folder", models_dir)
         avail = _width()
         if avail >= 112:
-            print("\n  [a] All  [r] Recommended  |  [t1] Tiny 1-2B  [t2] Small 3-4B  [t3] Med 7-8B  [t4] Mid 9-16B  [t5] Large 20-35B\n")
+            print("\n  [a] All  [r] Recommended  |  [t1] Tiny 1-2.3B  [t2] Small 3-4.5B  [t3] Med 7-8.2B  [t4] Mid 9-16B  [t5] Large 20-35B\n")
         elif avail >= 76:
             print("\n  [a] All   [r] Recommended")
-            print("  [t1] Tiny 1-2B  [t2] Small 3-4B  [t3] Med 7-8B  [t4] Mid 9-16B  [t5] Large 20-35B\n")
+            print("  [t1] Tiny 1-2.3B  [t2] Small 3-4.5B  [t3] Med 7-8.2B  [t4] Mid 9-16B  [t5] Large 20-35B\n")
         else:
             print("\n  [a] All        [r] Recommended")
-            print("  [t1] Tiny 1-2B   [t2] Small 3-4B   [t3] Med 7-8B")
+            print("  [t1] Tiny 1-2.3B   [t2] Small 3-4.5B   [t3] Med 7-8.2B")
             print("  [t4] Mid 9-16B   [t5] Large 20-35B\n")
 
         eval_map: dict[str, dict] = {}
         rows: list[dict] = []
         for idx, m in enumerate(shown, start=1):
             installed = is_model_installed(m, models_dir)
-            size_str = f"{float(m.get('size_gib') or 0):.1f}G"
+            size_str = f"{m['size_gib']:.2f} GiB" if m.get("size_gib") else "unknown"
             status = "[INSTALLED]" if installed else "[Install]"
             if profile is not None:
                 ev = hhw.evaluate_model(m, profile, compute_override=compute_override)
@@ -3029,7 +3046,7 @@ def run_model_installer_menu(
             if badge:
                 role_str = f"[{badge}] {role_str}"
             if not tools_ok:
-                role_str = f"[NO TOOLS] {role_str}"
+                role_str = ("[TOOLS UNKNOWN] " if m.get("tools") is None else "[NO TOOLS] ") + role_str
             rows.append({
                 "idx": idx,
                 "model": m,
@@ -3042,6 +3059,8 @@ def run_model_installer_menu(
                 "role": display(role_str),
             })
 
+        if any(not ev["fits"] for ev in eval_map.values()) or (active_tab == "r" and profile and not rows):
+            _explain_memory(profile)
         if not rows:
             print("  (No models matched your filter. Enter 'a' to show all models.)")
         else:
@@ -3102,7 +3121,7 @@ def run_model_installer_menu(
         print("  or 's' to go back.")
         try:
             raw = read_prompt("Choice: ").strip().lower()
-        except EOFError:
+        except (EOFError, OSError, ValueError):
             break
 
         if not raw or raw in ("s", "skip", "b", "back", "q", "quit"):
@@ -3117,7 +3136,7 @@ def run_model_installer_menu(
             continue
 
         parts = [p.strip() for p in raw.split(",") if p.strip()]
-        if all(part.isdigit() for part in parts):
+        if all(part.isdecimal() and len(part) <= 9 for part in parts):
             selected: list[dict] = []
             valid = True
             for part in parts:
@@ -3138,7 +3157,7 @@ def run_model_installer_menu(
 
         attempted = False
         for m in selected:
-            if not model_supports_tools(m):
+            if m.get("tools") is False:
                 notice(
                     f"\nWARNING: {m['label']} cannot use agent tools "
                     "(file editing, web search, and helper agents will not work with this model)."
@@ -3169,6 +3188,37 @@ def run_model_installer_menu(
     return last_installed
 
 
+def _setup_desktop_app() -> bool:
+    env = _setup_env()
+    probe = ["-c", "from PySide6.QtWidgets import QApplication"]
+    try:
+        result = subprocess.run([sys.executable, *probe], env=env, capture_output=True, text=True, errors="replace")
+        if result.returncode and "No module named 'PySide6'" in result.stderr:
+            uv = shutil.which("uv", path=env.get("PATH"))
+            if not uv:
+                notice("WARNING: Install uv or PySide6-Essentials to use the Desktop App.")
+                return False
+            print("  Downloading visual Desktop App components...")
+            result = subprocess.run(
+                [uv, "run", "--no-project", "--with", "PySide6-Essentials>=6.8,<6.11", "python", *probe],
+                env=env, capture_output=True, text=True, errors="replace",
+            )
+    except OSError as exc:
+        notice(f"WARNING: Could not check the Desktop App: {exc}")
+        return False
+    if result.returncode:
+        detail = result.stderr.strip() or f"exit code {result.returncode}"
+        notice(f"WARNING: QtWidgets could not load: {detail}")
+        if IS_LINUX:
+            for lib, package in (("libEGL.so", "libegl1"), ("libGL.so", "libgl1"),
+                                 ("libxkbcommon.so", "libxkbcommon0"), ("libxcb.so", "libxcb1")):
+                if lib in detail:
+                    notice(f"Install {package} on Debian/Ubuntu and retry setup.")
+        return False
+    print("  " + status_badge(True) + " Visual Desktop App components loaded.")
+    return True
+
+
 def run_setup_wizard(
     workspace: Path,
     models_dir: Path,
@@ -3176,6 +3226,9 @@ def run_setup_wizard(
     force: bool = False,
 ) -> Optional[str]:
     """First-run installer wizard: hardware test + tools + shortcuts + GUI + model download."""
+    if not _interactive_stdin():
+        notice("WARNING: Setup requires interactive input. Skipping installation.")
+        return None
     print_banner()
     section("First-run setup")
     print("Let's get Harness ready on this computer (5 quick steps):")
@@ -3269,7 +3322,8 @@ def run_setup_wizard(
     section("Step 3/5 — App Icon & Terminal Shortcut")
     if IS_WINDOWS:
         if not shortcut_exists(workspace) or force:
-            install_os_shortcuts(workspace)
+            if _ask_yes_no("Create Desktop and Start Menu shortcuts?"):
+                install_os_shortcuts(workspace)
         else:
             print("  Desktop & Start Menu shortcuts are already set up.")
     elif IS_LINUX:
@@ -3294,42 +3348,7 @@ def run_setup_wizard(
             default_yes=False,
         )
         if install_gui:
-            pyside_ok = False
-            try:
-                probe = subprocess.run(
-                    [sys.executable, "-c", "import PySide6"],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                )
-                pyside_ok = probe.returncode == 0
-            except OSError:
-                pyside_ok = False
-            if pyside_ok:
-                print("  " + status_badge(True) + " Visual Desktop App components are already installed.")
-            else:
-                aug_env = augmented_env()
-                uv_bin = shutil.which("uv", path=aug_env.get("PATH"))
-                if uv_bin:
-                    print("  Downloading visual Desktop App components (first time may take a minute)...")
-                    try:
-                        res = subprocess.run(
-                            [uv_bin, "run", "--with", "PySide6-Essentials", "python", "-c", "import PySide6"],
-                            env=aug_env,
-                        )
-                        if res.returncode == 0:
-                            pyside_ok = True
-                            print("  " + status_badge(True) + " Visual Desktop App is ready.")
-                        else:
-                            notice(
-                                f"WARNING: Could not finish installing Desktop App components (exit code {res.returncode}). "
-                                "You can retry later from Settings."
-                            )
-                    except OSError as exc:
-                        notice(f"WARNING: Could not run the 'uv' helper to install the Desktop App: {exc}")
-                else:
-                    notice(
-                        "WARNING: The 'uv' helper tool is not installed, so the Desktop App could not be set up automatically."
-                    )
+            pyside_ok = _setup_desktop_app()
             if not pyside_ok:
                 notice("WARNING: Visual Desktop App could not be set up. Using the terminal text menu as default.")
             use_gui_default = pyside_ok and _ask_yes_no(

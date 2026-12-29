@@ -2,7 +2,7 @@
 
 Local-first multi-agent coding team built on **OpenCode v2** and **llama.cpp**, in one codebase for **Linux** and **Windows**.
 
-Harness ships with **no API keys and no private endpoints**. Inference runs **100% locally by default**, and you can optionally plug in your own OpenAI-compatible API (BYO-API).
+Harness ships with **no API keys and no private endpoints**. Inference runs **locally by default** (no silent cloud fallback), and you can optionally plug in your own OpenAI-compatible API (BYO-API). See [Privacy](#privacy) for the specific optional features that use the network.
 
 ---
 
@@ -75,9 +75,11 @@ The optional desktop app (enable it in first-run setup, or `harness settings` â†
 ## Privacy
 
 - **Harness sends no background telemetry.**
-- Inference is local by default. The internet is used for tool installation, model downloads, updates, optional web research, and any cloud API you configure. Third-party tools follow their own policies.
-- In API modes, your prompts and the code agents read are sent to the endpoint you configured.
-- Agents with shell access can do anything your user account can. Agent permission rules are guardrails, not a sandbox.
+- **Optional 24-hour update check:** on startup, Harness checks `origin` via `git ls-remote` at most once every 24 hours to display update status (no personal data sent). Disable it in **Settings** or with `HARNESS_NO_UPDATE_CHECK=1`.
+- **On-demand model downloads:** models are downloaded from Hugging Face only when you choose to install them. If `HF_TOKEN` or `HUGGING_FACE_HUB_TOKEN` is set, Harness attaches it to Hugging Face downloads.
+- **Keyless web MCPs:** when an agent with web access runs research, OpenCode invokes the pinned `duckduckgo` and `fetch` MCP servers via `uvx` (plus built-in `webfetch`). Third-party tools and sites follow their own policies.
+- **Opt-in API/cloud modes:** in `api` (hybrid) and `cloud` modes, prompts and files read by API-routed agents are sent to the OpenAI-compatible endpoint you configured.
+- **User-account authority:** agents with shell access (`Solo`, `worker`, `developer`) can do anything your user account can. Agent permission rules are guardrails, not a sandbox.
 
 ---
 

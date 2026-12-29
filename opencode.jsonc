@@ -3,7 +3,10 @@
   "default_agent": "Chief",
   "agents": {
     "build": { "disabled": true },
-    "plan": { "disabled": true }
+    "plan": { "disabled": true },
+    "general": { "disabled": true },
+    "explore": { "disabled": true },
+    "compaction": { "disabled": true }
   },
   "model": {
     "providerID": "local",
@@ -27,7 +30,7 @@
         "command": [
           "uvx",
           "--with",
-          "duckduckgo-mcp-server[browser]",
+          "duckduckgo-mcp-server[browser]==0.7.0",
           "duckduckgo-mcp-server"
         ]
       },
@@ -35,7 +38,7 @@
         "type": "local",
         "command": [
           "uvx",
-          "mcp-server-fetch"
+          "mcp-server-fetch==2026.11.11"
         ]
       }
     }

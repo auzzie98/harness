@@ -60,26 +60,47 @@ permissions:
   - action: edit
     resource: "*.env.*"
     effect: deny
-  - action: shell
-    resource: "pandoc *"
-    effect: allow
-  - action: shell
-    resource: "typst *"
-    effect: allow
+  - action: edit
+    resource: ".opencode/*"
+    effect: deny
+  - action: edit
+    resource: ".opencode/**"
+    effect: deny
+  - action: edit
+    resource: "*/.opencode/*"
+    effect: deny
+  - action: edit
+    resource: "*/.opencode/**"
+    effect: deny
+  - action: edit
+    resource: "AGENTS.md"
+    effect: deny
+  - action: edit
+    resource: "*/AGENTS.md"
+    effect: deny
+  - action: edit
+    resource: "PROJECT.md"
+    effect: deny
+  - action: edit
+    resource: "*/PROJECT.md"
+    effect: deny
+  - action: edit
+    resource: "TASKS.md"
+    effect: deny
+  - action: edit
+    resource: "*/TASKS.md"
+    effect: deny
+  - action: edit
+    resource: "opencode.json*"
+    effect: deny
+  - action: edit
+    resource: "*/opencode.json*"
+    effect: deny
   - action: shell
     resource: "bin/harness-doc *"
     effect: allow
   - action: shell
     resource: "harness-doc *"
-    effect: allow
-  - action: shell
-    resource: "pdftoppm *"
-    effect: allow
-  - action: shell
-    resource: "soffice *"
-    effect: allow
-  - action: shell
-    resource: "libreoffice *"
     effect: allow
   - action: shell
     resource: "mkdir *"

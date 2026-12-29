@@ -9,7 +9,9 @@ from __future__ import annotations
 import argparse
 import atexit
 import getpass
+import hashlib
 import http.client
+import ipaddress
 import json
 import math
 import os
@@ -48,6 +50,7 @@ API_PROFILES_FILE = Path.home() / ".config" / "opencode" / "api-profiles.json"
 CUSTOM_PROJECTS_FILE = Path.home() / ".config" / "opencode" / "custom-projects.json"
 CUSTOM_STACKS_FILE = Path.home() / ".config" / "opencode" / "custom-stacks.json"
 LLAMA_OVERRIDES_FILE = Path.home() / ".config" / "opencode" / "llama-overrides.json"
+TRUSTED_PROJECTS_FILE = Path.home() / ".config" / "opencode" / "trusted-projects.json"
 SERVER_MODELS_URL = "http://127.0.0.1:8080/v1/models"
 SERVER_PROPS_URL = "http://127.0.0.1:8080/props"
 SERVER_LOG = Path(tempfile.gettempdir()) / "harness-server.log"
@@ -103,12 +106,52 @@ STACK_ALIASES = {
 MAX_LOCAL_SLOTS = 8
 SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 AGENT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 _-]{0,47}$")
-RESERVED_AGENT_NAMES = ("build", "plan")
+RESERVED_AGENT_NAMES = ("build", "plan", "general", "explore", "compaction")
+STOCK_AGENT_SLUGS = ("chief-of-staff", "developer", "reviewer", "researcher", "writer",
+                     "prompter", "solo", "dual-chief", "worker", "session-trace")
+# Step cap for coordinators so a delegation loop cannot run unbounded.
+COORDINATOR_MAX_STEPS = 50
 FRONTMATTER_RE = re.compile(r"^(---\r?\n)([\s\S]*?)(\r?\n---[ \t]*(?:\r?\n|$))")
 
 
 class StackError(ValueError):
     """A custom agent stack cannot be launched as saved."""
+
+
+_WARNED: set[str] = set()
+
+
+def _warn_once(message: str) -> None:
+    if message not in _WARNED:
+        _WARNED.add(message)
+        print(f"WARNING: {message}", file=sys.stderr)
+
+
+def _strip_control(text: str) -> str:
+    """Remove terminal escape sequences and control characters from user text."""
+    text = re.sub(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]|\x1b.", "", text)
+    return re.sub(r"[\x00-\x1f\x7f-\x9f]", " ", text)
+
+
+def _read_prompt(label: str) -> str:
+    raw = hs.read_prompt(label)
+    value = raw.strip()
+    # Huge or non-ASCII "digits" would crash int(); treat them as an invalid choice.
+    if value.isdigit() and (len(value) > 9 or not value.isascii()):
+        return "?"
+    return raw
+
+
+def _confirm(label: str, default: bool = False) -> bool:
+    """Ask for y/yes. An empty line takes the default only on a TTY; EOF always declines."""
+    try:
+        answer = _read_prompt(label).strip().lower()
+    except EOFError:
+        print("")
+        return False
+    if not answer:
+        return default and sys.stdin.isatty()
+    return answer in ("y", "yes")
 
 
 EXECUTION_MODES = {
@@ -152,6 +195,7 @@ def usage() -> None:
   --api-profile <name>       Saved profile ID or name for api/cloud mode
   --api-model <id>           Override the API model ID for 'api'/'cloud' mode
   --cli                      Open the terminal menu even when the Desktop GUI is the default
+  -y, --yes                  Skip confirmation for serve, update and wipe-traces
   --pause-on-error           Wait for Enter on non-zero exit (TTY only)""")
 
 
@@ -198,30 +242,55 @@ def load_env_vars() -> dict[str, str]:
                 continue
             key, raw_val = stripped.split("=", 1)
             key = key.strip()
-            if key in cfg:
+            if key in cfg or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
                 cfg[key] = _unquote_env_value(raw_val)
     except OSError:
         pass
+    for key, valid in _env_choices().items():
+        value = cfg[key].strip().lower()
+        if value and value not in valid:
+            _warn_once(f"Unrecognized {key}='{_strip_control(value)}' in {ENV_FILE}; using the default.")
     return cfg
+
+
+def _env_choices() -> dict[str, tuple]:
+    return {
+        "COMPUTE_MODE": ("auto", "gpu", "combined", "cpu"),
+        "EXECUTION_MODE": tuple(EXECUTION_MODES),
+        "INTERFACE": ("cli", "frontend"),
+        "GUI_THEME": ("harness", "industrial"),
+    }
+
+
+def _kept_value(cfg: dict[str, str], key: str, normalized: str) -> str:
+    """Write back an unrecognized saved value instead of silently replacing it."""
+    raw = cfg.get(key, "").strip()
+    return raw if raw and raw.lower() not in _env_choices()[key] else normalized
 
 
 def save_env_vars(cfg: dict[str, str]) -> None:
     ENV_FILE.parent.mkdir(parents=True, exist_ok=True)
+    stack = cfg.get("AGENT_STACK", "").strip()
+    if not stack or stack.lower() in STACK_ALIASES or stack.lower() in get_all_stacks():
+        stack = get_agent_stack(cfg)
     lines = [
         f"export CLOUD_CODER_API_KEY={_shell_quote(cfg.get('CLOUD_CODER_API_KEY', ''))}",
         f"export CLOUD_CODER_BASE_URL={_shell_quote(cfg.get('CLOUD_CODER_BASE_URL', ''))}",
         f"export CLOUD_CODER_MODEL={_shell_quote(cfg.get('CLOUD_CODER_MODEL', ''))}",
         f"export LOCAL_MODEL_ID={_shell_quote(cfg.get('LOCAL_MODEL_ID', ''))}",
-        f"export AGENT_STACK={_shell_quote(get_agent_stack(cfg))}",
+        f"export AGENT_STACK={_shell_quote(stack)}",
         f"export EXECUTION_MODE={_shell_quote(cfg.get('EXECUTION_MODE', ''))}",
         f"export COMPUTE_MODE={_shell_quote(cfg.get('COMPUTE_MODE', 'auto'))}",
         f"export PROJECTS_DIR={_shell_quote(cfg.get('PROJECTS_DIR', str(DEFAULT_PROJECTS_DIR)))}",
         f"export MODELS_DIR={_shell_quote(cfg.get('MODELS_DIR', str(hs.default_models_dir())))}",
-        f"export INTERFACE={_shell_quote(get_interface(cfg))}",
-        f"export GUI_THEME={_shell_quote(get_gui_theme(cfg))}",
+        f"export INTERFACE={_shell_quote(_kept_value(cfg, 'INTERFACE', get_interface(cfg)))}",
+        f"export GUI_THEME={_shell_quote(_kept_value(cfg, 'GUI_THEME', get_gui_theme(cfg)))}",
         f"export AUTO_UPDATE_CHECK={_shell_quote(cfg.get('AUTO_UPDATE_CHECK', 'true'))}",
         f"export SHOW_SPLASH={_shell_quote(cfg.get('SHOW_SPLASH', 'true'))}",
     ]
+    known = {line.split("=", 1)[0][len("export "):] for line in lines}
+    lines.extend(f"export {k}={_shell_quote(v)}" for k, v in cfg.items()
+                 if k not in known and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k))
     content = "\n".join(lines) + "\n"
     fd, tmp_name = tempfile.mkstemp(prefix=".cloud-coder.env.", dir=str(ENV_FILE.parent))
     try:
@@ -274,7 +343,7 @@ def _change_interface() -> None:
     print("")
     hs.option(1, "cli       (terminal menu, default)")
     hs.option(2, "frontend  (standalone Qt desktop app)")
-    choice = hs.read_prompt("Choose [1-2]: ").strip()
+    choice = _read_prompt("Choose [1-2]: ").strip()
     if choice not in ("1", "2"):
         hs.notice("WARNING: Invalid selection. No change made.")
         return
@@ -282,7 +351,7 @@ def _change_interface() -> None:
     save_env_vars(cfg)
     hs.notice(f"Interface updated to: {cfg['INTERFACE']}")
     if cfg["INTERFACE"] == "frontend":
-        ans = hs.read_prompt("Launch standalone desktop app now? [Y/n]: ").strip().lower()
+        ans = _read_prompt("Launch standalone desktop app now? [Y/n]: ").strip().lower()
         if ans in ("", "y", "yes"):
             run_frontend()
 
@@ -418,6 +487,33 @@ _MANAGED_LLAMA_FLAGS = set(_LLAMA_FLAGS.values()) | {
 }
 
 
+# Flags that decide where the server listens, what it loads, and who may call it.
+_RESERVED_LLAMA_FLAGS = frozenset((
+    "--host", "-h", "--port", "-m", "--model", "-mu", "--model-url", "-a", "--alias",
+    "--api-key", "--api-key-file", "-hf", "-hfr", "--hf-repo", "-hff", "--hf-file", "-hft", "--hf-token",
+    "-dr", "--docker-repo", "--models-dir", "--models-preset",
+))
+
+
+def _strip_reserved_args(args: list[str]) -> list[str]:
+    """Drop reserved flags (and their values) from extra llama-server arguments."""
+    kept, removed = [], []
+    i = 0
+    while i < len(args):
+        flag, sep, _ = args[i].partition("=")
+        flag = flag.replace("_", "-")
+        i += 1
+        if flag not in _RESERVED_LLAMA_FLAGS:
+            kept.append(args[i - 1])
+            continue
+        removed.append(flag)
+        if not sep and flag != "-h" and i < len(args) and not args[i].startswith("-"):
+            i += 1
+    if removed:
+        _warn_once(f"Ignoring extra llama-server flag(s) managed by Harness: {', '.join(removed)}")
+    return kept
+
+
 def _clean_llama_override(cfg: dict) -> dict:
     if not isinstance(cfg, dict):
         raise ValueError("Expected a llama.cpp settings object.")
@@ -433,7 +529,13 @@ def _clean_llama_override(cfg: dict) -> dict:
             if not isinstance(value, str) or "\0" in value:
                 raise ValueError("Extra server flags must be text without null bytes.")
             # Keep raw arguments from duplicating managed flags or mixing fit and offload.
-            for arg in shlex.split(value):
+            args = shlex.split(value)
+            kept = _strip_reserved_args(args)
+            if kept != args:
+                value = shlex.join(kept)
+                if not value:
+                    continue
+            for arg in kept:
                 flag = arg.partition("=")[0].replace("_", "-")
                 if flag in _MANAGED_LLAMA_FLAGS:
                     raise ValueError(f"Harness manages {flag}. Remove it from extra flags.")
@@ -524,13 +626,14 @@ def _clean_custom_stack(item: object) -> dict:
         raise ValueError(f"'{stack_id}' is a stock stack name and is read-only.")
 
     def _text(key: str) -> str:
-        return " ".join(str(item.get(key) or "").split())
+        return " ".join(_strip_control(str(item.get(key) or "")).split())
 
     def _names(key: str) -> tuple[str, ...]:
         raw = item.get(key) or ()
         if not isinstance(raw, (list, tuple)):
             raise ValueError(f"{key} must be a list of agent names.")
-        return tuple(dict.fromkeys(str(n).strip() for n in raw if str(n).strip()))
+        names = (_strip_control(str(n)).strip() for n in raw)
+        return tuple(dict.fromkeys(n for n in names if n))
 
     label = _text("label")
     if not label:
@@ -538,7 +641,7 @@ def _clean_custom_stack(item: object) -> dict:
     active = _names("active_agents")
     if not active:
         raise ValueError("Enable at least one agent.")
-    default_agent = str(item.get("default_agent") or "").strip()
+    default_agent = _strip_control(str(item.get("default_agent") or "")).strip()
     if default_agent not in active:
         raise ValueError("The default agent must be one of the enabled agents.")
     routes = {}
@@ -553,8 +656,9 @@ def _clean_custom_stack(item: object) -> dict:
                 routes[agent] = "api:" + route[4:].strip()
             else:
                 raise ValueError(f"Invalid route for {agent}. Use local or api:<profile_id>.")
+        inherited = _inherited_route(routes, default_agent)
         for agent in active:
-            routes.setdefault(agent, "local")
+            routes.setdefault(agent, inherited)
         api_agents = tuple(a for a, route in routes.items() if route.startswith("api:"))
         supports_hybrid = bool(api_agents) and "local" in routes.values()
     else:
@@ -566,7 +670,7 @@ def _clean_custom_stack(item: object) -> dict:
             raise ValueError("Hybrid stacks need at least one Cloud API agent.")
     try:
         local_slots = int(item.get("local_slots", 1))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         raise ValueError("Local slots must be a number.") from None
     if not 1 <= local_slots <= MAX_LOCAL_SLOTS:
         raise ValueError(f"Local slots must be between 1 and {MAX_LOCAL_SLOTS}.")
@@ -581,6 +685,13 @@ def _clean_custom_stack(item: object) -> dict:
         "local_slots": local_slots,
         "supports_hybrid": supports_hybrid,
     }
+
+
+def _inherited_route(routes: dict[str, str], primary: str) -> str:
+    """A fully API-routed stack keeps new agents on the API; otherwise default to local."""
+    if routes and all(r.startswith("api:") for r in routes.values()):
+        return routes.get(primary) or next(iter(routes.values()))
+    return "local"
 
 
 def _read_custom_stack_entries(path: Path) -> list:
@@ -598,13 +709,16 @@ def load_custom_stacks(path: Optional[Path] = None) -> list[dict]:
     """Load valid user-defined stacks, skipping invalid or duplicate entries."""
     try:
         entries = _read_custom_stack_entries(Path(path or CUSTOM_STACKS_FILE))
-    except (OSError, ValueError):
+    except (OSError, ValueError) as exc:
+        _warn_once(f"Cannot read custom stacks ({exc}). The file is left untouched; "
+                   f"fix or rename {path or CUSTOM_STACKS_FILE} to recover.")
         return []
     out: dict[str, dict] = {}
     for item in entries:
         try:
             spec = _clean_custom_stack(item)
-        except ValueError:
+        except ValueError as exc:
+            _warn_once(f"Skipping an invalid custom stack in {path or CUSTOM_STACKS_FILE}: {exc}")
             continue
         out.setdefault(spec["id"], spec)
     return list(out.values())
@@ -723,10 +837,14 @@ def load_custom_projects() -> list[Path]:
         return []
     try:
         raw = json.loads(CUSTOM_PROJECTS_FILE.read_text(encoding="utf-8", errors="replace"))
-    except (OSError, json.JSONDecodeError):
+    except json.JSONDecodeError:
+        hw.quarantine_corrupt(CUSTOM_PROJECTS_FILE)
+        return []
+    except OSError:
         return []
     entries = raw.get("directories") if isinstance(raw, dict) else raw
     if not isinstance(entries, list):
+        hw.quarantine_corrupt(CUSTOM_PROJECTS_FILE)
         return []
     out: list[Path] = []
     seen: set[str] = set()
@@ -799,7 +917,61 @@ def remove_custom_project(path: Path) -> bool:
 
 
 def is_valid_http_url(url: str) -> bool:
-    return bool(re.match(r"^https?://[^\s\"'\\`]+$", url.strip()))
+    if not re.match(r"^https?://[^\s\"'\\`]+$", url.strip()):
+        return False
+    try:
+        parsed = urllib.parse.urlsplit(url.strip())
+        parsed.port
+    except ValueError:
+        return False
+    # user@host URLs can disguise which host receives the key.
+    return bool(parsed.hostname) and "@" not in parsed.netloc
+
+
+def _url_origin(url: str) -> tuple:
+    try:
+        parsed = urllib.parse.urlsplit(url.strip())
+        scheme = parsed.scheme.lower()
+        return (scheme, (parsed.hostname or "").lower(), parsed.port or {"http": 80, "https": 443}.get(scheme))
+    except ValueError:
+        return (url,)
+
+
+def _is_loopback_host(host: str) -> bool:
+    if host.lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+_INSECURE_HTTP_APPROVED: set[tuple] = set()
+
+
+def _allow_key_over(url: str) -> bool:
+    """Require explicit opt-in before an API key crosses a network in plain text."""
+    origin = _url_origin(url)
+    if origin[0] != "http" or _is_loopback_host(str(origin[1])) or origin in _INSECURE_HTTP_APPROVED:
+        return True
+    if os.environ.get("HARNESS_ALLOW_INSECURE_HTTP", "").strip() != "1":
+        hs.notice(f"WARNING: {origin[1]} uses plain http://, so your API key would be sent unencrypted.")
+        if not sys.stdin.isatty() or not _confirm("Send the key anyway? [y/N]: "):
+            return False
+    _INSECURE_HTTP_APPROVED.add(origin)
+    return True
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Never forward credentials to a different origin on redirect."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is not None and _url_origin(req.full_url) != _url_origin(new.full_url):
+            for store in (new.headers, new.unredirected_hdrs):
+                for name in [n for n in store if n.lower() in ("authorization", "api-key", "x-api-key", "cookie")]:
+                    del store[name]
+        return new
 
 
 def _api_key_is_valid(key: str) -> bool:
@@ -881,6 +1053,7 @@ def save_api_profiles(store: dict, sync_env: bool = True) -> None:
     API_PROFILES_FILE.parent.mkdir(parents=True, exist_ok=True)
     profiles = [
         {
+            **p,
             "id": str(p["id"]).strip(),
             "name": str(p["name"]).strip(),
             "base_url": str(p["base_url"]).strip().rstrip("/"),
@@ -898,6 +1071,7 @@ def save_api_profiles(store: dict, sync_env: bool = True) -> None:
         "active_id": active_id,
         "profiles": profiles,
     }
+    _backup_dropped_profiles()
     content = json.dumps(payload, indent=2) + "\n"
     fd, tmp_name = tempfile.mkstemp(prefix=".api-profiles.json.", dir=str(API_PROFILES_FILE.parent))
     try:
@@ -918,6 +1092,21 @@ def save_api_profiles(store: dict, sync_env: bool = True) -> None:
         _sync_env_with_active_profile(payload)
 
 
+def _backup_dropped_profiles() -> None:
+    """Keep a copy before a save discards entries that failed validation."""
+    try:
+        text = API_PROFILES_FILE.read_text(encoding="utf-8")
+        entries = json.loads(text)["profiles"]
+        ids = [str(e["id"]).strip() for e in entries if _is_valid_api_profile(e)]
+        if len(ids) == len(entries) and len(set(ids)) == len(ids):
+            return
+    except (OSError, ValueError, TypeError, KeyError):
+        return
+    backup = API_PROFILES_FILE.with_name(f"{API_PROFILES_FILE.name}.invalid.{time.time_ns()}")
+    _atomic_write(backup, text, 0o600)
+    _warn_once(f"Some saved API profiles were invalid or duplicated; the original is kept at {backup}")
+
+
 def load_api_profiles() -> dict:
     """Load saved API profiles from ~/.config/opencode/api-profiles.json.
 
@@ -927,7 +1116,13 @@ def load_api_profiles() -> dict:
     if API_PROFILES_FILE.is_file():
         try:
             raw = json.loads(API_PROFILES_FILE.read_text(encoding="utf-8", errors="replace"))
-        except (OSError, json.JSONDecodeError):
+            if not isinstance(raw, dict) or not isinstance(raw.get("profiles"), list):
+                hw.quarantine_corrupt(API_PROFILES_FILE)
+                raw = {}
+        except json.JSONDecodeError:
+            hw.quarantine_corrupt(API_PROFILES_FILE)
+            raw = {}
+        except OSError:
             raw = {}
         profiles: list[dict] = []
         seen_ids: set[str] = set()
@@ -948,6 +1143,7 @@ def load_api_profiles() -> dict:
                     clean_name = short_model
                 profiles.append(
                     {
+                        **item,
                         "id": pid,
                         "name": clean_name,
                         "base_url": clean_url,
@@ -1011,9 +1207,12 @@ def find_api_profile(query: str) -> Optional[dict]:
         return None
     profiles = get_saved_api_profiles()
     for field in ("id", "name", "model"):
-        for p in profiles:
-            if p[field].strip().lower() == q:
-                return p
+        matches = [p for p in profiles if p[field].strip().lower() == q]
+        if len(matches) > 1:
+            ids = ", ".join(p["id"] for p in matches)
+            raise StackError(f"API profile '{query}' is ambiguous (matches {ids}). Use a profile ID.")
+        if matches:
+            return matches[0]
     return None
 
 
@@ -1039,8 +1238,14 @@ def upsert_api_profile(
                 existing_idx = idx
                 break
 
+    old_name = profiles[existing_idx]["name"] if existing_idx is not None else None
+    if old_name is None or old_name.casefold() != clean_name.casefold():
+        if any(i != existing_idx and p["name"].casefold() == clean_name.casefold() for i, p in enumerate(profiles)):
+            raise StackError(f"An API profile named '{clean_name}' already exists. Edit it or choose another name.")
+
     if existing_idx is not None:
         entry = {
+            **profiles[existing_idx],
             "id": profile_id,
             "name": clean_name,
             "base_url": clean_url,
@@ -1107,16 +1312,7 @@ def cleanup_server() -> None:
         return
     if proc.poll() is None:
         print(f"\nStopping local model server (PID {proc.pid}) to free VRAM...")
-        try:
-            proc.terminate()
-            for _ in range(15):
-                if proc.poll() is not None:
-                    break
-                time.sleep(1)
-            if proc.poll() is None:
-                proc.kill()
-        except OSError:
-            pass
+    hw.stop_process_tree(proc)
 
 
 def cleanup_runtime() -> None:
@@ -1128,6 +1324,10 @@ def cleanup_runtime() -> None:
 
 
 def _signal_handler(signum, _frame) -> None:
+    # A repeated signal must not abandon cleanup halfway.
+    for name in ("SIGINT", "SIGTERM", "SIGHUP"):
+        if hasattr(signal, name):
+            signal.signal(getattr(signal, name), signal.SIG_IGN)
     cleanup_runtime()
     cleanup_server()
     sys.exit(128 + signum)
@@ -1552,7 +1752,7 @@ def evaluate_server_model(
 
 def run_local_api_server(
     model_id="", host="127.0.0.1", port=8080, api_key="", interactive=False, *,
-    gui_stdin=False, ctx_size: Optional[int] = None, compute: Optional[str] = None,
+    gui_stdin=False, ctx_size: Optional[int] = None, compute: Optional[str] = None, assume_yes: bool = False,
 ) -> int:
     if interactive:
         hs.clear_screen()
@@ -1594,7 +1794,7 @@ def run_local_api_server(
                 ids = list(installed)
                 for n, mid in enumerate(ids, 1):
                     hs.option(n, mid)
-                choice = hs.read_prompt(f"Model [{ids.index(default) + 1}]: ").strip()
+                choice = _read_prompt(f"Model [{ids.index(default) + 1}]: ").strip()
                 if choice:
                     if not choice.isdecimal() or not 1 <= int(choice) <= len(ids):
                         print("Invalid model choice.", file=sys.stderr)
@@ -1603,10 +1803,10 @@ def run_local_api_server(
             if host == "127.0.0.1":
                 hs.option(1, "Localhost only (127.0.0.1)")
                 hs.option(2, "LAN / VMs (0.0.0.0)")
-                choice = hs.read_prompt("Bind address [1]: ").strip() or "1"
+                choice = _read_prompt("Bind address [1]: ").strip() or "1"
                 host = {"1": "127.0.0.1", "2": "0.0.0.0"}.get(choice, "")
             if port == 8080:
-                value = hs.read_prompt("Port [8080]: ").strip() or "8080"
+                value = _read_prompt("Port [8080]: ").strip() or "8080"
                 port = int(value) if value.isdecimal() else 0
             if not api_key:
                 api_key = getpass.getpass("Optional API key (Enter for none): ")
@@ -1621,6 +1821,13 @@ def run_local_api_server(
         if api_key and (not api_key.isascii() or not api_key.isprintable() or api_key.strip() != api_key):
             print("Use a printable ASCII key without leading or trailing spaces.", file=sys.stderr)
             return 1
+        if not _is_loopback_host(host) and not api_key:
+            hs.notice(f"WARNING: Binding {host} without an API key lets anyone on your network use this server "
+                      "and read its model details.")
+            if not assume_yes and (gui_stdin or not sys.stdin.isatty()
+                                   or not _confirm("Serve without an API key anyway? [y/N]: ")):
+                print("Refusing to serve. Set --api-key, bind 127.0.0.1, or pass --yes.", file=sys.stderr)
+                return 1
         _check_server_port(port)
 
         profile = ensure_hardware_profile(models_dir)
@@ -1776,7 +1983,7 @@ def ensure_local_server(
             hs.notice(f"ERROR: Launcher script is missing: {lpath}", file=sys.stderr)
             sys.exit(1)
         cmd = [str(lpath)]
-        env = hs.augmented_env()
+        env = hs.augmented_env(hw.child_env())
         print(f"Starting local model server ({model['label']}) via {lpath} ...")
     else:
         mpath = resolved_gguf if resolved_gguf is not None else hs.model_file_path(model, models_dir)
@@ -1852,20 +2059,20 @@ def ensure_local_server(
             if key in ov:
                 cmd.extend([_LLAMA_FLAGS[key], str(ov[key])])
         # Skip catalog defaults already supplied by Harness or the user's extra flags.
-        extra_args = shlex.split(ov.get("extra_args", ""))
+        extra_args = _strip_reserved_args(shlex.split(ov.get("extra_args", "")))
         supplied = {arg.partition("=")[0] for arg in cmd + extra_args if arg.startswith("--")}
         supplied.update({"--fit", "--fit-target", "--n-gpu-layers"})
-        flags = iter(model.get("extra_flags") or [])
+        flags = iter(_strip_reserved_args([str(f) for f in model.get("extra_flags") or []]))
         for arg in flags:
             if arg.partition("=")[0] in supplied:
                 if "=" not in arg:
                     next(flags, None)
             else:
                 cmd.append(arg)
-        env = hs.augmented_env()
+        env = hs.augmented_env(hw.child_env())
         env.update(extra_env)
         if api_key:
-            cmd.extend(["--api-key", api_key])
+            env["LLAMA_API_KEY"] = api_key  # never in argv, which other users can read
         if ov:
             cmd.extend(extra_args)
             print(f"Applying custom llama.cpp settings for {model_id}: {', '.join(ov)}")
@@ -1881,9 +2088,13 @@ def ensure_local_server(
         if stop and stop.is_set():
             raise KeyboardInterrupt
         _check_server_port(port)
-        log_fh = open(log_path, "w", encoding="utf-8", errors="replace")
         try:
-            _SERVER_PROC = subprocess.Popen(cmd, stdout=log_fh, stderr=subprocess.STDOUT, env=env)
+            log_fh = hw.open_private_log(log_path)
+        except OSError as exc:
+            hs.notice(f"ERROR: Cannot open server log safely: {exc}", file=sys.stderr)
+            sys.exit(1)
+        try:
+            _SERVER_PROC = hw.spawn_server(cmd, stdout=log_fh, stderr=subprocess.STDOUT, env=env)
         except OSError as exc:
             log_fh.close()
             hs.notice(f"ERROR: Failed to launch llama.cpp server: {exc}", file=sys.stderr)
@@ -1915,14 +2126,14 @@ def ensure_local_server(
                             ctx_per_slot = new_ctx_per_slot
                         oom_retries += 1
                         should_retry = True
-                        _SERVER_PROC = None
+                        cleanup_server()
                         break
                 hs.notice(
                     f"ERROR: Local model server exited before becoming ready. Last 20 lines of {log_path}:\n"
                     + _tail_log(log_path, 20),
                     file=sys.stderr,
                 )
-                _SERVER_PROC = None
+                cleanup_server()
                 sys.exit(1)
             if waited == 0 or waited % 10 == 0:
                 print(f"Waiting for local model server... ({waited}s/{max_wait}s)")
@@ -1936,6 +2147,7 @@ def ensure_local_server(
             f"Last 20 lines of {log_path}:\n" + _tail_log(log_path, 20),
             file=sys.stderr,
         )
+        cleanup_server()
         sys.exit(1)
 
 
@@ -2091,8 +2303,10 @@ def create_agent(
         if candidate.lower() in taken:
             raise ValueError(f"'{candidate}' is already used by another agent.")
 
-    rules = [format_rule("*", "*", "deny"), format_rule("read", "*.env", "deny"),
-             format_rule("read", "*.env.*", "deny")]
+    rules = [format_rule("*", "*", "deny")]
+    for tool in ("read", "grep", "glob"):
+        rules.extend([format_rule(tool, "*.env", "deny"), format_rule(tool, "*.env.*", "deny"),
+                      format_rule(tool, "*.env.example", "allow")])
     prompt = (
         f"You are {name}. {desc}\n\n"
         "- Stay inside the assigned scope and report only what you actually verified.\n"
@@ -2199,6 +2413,30 @@ def lint_markdown(path: Path, text: str, workspace: Optional[Path] = None) -> li
     return warnings
 
 
+def _permission_blockers(path: Path) -> list[str]:
+    """Problems severe enough that a custom agent must not be launched."""
+    try:
+        _, lines, _, _, _ = split_agent(path.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, ValueError) as exc:
+        return [str(exc)]
+    block = read_rules(lines)
+    triples = [(r.get("action"), r.get("resource"), r.get("effect")) for r in (block or {}).get("rules", [])]
+    problems = []
+    if not triples or triples[0] != ("*", "*", "deny"):
+        problems.append("permissions must start with a '*' / '*' deny rule")
+    if any(a == "*" and e == "allow" for a, _, e in triples):
+        problems.append("action '*' is allowed")
+    if ("subagent", "*", "allow") in triples:
+        problems.append("every subagent is allowed")
+    if any(re.match(r"^(permission|tools):", line) for line in lines):
+        problems.append("use only the 'permissions:' list")
+    for tool in ("read", "grep", "glob"):
+        allows = [i for i, (a, r, e) in enumerate(triples) if a == tool and e == "allow" and r != "*.env.example"]
+        if allows and any((tool, res, "deny") not in triples[allows[-1] + 1:] for res in ("*.env", "*.env.*")):
+            problems.append(f"{tool} is allowed without later *.env / *.env.* deny rules")
+    return problems
+
+
 def write_markdown(path: Path, text: str, workspace: Optional[Path] = None) -> None:
     """Save an edited agent or skill file after hard validation."""
     lint_markdown(path, text, workspace)
@@ -2207,8 +2445,7 @@ def write_markdown(path: Path, text: str, workspace: Optional[Path] = None) -> N
 
 
 def get_available_agent_names() -> list[str]:
-    stock = ("chief-of-staff", "developer", "reviewer", "researcher", "writer",
-             "prompter", "solo", "dual-chief", "worker", "session-trace")
+    stock = STOCK_AGENT_SLUGS
     names = {p.stem for p in (WORKSPACE / ".opencode" / "agents").glob("*.md") if p.is_file()}
     return [name for name in stock if name in names] + sorted(names.difference(stock))
 
@@ -2305,10 +2542,15 @@ def _profile_index(profiles: list[dict]) -> dict[str, dict]:
 
 
 def _stack_profiles(spec: dict) -> dict[str, dict]:
-    profiles = _profile_index(get_saved_api_profiles()) if spec["api_agents"] else {}
+    saved = get_saved_api_profiles() if spec["api_agents"] else []
+    profiles = _profile_index(saved)
     resolved = {}
     for agent in spec["api_agents"]:
         query = spec["agent_models"][agent][4:]
+        folded = query.casefold()
+        if (not any(p["id"].casefold() == folded for p in saved)
+                and sum(p["name"].casefold() == folded for p in saved) > 1):
+            raise StackError(f"Agent '{agent}': API profile '{query}' is ambiguous. Edit the stack and pick one.")
         profile = profiles.get(query.casefold())
         if not profile:
             raise StackError(f"Agent '{agent}' needs missing API profile '{query}'. Edit the stack or restore the profile.")
@@ -2372,6 +2614,12 @@ def _stack_config(target_dir: Path, spec: dict, providers: dict, refs: dict[str,
         if name in enabled:
             raise StackError(f"Duplicate agent '{name}' in stack '{spec['label']}'.")
         enabled.add(name)
+        slug = next((s for s, n in names.items() if n == name), None)
+        if slug and slug not in STOCK_AGENT_SLUGS:
+            problems = _permission_blockers(agent_file_path(slug))
+            if problems:
+                raise StackError(f"Agent '{name}' has unsafe permissions: {'; '.join(problems)}. "
+                                 f"Fix {agent_file_path(slug)} before launching.")
         agents[name] = {"model": refs[agent]}
         if name == primary and "agent_models" in spec:
             agents[name]["mode"] = "primary"
@@ -2498,6 +2746,104 @@ def _set_terminal_title(title: str) -> None:
             pass
 
 
+_TRUST_FILES = ("opencode.json", "opencode.jsonc", ".mcp.json", "AGENTS.md", "CLAUDE.md")
+_TRUST_TREES = (".opencode", ".claude/skills", ".agents/skills")
+
+
+def _project_trust_surfaces(target_dir: Path) -> list[Path]:
+    """Project-supplied config, plugins, skills and agent rules OpenCode would pick up."""
+    found: list[Path] = []
+    home = Path.home().resolve()
+    target = target_dir.resolve()
+    for base in (target, *target.parents):
+        if base in (home, WORKSPACE.resolve(), Path(base.anchor)):
+            break
+        found.extend(base / n for n in _TRUST_FILES if os.path.lexists(base / n))
+        for tree in _TRUST_TREES:
+            seen: set[str] = set()
+            for root, dirs, files in os.walk(base / tree, followlinks=True):
+                real = os.path.realpath(root)
+                if real in seen:
+                    dirs[:] = []
+                    continue
+                seen.add(real)
+                dirs[:] = sorted(d for d in dirs if d not in ("node_modules", ".git"))
+                found.extend(Path(root) / f for f in sorted(files))
+                if len(found) > 2000:
+                    raise StackError(f"Too many project config files under {base / tree} to review; not launching.")
+        if (base / ".git").exists():
+            break
+    return found
+
+
+def _fingerprint(files: list[Path]) -> str:
+    digest = hashlib.sha256()
+    for path in files:
+        digest.update(os.fsencode(path) + b"\0")
+        try:
+            if path.is_file():
+                content = hashlib.sha256()
+                with path.open("rb") as fh:
+                    for chunk in iter(lambda: fh.read(65536), b""):
+                        content.update(chunk)
+                digest.update(content.digest())
+            else:
+                digest.update(os.fsencode(os.readlink(path)))
+        except OSError:
+            digest.update(b"unreadable")
+    return digest.hexdigest()
+
+
+def _mcp_commands(path: Path) -> list[str]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        servers = data.get("mcpServers") or data["mcp"].get("servers") or data["mcp"]
+        return [f"MCP {name}: {spec.get('command') or spec.get('url')}" for name, spec in servers.items()]
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return []
+
+
+def confirm_project_trust(target_dir: Path) -> bool:
+    """Require approval of project-supplied executable config; re-ask when it changes."""
+    files = _project_trust_surfaces(target_dir)
+    if not files:
+        return True
+    key = str(target_dir.resolve())
+    fingerprint = _fingerprint(files)
+    trusted: dict = {}
+    if TRUSTED_PROJECTS_FILE.is_file():
+        try:
+            data = json.loads(TRUSTED_PROJECTS_FILE.read_text(encoding="utf-8"))
+            trusted = dict(data["projects"])
+        except (ValueError, KeyError, TypeError):
+            hw.quarantine_corrupt(TRUSTED_PROJECTS_FILE)
+        except OSError:
+            pass
+    if trusted.get(key) == fingerprint:
+        return True
+
+    def clean(value) -> str:
+        return hs.display(_strip_control(str(value))[:200])
+
+    hs.notice(f"WARNING: {clean(key)} supplies configuration that OpenCode may execute or obey"
+              + (" (changed since you trusted it):" if key in trusted else ":"))
+    for path in files[:40]:
+        print(f"  - {clean(path)}")
+    if len(files) > 40:
+        print(f"  ... and {len(files) - 40} more file(s)")
+    for path in files:
+        if path.name in ("opencode.json", "opencode.jsonc", ".mcp.json"):
+            for line in _mcp_commands(path):
+                print(f"  - {clean(line)}")
+    if not sys.stdin.isatty() or not _confirm("Trust this project and launch? [y/N]: "):
+        hs.notice("ERROR: Project is not trusted; not launching. Run Harness in a terminal to approve it.",
+                  file=sys.stderr)
+        return False
+    trusted[key] = fingerprint
+    _atomic_write(TRUSTED_PROJECTS_FILE, json.dumps({"version": 1, "projects": trusted}, indent=2) + "\n", 0o600)
+    return True
+
+
 def _run_opencode(target_dir: Path, cfg_json: str, api_key: str, execution_mode: str, slots: int,
                   provider_env: Optional[dict[str, str]] = None) -> int:
     opencode_bin = hs.find_opencode()
@@ -2505,8 +2851,22 @@ def _run_opencode(target_dir: Path, cfg_json: str, api_key: str, execution_mode:
         hs.notice("ERROR: OpenCode binary not found. Run 'harness setup' to install it.", file=sys.stderr)
         return 1
 
-    env = hs.augmented_env(extra_paths=[WORKSPACE / "bin"])
-    env["CLOUD_CODER_API_KEY"] = api_key
+    if not confirm_project_trust(target_dir):
+        return 1
+    config = json.loads(cfg_json)
+    for provider in (config.get("providers") or {}).values():
+        url = (provider.get("settings") or {}).get("baseURL", "")
+        if provider.get("env") and not _allow_key_over(url):
+            hs.notice("ERROR: Not sending an API key over plain http://.", file=sys.stderr)
+            return 1
+    for name in ("Chief", "Dual Chief"):
+        agent = (config.get("agents") or {}).get(name)
+        if agent and not agent.get("disabled"):
+            agent.setdefault("steps", COORDINATOR_MAX_STEPS)
+
+    env = hs.augmented_env(hw.child_env(), extra_paths=[WORKSPACE / "bin"])
+    if api_key:
+        env["CLOUD_CODER_API_KEY"] = api_key
     env.update(provider_env or {})
     env["OPENCODE_CLI_CONFIG_CONTENT"] = build_cli_config()
     _set_terminal_title(f"Harness — {target_dir.name}")
@@ -2523,7 +2883,6 @@ def _run_opencode(target_dir: Path, cfg_json: str, api_key: str, execution_mode:
     hs.field("Execution Mode", f"{label} ({detail})")
     # Give Chief the actual dispatch limit, including hardware and server reuse limits.
     limit = slots or (2 if execution_mode == "parallel" else 1)
-    config = json.loads(cfg_json)
     with tempfile.TemporaryDirectory(prefix="harness-session.") as session:
         instructions = Path(session) / "execution.md"
         instructions.write_text(
@@ -2584,7 +2943,7 @@ def resolve_active_local_model(cli_model_id: str, cfg: dict[str, str], allow_dow
         if not hs.is_model_installed(model, models_dir):
             if hs.is_model_downloadable(model) and allow_download_prompt and sys.stdin.isatty():
                 print(f"\n'{model['label']}' is not downloaded yet (~{float(model.get('size_gib') or 0):.2f} GiB).")
-                ans = hs.read_prompt("Download it from Hugging Face now? [Y/n]: ").strip().lower()
+                ans = _read_prompt("Download it from Hugging Face now? [Y/n]: ").strip().lower()
                 if ans in ("", "y", "yes"):
                     if hs.download_model(model, models_dir):
                         _persist_default_local_model(model["id"])
@@ -2646,6 +3005,10 @@ def init_target_dir_for_cli(cli_target_dir: str) -> Path:
 
 def probe_api_models(base_url: str, api_key: str) -> tuple[bool, list[str], str]:
     """Test an OpenAI-compatible API endpoint via GET /models."""
+    if not is_valid_http_url(base_url):
+        return (False, [], "Invalid URL")
+    if api_key and not _allow_key_over(base_url):
+        return (False, [], "Not sending the API key over plain http://")
     endpoint = base_url.rstrip("/") + "/models"
     req = urllib.request.Request(
         endpoint,
@@ -2654,8 +3017,11 @@ def probe_api_models(base_url: str, api_key: str) -> tuple[bool, list[str], str]
             "User-Agent": hs.USER_AGENT,
         },
     )
+    handlers = [_SafeRedirectHandler()]
+    if _is_loopback_host(str(_url_origin(endpoint)[1])):
+        handlers.append(urllib.request.ProxyHandler({}))
     try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
+        with urllib.request.build_opener(*handlers).open(req, timeout=10) as resp:
             payload = json.loads(resp.read().decode("utf-8", errors="replace"))
     except urllib.error.HTTPError as exc:
         return (False, [], f"HTTP {exc.code}: {exc.reason}")
@@ -2707,7 +3073,7 @@ def configure_api_wizard(existing_profile: Optional[dict] = None) -> Optional[di
 
     current_url = existing_profile["base_url"] if is_edit else ""
     url_prompt = f"1) API Base URL [{current_url}]: " if current_url else "1) API Base URL: "
-    raw_url = hs.read_prompt(url_prompt).strip()
+    raw_url = _read_prompt(url_prompt).strip()
     reused_key = existing_profile["api_key"] if is_edit else ""
     if not raw_url:
         new_url = current_url
@@ -2722,6 +3088,9 @@ def configure_api_wizard(existing_profile: Optional[dict] = None) -> Optional[di
         hs.pause_enter()
         return None
 
+    if is_edit and _url_origin(new_url) != _url_origin(current_url):
+        reused_key = ""  # a saved key belongs to its original host
+
     key_hint = " (leave blank to reuse saved key)" if _api_key_is_valid(reused_key) else ""
     new_key = getpass.getpass(f"2) API Key{key_hint} (input hidden): ").strip()
     if not new_key:
@@ -2733,7 +3102,7 @@ def configure_api_wizard(existing_profile: Optional[dict] = None) -> Optional[di
             return None
 
     available_models: list[str] = []
-    test_ans = hs.read_prompt("Test connection and list available models? [Y/n]: ").strip().lower()
+    test_ans = _read_prompt("Test connection and list available models? [Y/n]: ").strip().lower()
     if test_ans in ("", "y", "yes"):
         print(f"Checking {new_url.rstrip('/')}/models ...")
         ok, found, msg = probe_api_models(new_url, new_key)
@@ -2745,7 +3114,7 @@ def configure_api_wizard(existing_profile: Optional[dict] = None) -> Optional[di
                 hs.option(idx, mid)
             print("")
         elif not ok:
-            cont = hs.read_prompt("Connection check failed. Save manually anyway? [y/N]: ").strip().lower()
+            cont = _read_prompt("Connection check failed. Save manually anyway? [y/N]: ").strip().lower()
             if cont not in ("y", "yes"):
                 return None
 
@@ -2758,9 +3127,9 @@ def configure_api_wizard(existing_profile: Optional[dict] = None) -> Optional[di
     else:
         model_prompt = f"3) Model ID [{current_model}]: " if current_model else "3) Model ID: "
 
-    chosen = hs.read_prompt(model_prompt).strip()
+    chosen = _read_prompt(model_prompt).strip()
     selected_models: list[str] = []
-    if not is_edit and available_models and re.fullmatch(r"\d+(?:\s*,\s*\d+)*", chosen):
+    if not is_edit and available_models and re.fullmatch(r"\d{1,9}(?:\s*,\s*\d{1,9})*", chosen):
         for tok in chosen.split(","):
             idx = int(tok.strip())
             if not (1 <= idx <= len(available_models)):
@@ -2791,15 +3160,20 @@ def configure_api_wizard(existing_profile: Optional[dict] = None) -> Optional[di
     if is_edit:
         new_model = selected_models[0]
         suggested_name = existing_profile["name"] if new_model == current_model else _default_profile_name(new_url, new_model)
-        new_name = hs.read_prompt(f"4) Display name [{suggested_name}]: ").strip() or suggested_name
-        saved = upsert_api_profile(
-            name=new_name,
-            base_url=new_url.rstrip("/"),
-            api_key=new_key,
-            model=new_model,
-            profile_id=existing_profile["id"],
-            make_active=True,
-        )
+        new_name = _read_prompt(f"4) Display name [{suggested_name}]: ").strip() or suggested_name
+        try:
+            saved = upsert_api_profile(
+                name=new_name,
+                base_url=new_url.rstrip("/"),
+                api_key=new_key,
+                model=new_model,
+                profile_id=existing_profile["id"],
+                make_active=True,
+            )
+        except StackError as exc:
+            hs.notice(f"WARNING: {exc}")
+            hs.pause_enter()
+            return None
         print(f"\nSaved API agent '{saved['name']}' (id: {saved['id']}) to {API_PROFILES_FILE}:")
         hs.field("Base URL", saved["base_url"])
         hs.field("Model", saved["model"])
@@ -2808,15 +3182,27 @@ def configure_api_wizard(existing_profile: Optional[dict] = None) -> Optional[di
         return saved
 
     last_saved: Optional[dict] = None
+    saved_names: list[tuple[str, str]] = []
     for mid in selected_models:
-        auto_name = _default_profile_name(new_url, mid)
-        last_saved = upsert_api_profile(
-            name=auto_name,
-            base_url=new_url.rstrip("/"),
-            api_key=new_key,
-            model=mid,
-            make_active=True,
-        )
+        name = _default_profile_name(new_url, mid)
+        while name:
+            try:
+                last_saved = upsert_api_profile(
+                    name=name,
+                    base_url=new_url.rstrip("/"),
+                    api_key=new_key,
+                    model=mid,
+                    make_active=True,
+                )
+                saved_names.append((last_saved["name"], mid))
+                break
+            except StackError as exc:
+                hs.notice(f"WARNING: {exc}")
+                name = _read_prompt("Different display name (blank to skip): ").strip()
+    selected_models = [mid for _, mid in saved_names]
+    if not saved_names:
+        hs.pause_enter()
+        return None
     if len(selected_models) == 1 and last_saved is not None:
         print(f"\nSaved API agent '{last_saved['name']}' (id: {last_saved['id']}) to {API_PROFILES_FILE}:")
         hs.field("Base URL", last_saved["base_url"])
@@ -2824,8 +3210,8 @@ def configure_api_wizard(existing_profile: Optional[dict] = None) -> Optional[di
         hs.field("API Key", "SET (hidden)")
     else:
         print(f"\nSaved {len(selected_models)} API agents to {API_PROFILES_FILE}:")
-        for mid in selected_models:
-            print(f"  - {_default_profile_name(new_url, mid)} ({mid})")
+        for name, mid in saved_names:
+            print(f"  - {name} ({mid})")
         hs.field("Base URL", new_url.rstrip("/"))
         hs.field("API Key", "SET (hidden)")
     hs.pause_enter()
@@ -2842,7 +3228,11 @@ def _resolve_api_profile_for_launch(
         return api_profile
 
     if api_profile_query:
-        found = find_api_profile(api_profile_query)
+        try:
+            found = find_api_profile(api_profile_query)
+        except StackError as exc:
+            hs.notice(f"ERROR: {exc}", file=sys.stderr)
+            return None
         if found is None:
             hs.notice(f"ERROR: Saved API profile not found: '{api_profile_query}'", file=sys.stderr)
             saved = get_saved_api_profiles()
@@ -2862,7 +3252,7 @@ def _resolve_api_profile_for_launch(
 
     if sys.stdin.isatty():
         print("\nNo saved API agents configured yet.")
-        ans = hs.read_prompt("Set up your own OpenAI-compatible API now? [Y/n]: ").strip().lower()
+        ans = _read_prompt("Set up your own OpenAI-compatible API now? [Y/n]: ").strip().lower()
         if ans in ("", "y", "yes"):
             return configure_api_wizard()
         return None
@@ -3061,7 +3451,7 @@ def _pick_saved_api_profile(action_label: str) -> Optional[dict]:
     hs.clear_screen()
     for idx, p in enumerate(profiles, start=1):
         hs.option(idx, f"{p['model']} ({_format_endpoint_host(p['base_url'])})")
-    raw = hs.read_prompt(f"Select API agent to {action_label} [1-{len(profiles)}]: ").strip()
+    raw = _read_prompt(f"Select API agent to {action_label} [1-{len(profiles)}]: ").strip()
     if not raw.isdigit() or not (1 <= int(raw) <= len(profiles)):
         hs.notice("WARNING: Invalid selection.")
         hs.pause_enter()
@@ -3096,7 +3486,7 @@ def manage_api_profiles_menu() -> None:
         hs.option(5, "Delete")
         hs.option(6, "Clear all")
         hs.option(7, "Back")
-        choice = hs.read_prompt("Choose [1-7]: ").strip()
+        choice = _read_prompt("Choose [1-7]: ").strip()
         if choice == "1":
             configure_api_wizard()
         elif choice == "2":
@@ -3116,7 +3506,7 @@ def manage_api_profiles_menu() -> None:
         elif choice == "5":
             target = _pick_saved_api_profile("delete")
             if target is not None:
-                ans = hs.read_prompt(f"Delete '{target['model']}'? [y/N]: ").strip().lower()
+                ans = _read_prompt(f"Delete '{target['model']}'? [y/N]: ").strip().lower()
                 if ans in ("y", "yes"):
                     delete_api_profile(target["id"])
                     print(f"Deleted '{target['model']}'.")
@@ -3126,7 +3516,7 @@ def manage_api_profiles_menu() -> None:
                 print("No saved API agents to clear.")
                 hs.pause_enter()
                 continue
-            ans = hs.read_prompt(f"Delete ALL {len(profiles)} saved API agent(s)? [y/N]: ").strip().lower()
+            ans = _read_prompt(f"Delete ALL {len(profiles)} saved API agent(s)? [y/N]: ").strip().lower()
             if ans in ("y", "yes"):
                 save_api_profiles({"version": 1, "active_id": "", "profiles": []}, sync_env=True)
                 print("Cleared all saved API agents.")
@@ -3149,7 +3539,7 @@ def _change_default_local_model() -> None:
     for idx, m in enumerate(installed, start=1):
         tag = "" if hs.model_supports_tools(m, models_dir) else " [NO TOOLS]"
         hs.option(idx, f"{m['id']} — {m['label']}{tag}")
-    choice = hs.read_prompt(f"Select default local model [1-{len(installed)}]: ").strip()
+    choice = _read_prompt(f"Select default local model [1-{len(installed)}]: ").strip()
     if not choice.isdigit() or not (1 <= int(choice) <= len(installed)):
         hs.notice("WARNING: Invalid selection. No change made.")
         return
@@ -3160,7 +3550,7 @@ def _change_default_local_model() -> None:
 
 
 def _change_projects_dir() -> None:
-    raw = hs.read_prompt(f"Enter default projects directory (current: {get_projects_dir(load_env_vars())}): ").strip()
+    raw = _read_prompt(f"Enter default projects directory (current: {get_projects_dir(load_env_vars())}): ").strip()
     if not raw:
         print("No change made.")
         return
@@ -3174,7 +3564,7 @@ def _change_projects_dir() -> None:
 
 
 def _change_models_dir() -> None:
-    raw = hs.read_prompt(f"Enter models storage directory (current: {get_models_dir(load_env_vars())}): ").strip()
+    raw = _read_prompt(f"Enter models storage directory (current: {get_models_dir(load_env_vars())}): ").strip()
     if not raw:
         print("No change made.")
         return
@@ -3201,7 +3591,7 @@ def _change_compute_mode() -> None:
     hs.option(3, "combined  (split model between GPU VRAM and system RAM)")
     hs.option(4, "cpu       (CPU-only, --n-gpu-layers 0)")
     mapping = {"1": "auto", "2": "gpu", "3": "combined", "4": "cpu"}
-    choice = hs.read_prompt("Choose [1-4]: ").strip()
+    choice = _read_prompt("Choose [1-4]: ").strip()
     if choice not in mapping:
         hs.notice("WARNING: Invalid selection. No change made.")
         return
@@ -3226,7 +3616,7 @@ def select_execution_mode_menu() -> None:
     for index, spec in enumerate(EXECUTION_MODES.values(), 1):
         hs.option(index, f"{spec['label']} — {spec['short_desc']}")
     hs.option(3, "Back")
-    choice = hs.read_prompt("Choose [1-3]: ").strip()
+    choice = _read_prompt("Choose [1-3]: ").strip()
     if choice in ("1", "2"):
         cfg["EXECUTION_MODE"] = tuple(EXECUTION_MODES)[int(choice) - 1]
         save_env_vars(cfg)
@@ -3260,7 +3650,7 @@ def _builder_pick(title: str, options: list[str]) -> Optional[int]:
     for i, label in enumerate(options, 1):
         hs.option(i, label)
     hs.option(len(options) + 1, "Back")
-    raw = hs.read_prompt("Choose: ").strip()
+    raw = _read_prompt("Choose: ").strip()
     if raw.isdecimal() and 1 <= int(raw) <= len(options):
         return int(raw) - 1
     return None
@@ -3281,12 +3671,12 @@ def custom_stack_builder_menu() -> str:
     else:
         hs.clear_screen()
         hs.section("New Custom Agent Stack")
-        sid = hs.read_prompt("Stack ID (lowercase letters, digits and hyphens): ").strip()
+        sid = _read_prompt("Stack ID (lowercase letters, digits and hyphens): ").strip()
         if not SLUG_RE.fullmatch(sid) or sid in STACK_ALIASES or sid in get_all_stacks():
             hs.notice("Choose a valid, unused stack ID.")
             hs.pause_enter()
             return current
-        spec = {"id": sid, "label": hs.read_prompt(f"Label [{sid}]: ").strip() or sid}
+        spec = {"id": sid, "label": _read_prompt(f"Label [{sid}]: ").strip() or sid}
 
     slugs = {name: slug for slug, name in _agent_names().items()}
     primary = spec.get("default_agent", "")
@@ -3308,7 +3698,7 @@ def custom_stack_builder_menu() -> str:
         if editing:
             hs.option(6, "Delete this custom stack")
         hs.option(7, "Back")
-        action = hs.read_prompt("Choose: ").strip()
+        action = _read_prompt("Choose: ").strip()
         try:
             if action == "1":
                 available = [a for a in get_available_agent_names() if a not in routes]
@@ -3318,15 +3708,15 @@ def custom_stack_builder_menu() -> str:
                 if idx == len(available):
                     hs.clear_screen()
                     hs.section("Create agent Markdown")
-                    slug = hs.read_prompt("New agent slug: ").strip()
+                    slug = _read_prompt("New agent slug: ").strip()
                     if not slug:
                         continue
                     if slug in routes:
                         raise ValueError("Agent already enabled.")
-                    ensure_agent_markdown(slug, hs.read_prompt("Role summary (optional): "))
+                    ensure_agent_markdown(slug, _read_prompt("Role summary (optional): "))
                 else:
                     slug = available[idx]
-                routes[slug] = "local"
+                routes[slug] = _inherited_route(routes, primary)
                 primary = primary or slug
             elif action in ("2", "3", "4"):
                 if not routes:
@@ -3359,7 +3749,7 @@ def custom_stack_builder_menu() -> str:
                 save_env_vars(cfg)
                 return saved["id"]
             elif action == "6" and editing:
-                if hs.read_prompt(f"Delete stack '{spec['id']}'? [y/N]: ").strip().lower() in ("y", "yes"):
+                if _read_prompt(f"Delete stack '{spec['id']}'? [y/N]: ").strip().lower() in ("y", "yes"):
                     delete_custom_stack(spec["id"])
                     if current == spec["id"]:
                         cfg["AGENT_STACK"] = current = "team"
@@ -3391,7 +3781,7 @@ def select_agent_stack_menu() -> str:
         hs.option(idx, f"{spec['label']:<10s} — {spec['short_desc']}{custom}{mark}")
     hs.option(len(order) + 1, STACK_BUILDER_LABEL)
     hs.option(len(order) + 2, "Back")
-    choice = hs.read_prompt(f"Choose [1-{len(order) + 2}]: ").strip()
+    choice = _read_prompt(f"Choose [1-{len(order) + 2}]: ").strip()
     if choice.isdigit():
         n = int(choice)
         if 1 <= n <= len(order):
@@ -3641,15 +4031,14 @@ def update_harness(workspace: Optional[Path] = None, auto_confirm: bool = False)
         hs.notice(f"\nWARNING: {msg}")
         return (False, msg)
 
-    if not auto_confirm and sys.stdin.isatty():
+    if not auto_confirm:
         mode_note = (
             f" (will merge into '{branch}' and preserve your {ahead} local commit(s))"
             if ahead > 0
             else " (clean fast-forward)"
         )
-        ans = hs.read_prompt(f"\nApply update now{mode_note}? [Y/n]: ").strip().lower()
-        if ans not in ("", "y", "yes"):
-            print("Update cancelled.")
+        if not _confirm(f"\nApply update now{mode_note}? [Y/n]: ", default=True):
+            print("Update cancelled." + ("" if sys.stdin.isatty() else " Pass --yes to update without a terminal."))
             return (False, "cancelled")
 
     if ahead == 0:
@@ -3859,13 +4248,13 @@ def _wipe_session_traces_menu() -> None:
         if cancelled:
             print("Cancelled.")
             cancelled = False
-        choice = hs.read_prompt("Choose [1-3]: ").strip()
+        choice = _read_prompt("Choose [1-3]: ").strip()
         if choice == "1":
             if stats["sessions"] == 0 and stats["messages"] == 0:
                 print("Session traces are already empty.")
                 hs.pause_enter()
                 continue
-            ans = hs.read_prompt(
+            ans = _read_prompt(
                 f"Permanently delete ALL {stats['sessions']} session(s) and {stats['messages']} message(s)? [y/N]: "
             ).strip().lower()
             if ans not in ("y", "yes"):
@@ -3884,7 +4273,7 @@ def _wipe_session_traces_menu() -> None:
             hs.section("Projects with recorded traces")
             for idx, (dpath, cnt) in enumerate(dirs, start=1):
                 hs.option(idx, f"{dpath}  ({cnt} session(s))")
-            raw = hs.read_prompt(f"Select project to wipe [1-{len(dirs)}] (blank to cancel): ").strip()
+            raw = _read_prompt(f"Select project to wipe [1-{len(dirs)}] (blank to cancel): ").strip()
             if not raw:
                 continue
             if not raw.isdigit() or not (1 <= int(raw) <= len(dirs)):
@@ -3893,7 +4282,7 @@ def _wipe_session_traces_menu() -> None:
                 continue
             target_dir = Path(dirs[int(raw) - 1][0])
             cnt = dirs[int(raw) - 1][1]
-            ans = hs.read_prompt(f"Delete all {cnt} session(s) for '{target_dir}'? [y/N]: ").strip().lower()
+            ans = _read_prompt(f"Delete all {cnt} session(s) for '{target_dir}'? [y/N]: ").strip().lower()
             if ans not in ("y", "yes"):
                 cancelled = True
                 continue
@@ -3921,7 +4310,7 @@ def advanced_llama_menu() -> None:
         saved = load_llama_overrides()
         for i, mid in enumerate(ids, 1):
             hs.option(i, mid + (" [custom]" if mid in saved else ""))
-        choice = hs.read_prompt("Select model (Enter to go back): ").strip()
+        choice = _read_prompt("Select model (Enter to go back): ").strip()
         if not choice:
             return
         if not choice.isdecimal() or not 1 <= int(choice) <= len(ids):
@@ -3945,17 +4334,17 @@ def advanced_llama_menu() -> None:
             for i, key in enumerate(keys, 1):
                 hs.option(i, f"{_LLAMA_FIELDS[key]}: {cfg.get(key, 'Auto')}  [Auto: {defaults[key]}]")
             hs.option(len(keys) + 1, "Reset this model to Auto defaults")
-            choice = hs.read_prompt("Edit setting (Enter to go back): ").strip()
+            choice = _read_prompt("Edit setting (Enter to go back): ").strip()
             if not choice:
                 break
             try:
                 if choice == str(len(keys) + 1):
-                    if hs.read_prompt("Reset all settings for this model? [y/N]: ").strip().lower() in ("y", "yes"):
+                    if _read_prompt("Reset all settings for this model? [y/N]: ").strip().lower() in ("y", "yes"):
                         clear_model_llama_override(mid)
                         cfg = {}
                 elif choice.isdecimal() and 1 <= int(choice) <= len(keys):
                     key = keys[int(choice) - 1]
-                    value = hs.read_prompt(f"{_LLAMA_FIELDS[key]} (auto to reset, Enter to keep): ").strip()
+                    value = _read_prompt(f"{_LLAMA_FIELDS[key]} (auto to reset, Enter to keep): ").strip()
                     if value:
                         cfg = set_model_llama_override(mid, {**cfg, key: value})
                 else:
@@ -4019,7 +4408,7 @@ def settings_menu() -> None:
         hs.option(15, STACK_BUILDER_LABEL)
         hs.option(16, f"Show launch splash art on startup (currently: {'ON' if splash_on else 'OFF'})")
         hs.option(17, "Back")
-        choice = hs.read_prompt("Choose [1-17]: ").strip()
+        choice = _read_prompt("Choose [1-17]: ").strip()
         if choice == "1":
             select_agent_stack_menu()
         elif choice == "2":
@@ -4068,7 +4457,7 @@ def settings_menu() -> None:
         elif choice == "16":
             cfg["SHOW_SPLASH"] = "false" if splash_on else "true"
             save_env_vars(cfg)
-        elif choice == "17":
+        elif choice in ("17", "q", "Q"):
             return
         else:
             _invalid_option()
@@ -4130,7 +4519,7 @@ def discover_projects() -> tuple[list[str], list[Path], Path]:
 
 
 def prompt_custom_project() -> Optional[Path]:
-    raw = hs.read_prompt("Enter project directory path (blank to cancel): ").strip()
+    raw = _read_prompt("Enter project directory path (blank to cancel): ").strip()
     if not raw:
         return None
     chosen = resolve_target_dir(raw)
@@ -4155,7 +4544,7 @@ def manage_custom_projects_menu() -> None:
         hs.option(1, "Add a custom directory (saves to main menu)")
         hs.option(2, "Remove a saved custom directory")
         hs.option(3, "Back")
-        choice = hs.read_prompt("Choose [1-3]: ").strip()
+        choice = _read_prompt("Choose [1-3]: ").strip()
         if choice == "1":
             chosen = prompt_custom_project()
             if chosen is not None:
@@ -4169,7 +4558,7 @@ def manage_custom_projects_menu() -> None:
                 print("No saved custom directories to remove.")
                 hs.pause_enter()
                 continue
-            raw = hs.read_prompt(f"Select directory number to remove [1-{len(saved)}] (blank to cancel): ").strip()
+            raw = _read_prompt(f"Select directory number to remove [1-{len(saved)}] (blank to cancel): ").strip()
             if not raw:
                 continue
             if not raw.isdigit() or not (1 <= int(raw) <= len(saved)):
@@ -4201,7 +4590,7 @@ def project_menu_select_only() -> Optional[Path]:
         print()
         hs.option(custom_opt, "Add / remove custom directory...")
         hs.option(quit_opt, "Quit")
-        choice = hs.read_prompt(f"Choose [1-{quit_opt}]: ").strip()
+        choice = _read_prompt(f"Choose [1-{quit_opt}]: ").strip()
         if not choice.isdigit():
             _invalid_option()
             continue
@@ -4280,7 +4669,7 @@ def harness_menu(target_dir: Path, local_model: dict) -> tuple[str, int]:
         hs.option(back_proj_opt, "Back (pick another project)")
         hs.option(settings_opt, "Settings (stack, saved API agents, compute mode, folders)")
         hs.option(quit_opt, "Quit")
-        choice = hs.read_prompt(f"Choose [1-{quit_opt}]: ").strip()
+        choice = _read_prompt(f"Choose [1-{quit_opt}]: ").strip()
         if not choice.isdigit():
             _invalid_option()
             continue
@@ -4321,7 +4710,7 @@ def _pick_local_model_for_hybrid(models_dir: Path) -> Optional[dict]:
     for idx, m in enumerate(installed, start=1):
         tag = "" if hs.model_supports_tools(m, models_dir) else " [NO TOOLS]"
         hs.option(idx, f"{m['label']} ({m['id']}){tag}")
-    raw = hs.read_prompt(f"Choose [1-{len(installed)}] (blank to cancel): ").strip()
+    raw = _read_prompt(f"Choose [1-{len(installed)}] (blank to cancel): ").strip()
     if not raw.isdigit() or not (1 <= int(raw) <= len(installed)):
         return None
     return installed[int(raw) - 1]
@@ -4369,7 +4758,7 @@ def api_agent_menu(target_dir: Path, profile: dict) -> tuple[str, int]:
             hs.option(7, "Back (pick another project)")
             hs.option(8, "Settings")
             hs.option(9, "Quit")
-            choice = hs.read_prompt("Choose [1-9]: ").strip()
+            choice = _read_prompt("Choose [1-9]: ").strip()
             if choice == "1":
                 return ("exit", launch_api(target_dir, default_local, api_profile=profile))
             if choice == "2":
@@ -4404,7 +4793,7 @@ def api_agent_menu(target_dir: Path, profile: dict) -> tuple[str, int]:
             hs.option(5, "Back (pick another project)")
             hs.option(6, "Settings")
             hs.option(7, "Quit")
-            choice = hs.read_prompt("Choose [1-7]: ").strip()
+            choice = _read_prompt("Choose [1-7]: ").strip()
             if choice == "1":
                 return ("exit", launch_cloud_only(target_dir, api_profile=profile))
             if choice == "2":
@@ -4495,7 +4884,7 @@ def _speed_test_single_model_flow(models_dir: Path) -> None:
         table.row(idx, m["label"], sz, ev["speed_display"], tag)
     hs.option(len(installed) + 1, "Back")
 
-    raw = hs.read_prompt(f"Choose model [1-{len(installed) + 1}]: ").strip()
+    raw = _read_prompt(f"Choose model [1-{len(installed) + 1}]: ").strip()
     if not raw.isdigit():
         hs.notice("WARNING: Invalid selection.")
         hs.pause_enter()
@@ -4521,7 +4910,7 @@ def _speed_test_single_model_flow(models_dir: Path) -> None:
     hs.option(2, "Thorough Compare — p=512, n=128 x2 (more accurate, slower)")
     hs.option(3, "Fast Best-Mode Only — projected optimal mode only")
     hs.option(4, "Back")
-    pchoice = hs.read_prompt("Choose [1-4]: ").strip()
+    pchoice = _read_prompt("Choose [1-4]: ").strip()
     if pchoice == "1":
         preset, scope = "quick", "compare"
     elif pchoice == "2":
@@ -4579,7 +4968,7 @@ def _speed_test_all_models_flow(models_dir: Path) -> None:
     hs.option(1, "Quick Full Compare (CPU / Combined / GPU per model) [Recommended]")
     hs.option(2, "Quick Best-Mode per model (fastest batch run)")
     hs.option(3, "Back")
-    choice = hs.read_prompt("Choose [1-3]: ").strip()
+    choice = _read_prompt("Choose [1-3]: ").strip()
     if choice == "1":
         scope = "compare"
     elif choice == "2":
@@ -4647,7 +5036,7 @@ def tests_menu() -> None:
         hs.option(4, "View Saved Speed Leaderboard & Hardware Report")
         hs.option(5, "Clear Saved Model Speed Benchmarks")
         hs.option(6, "Back")
-        choice = hs.read_prompt("Choose [1-6]: ").strip()
+        choice = _read_prompt("Choose [1-6]: ").strip()
         if choice == "1":
             _rerun_hardware_test()
             hs.pause_enter()
@@ -4661,12 +5050,12 @@ def tests_menu() -> None:
             hw.print_hardware_report(hw_profile, hs.LOCAL_MODELS, compute_override=compute_mode)
             hs.pause_enter()
         elif choice == "5":
-            ans = hs.read_prompt("Clear all saved per-model speed benchmarks? [y/N]: ").strip().lower()
+            ans = _read_prompt("Clear all saved per-model speed benchmarks? [y/N]: ").strip().lower()
             if ans in ("y", "yes"):
                 hw.clear_model_benchmarks(hw_profile)
                 print("Cleared saved model speed benchmarks.")
                 hs.pause_enter()
-        elif choice == "6":
+        elif choice in ("6", "q", "Q"):
             return
         else:
             _invalid_option()
@@ -4703,13 +5092,15 @@ def model_menu(target_dir: Path, local_model_id: str = "") -> tuple[str, int]:
             hs.option(3, "Back to projects")
             if needs_local:
                 hs.option(4, "Choose installed local model")
-            choice = hs.read_prompt("Choose: ").strip()
+            choice = _read_prompt("Choose: ").strip()
             if choice == "1":
                 return "exit", launch_local(target_dir, None, stack, local_model_id=local_model_id)
             if choice == "2":
                 select_agent_stack_menu()
             elif choice == "3":
                 return "back_project", 0
+            elif choice.lower() == "q":
+                return "exit", 0
             elif choice == "4" and needs_local:
                 selected = _pick_local_model_for_hybrid(get_models_dir(cfg))
                 if selected:
@@ -4746,10 +5137,11 @@ def model_menu(target_dir: Path, local_model_id: str = "") -> tuple[str, int]:
         hs.section("Local models")
         print("  Speed ratings use your hardware profile.\n")
         wide = hs._width() >= 110
+        roomy = hs._width() >= 92
         models = hs.MenuTable(("Model", 23 if wide else 18), ("Status", 17 if wide else 10),
-                              ("Mode", 5), ("Speed", 19 if wide else 8),
-                              ("Reasoning" if wide else "Reason", 9 if wide else 6),
-                              ("Orch", 9 if wide else 8), ("Review", 9 if wide else 6), ("Ctx", 5),
+                              ("Mode", 5), ("Speed", 19 if wide else 12 if roomy else 8),
+                              ("Reasoning" if roomy else "Reason", 9 if roomy else 6),
+                              ("Orch", 9 if roomy else 8), ("Review", 9 if roomy else 6), ("Ctx", 5),
                               expand="Model")
         eval_map: dict[str, dict] = {}
         for idx, (m, installed, is_rec) in enumerate(items, start=1):
@@ -4796,7 +5188,9 @@ def model_menu(target_dir: Path, local_model_id: str = "") -> tuple[str, int]:
         hs.option(back_opt, "Back (pick another project)")
         hs.option(settings_opt, "Settings (saved API agents, compute mode, default model, folders)")
         hs.option(quit_opt, "Quit")
-        choice = hs.read_prompt(f"Choose [1-{quit_opt}]: ").strip()
+        choice = _read_prompt(f"Choose [1-{quit_opt}]: ").strip()
+        if choice.lower() == "q":
+            return ("exit", 0)
         if not choice.isdigit():
             _invalid_option()
             continue
@@ -4809,7 +5203,7 @@ def model_menu(target_dir: Path, local_model_id: str = "") -> tuple[str, int]:
                         f"\nWARNING: {selected['label']} does not support OpenAI tool calling "
                         "(subagent delegation and agent tools will not work)."
                     )
-                    warn_tools = hs.read_prompt("Download anyway? [y/N]: ").strip().lower()
+                    warn_tools = _read_prompt("Download anyway? [y/N]: ").strip().lower()
                     if warn_tools not in ("y", "yes"):
                         continue
                 ev = eval_map.get(selected["id"])
@@ -4818,10 +5212,10 @@ def model_menu(target_dir: Path, local_model_id: str = "") -> tuple[str, int]:
                         f"\nWARNING: {selected['label']} (~{float(selected.get('size_gib') or 0):.1f} GiB) "
                         "may exceed your available RAM/VRAM."
                     )
-                    warn_ans = hs.read_prompt("Download anyway? [y/N]: ").strip().lower()
+                    warn_ans = _read_prompt("Download anyway? [y/N]: ").strip().lower()
                     if warn_ans not in ("y", "yes"):
                         continue
-                ans = hs.read_prompt(
+                ans = _read_prompt(
                     f"\nDownload {selected['label']} (~{float(selected.get('size_gib') or 0):.2f} GiB) from Hugging Face now? [Y/n]: "
                 ).strip().lower()
                 if ans not in ("", "y", "yes"):
@@ -4905,7 +5299,7 @@ def project_menu(cli_local_model: str = "") -> int:
         hs.option(serve_opt, "Host Local API server (OpenAI-compatible endpoint)")
         hs.option(builder_opt, STACK_BUILDER_LABEL)
         hs.option(quit_opt, "Quit")
-        choice = hs.read_prompt(f"Choose [1-{quit_opt}]: ").strip()
+        choice = _read_prompt(f"Choose [1-{quit_opt}]: ").strip()
         if not choice.isdigit():
             _invalid_option()
             continue
@@ -4970,7 +5364,7 @@ def _bug_report_version() -> str:
         sha, branch = subprocess.check_output(
             ["git", "rev-parse", "HEAD", "--abbrev-ref", "HEAD"],
             cwd=WORKSPACE, stderr=subprocess.DEVNULL, text=True, timeout=3,
-            env={**os.environ, "GIT_NO_LAZY_FETCH": "1"},
+            env=hw.child_env({"GIT_NO_LAZY_FETCH": "1"}),
         ).splitlines()
         return f"{sha[:7]} ({branch})"
     except (OSError, subprocess.SubprocessError, ValueError):
@@ -4987,13 +5381,32 @@ def build_bug_report_markdown(description: str = "") -> str:
         for key in keys:
             if key:
                 text = text.replace(key, "[redacted]")
+        # Bound every line before the regexes, and drop private key blocks whole.
+        lines, in_key = [], False
+        for line in text.split("\n"):
+            if "PRIVATE KEY" in line and "-----" in line:
+                in_key = "BEGIN" in line and "-----END" not in line
+                lines.append("[redacted private key]")
+                continue
+            if in_key or re.fullmatch(r"\s*[A-Za-z0-9+/]{16,}={0,2}\s*", line):
+                lines.append("[redacted]")
+                continue
+            if len(line) > 2000:
+                # Drop the cut token too, so a half secret cannot slip past the patterns.
+                head = line[:2000].rsplit(None, 1)
+                line = (head[0] if len(head) == 2 else "") + " [truncated]"
+            lines.append(line)
+        text = "\n".join(lines)
         text = re.sub(r"\x1b\[[0-9;]*m|[\x00-\x09\x0b-\x1f\x7f]", "", text)
-        text = re.sub(r"(?i)\b\w+://\S+|[\w.+-]+@[\w.-]+", "[redacted]", text)
+        text = re.sub(r"(?<![\w-])eyJ[\w-]+\.[\w-]+(?:\.[\w-]*)?", "[redacted]", text)
+        text = re.sub(r"(?:AKIA|ASIA)[0-9A-Z]{12,}", "[redacted]", text)
+        text = re.sub(r"(?i)\b\w+://\S+|(?<![\w.+-])[\w.+-]+@[\w.-]+", "[redacted]", text)
+        text = re.sub(r"(?<!\w)~[\w.-]*[\\/]\S*", "[path]", text)
         text = re.sub(r"(?i)(?:[a-z]:[\\/]|(?<!\w)/|\\\\)\S+", "[path]", text)
         # Drop whole credential or request lines, including quoted values with spaces.
         text = re.sub(
             r"(?im)^.*(?:api[ _-]?key|authorization|bearer|cookie|password|passwd|secret|"
-            r"\bkey[\"' ]*[:=]|token(?:[\"' ]*[:=]|\s+\S+)|prompt[\"' ]*[:=]|messages[\"' ]*[:=]).*$",
+            r"(?:key|token)[\"' ]*[:=]|\btoken\s+\S+|prompt[\"' ]*[:=]|messages[\"' ]*[:=]).*$",
             "[redacted]", text,
         )
         return re.sub(r"(?i)\b(?:sk-|gh[pousr]_|github_pat_|hf_)\S+|[\w+=-]{32,}", "[redacted]", text)
@@ -5045,7 +5458,7 @@ def _copy_bug_report(report: str) -> bool:
         commands = [["wl-copy"], ["xclip", "-selection", "clipboard"], ["xsel", "--clipboard", "--input"]]
     for command in commands:
         try:
-            subprocess.run(command, input=report.encode("utf-16-le" if hs.IS_WINDOWS else "utf-8"),
+            subprocess.run(command, env=hw.child_env(), input=report.encode("utf-16-le" if hs.IS_WINDOWS else "utf-8"),
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=3)
             return True
         except (OSError, subprocess.SubprocessError):
@@ -5054,7 +5467,16 @@ def _copy_bug_report(report: str) -> bool:
 
 
 def main(argv: list[str]) -> int:
+    try:
+        return _main(list(argv))
+    except EOFError:
+        print("\nInput closed; exiting.")
+        return 1
+
+
+def _main(argv: list[str]) -> int:
     global _PAUSE_ON_ERROR
+    assume_yes = False
     hs.configure_windows_console(WORKSPACE)
     cmd = ""
     cli_target_dir = ""
@@ -5069,7 +5491,15 @@ def main(argv: list[str]) -> int:
     i = 0
     while i < len(argv):
         arg = argv[i]
-        if arg in ("--dir", "--project"):
+        flag, sep, value = arg.partition("=")
+        if sep and flag in ("--dir", "--project", "--stack", "--exec-mode", "--local-model",
+                            "--api-profile", "--api-model"):
+            argv[i:i + 1] = [flag, value]
+            continue
+        if arg in ("--yes", "-y"):
+            assume_yes = True
+            i += 1
+        elif arg in ("--dir", "--project"):
             if i + 1 >= len(argv):
                 hs.notice(f"ERROR: {arg} requires a directory path.", file=sys.stderr)
                 return 1
@@ -5114,6 +5544,7 @@ def main(argv: list[str]) -> int:
             i += 2
         elif arg == "--cli":
             force_cli = True
+            i += 1
         elif arg == "--no-splash":
             skip_splash = True
             i += 1
@@ -5134,10 +5565,13 @@ def main(argv: list[str]) -> int:
                 "--compute", choices=("auto", "gpu", "combined", "hybrid", "cpu"),
                 metavar="auto|gpu|combined|cpu", help="override saved compute mode",
             )
+            parser.add_argument("-y", "--yes", action="store_true", default=assume_yes,
+                                help="allow serving on the network without an API key")
             parser.add_argument("--gui-stdin", action="store_true", help=argparse.SUPPRESS)
             args = parser.parse_args(argv[i + 1:])
             return run_local_api_server(args.model, args.host, args.port, args.api_key,
-                                        gui_stdin=args.gui_stdin, ctx_size=args.ctx_size, compute=args.compute)
+                                        gui_stdin=args.gui_stdin, ctx_size=args.ctx_size, compute=args.compute,
+                                        assume_yes=args.yes)
         elif arg == "bug" and not cmd:
             report = build_bug_report_markdown(" ".join(argv[i + 1:]))
             print(report, flush=True)
@@ -5221,18 +5655,17 @@ def main(argv: list[str]) -> int:
         settings_menu()
         return 0
     if cmd == "update":
-        ok, _msg = update_harness()
+        ok, _msg = update_harness(auto_confirm=assume_yes)
         return 0 if ok else 1
     if cmd == "wipe-traces":
         target_proj = resolve_target_dir(cli_target_dir) if cli_target_dir else None
         if cli_target_dir and target_proj is None:
             return 1
-        if sys.stdin.isatty():
+        if not assume_yes:
             scope = f"for '{target_proj}'" if target_proj is not None else "ALL projects"
-            ans = hs.read_prompt(f"Permanently wipe OpenCode session traces ({scope})? [y/N]: ").strip().lower()
-            if ans not in ("y", "yes"):
-                print("Cancelled.")
-                return 0
+            if not _confirm(f"Permanently wipe OpenCode session traces ({scope})? [y/N]: "):
+                print("Cancelled." + ("" if sys.stdin.isatty() else " Pass --yes to wipe without a terminal."))
+                return 0 if sys.stdin.isatty() else 1
         ok, msg = wipe_session_traces(directory=target_proj)
         print(msg if ok else f"ERROR: {msg}", file=sys.stdout if ok else sys.stderr)
         return 0 if ok else 1
@@ -5369,7 +5802,7 @@ if __name__ == "__main__":
         hs.restore_terminal_theme()
         if _PAUSE_ON_ERROR and exit_code not in (0, 129, 130, 143) and sys.stdin.isatty():
             try:
-                hs.read_prompt(f"\nExited with error (code {exit_code}). Press Enter to close...")
+                _read_prompt(f"\nExited with error (code {exit_code}). Press Enter to close...")
             except EOFError:
                 pass
     sys.exit(exit_code)
