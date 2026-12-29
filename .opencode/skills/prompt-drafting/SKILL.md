@@ -10,7 +10,7 @@ description: Use when drafting a copy-pasteable prompt for Chief (or a standalon
 4. Ask 1–2 short `question`s only for genuine scope or preference forks—never for facts visible in top-level docs.
 
 ### Output Format
-Output **one clean fenced Markdown prompt block** framed as a delegation brief for `Chief` (delegating audits/reviews to `reviewer`, implementation to `developer`, web lookup to `researcher`):
+Output **one clean fenced Markdown prompt block** framed as a delegation brief for `Chief` (delegating audits/reviews to `reviewer`, implementation to `developer`, web lookup to `researcher`, and formatted Word/PDF generation to `writer`):
 - **Mode:** `Read-only audit (NO edits, NO deletions — findings report only)` OR `Implementation`
 - **Goal:** Preserve every owner requirement across turns
 - **Verified starting paths:** Real paths/docs only (zero unverified findings or speculative line numbers; frame prior claims as hypotheses to verify or disprove)

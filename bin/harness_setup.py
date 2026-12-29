@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import textwrap
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -1205,16 +1206,172 @@ def reload_local_models(custom_path: Optional[Path] = None) -> list[dict]:
 reload_local_models()
 
 
-def print_banner() -> None:
-    print(
-        """
- _  _   _   ___ _  _ ___ ___ ___
-| || | /_\\ | _ \\ \\| | __/ __/ __|
-| __ |/ _ \\|   / .` | _|\\__ \\__ \\
-|_||_/_/ \\_\\_|_\\_|\\_|___|___/___/
+def _enable_windows_ansi(stream) -> bool:
+    if not IS_WINDOWS:
+        return True
+    try:
+        import ctypes
 
-     agentic terminal platform (beta)"""
-    )
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.GetStdHandle(-12 if stream is sys.stderr else -11)
+        if handle in (0, -1):
+            return False
+        mode = ctypes.c_uint32()
+        if not kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+            return False
+        if mode.value & 0x0004:  # ENABLE_VIRTUAL_TERMINAL_PROCESSING
+            return True
+        return bool(kernel32.SetConsoleMode(handle, mode.value | 0x0004))
+    except Exception:
+        return False
+
+
+def _supports_color(stream=None) -> bool:
+    stream = stream or sys.stdout
+    force = os.environ.get("FORCE_COLOR", "").strip()
+    if "NO_COLOR" in os.environ or force == "0":
+        return False
+    if force == "1":
+        return True
+    if not stream.isatty() or os.environ.get("TERM", "").lower() == "dumb":
+        return False
+    return _enable_windows_ansi(stream)
+
+
+def _unicode(stream=None) -> bool:
+    encoding = (getattr(stream or sys.stdout, "encoding", None) or "").lower().replace("-", "")
+    return not IS_WINDOWS and encoding in ("utf8", "utf_8")
+
+
+def display(value, stream=None) -> str:
+    text = str(value)
+    if not _unicode(stream):
+        text = text.translate(str.maketrans("—–·→", "--|>"))
+        encoding = getattr(stream or sys.stdout, "encoding", None) or "ascii"
+        text = text.encode(encoding, "replace").decode(encoding)
+    return text
+
+
+def paint(text: str, code: str, stream=None) -> str:
+    return f"\033[{code}m{text}\033[0m" if _supports_color(stream) else text
+
+
+def _width() -> int:
+    return max(24, shutil.get_terminal_size().columns - 1)
+
+
+def divider(width: int) -> None:
+    rule = "─" if _unicode() else "-"
+    print(paint("  " + rule * min(width, _width() - 2), "2"))
+
+
+def print_banner() -> None:
+    name = "HARNESS"
+    subtitle = "Agentic terminal platform (beta)"
+    width = len(name) + len(subtitle) + 5
+    if _width() < width + 4:
+        print("\n  " + paint(name, "1;36"))
+        print("  " + subtitle)
+        return
+    tl, tr, bl, br, bar, side = "╭╮╰╯─│" if _unicode() else "++++-|"
+    edge = paint(side, "36")
+    print("\n  " + paint(tl + bar * width + tr, "36"))
+    print(f"  {edge} {paint(name, '1;36')}   {subtitle} {edge}")
+    print("  " + paint(bl + bar * width + br, "36"))
+
+
+def section(title: str) -> None:
+    title = display(title)
+    print("\n  " + paint(title, "1;36"))
+    divider(max(40, len(title)))
+
+
+def field(label: str, value) -> None:
+    print("  " + paint(f"{label:<16}", "1") + "  " + display(value))
+
+
+def read_prompt(label: str) -> str:
+    marker = "›" if _unicode() else ">"
+    spacing = "\n  " if label.startswith("\n") else "  "
+    return input(spacing + paint(marker + " " + display(label).strip(), "1;36") + " ")
+
+
+def option(number: int, label: str) -> None:
+    prefix = paint(f"{number:>3})", "1;36")
+    lines = textwrap.wrap(display(label), max(16, _width() - 6), break_on_hyphens=False, break_long_words=False)
+    print(" " + prefix + " " + "\n      ".join(lines))
+
+
+def notice(message: str, *, file=None) -> None:
+    stream = file or sys.stdout
+    label, _, detail = message.strip().partition(":")
+    color = "1;31" if label == "ERROR" else "1;33"
+    print("  " + paint(f"[{label}]", color, stream), display(detail.strip(), stream), file=stream)
+
+
+def status_badge(ready: bool, detail="", optional="") -> str:
+    if ready:
+        return paint("[OK]", "32") + (f"  {detail}" if detail else "")
+    return paint("[MISSING]", "33") + (f"  (optional: {optional})" if optional else "")
+
+
+def clipped(value: str, width: int) -> str:
+    if len(value) <= width:
+        return value
+    suffix = "…" if _unicode() else "..."
+    return value[:width - len(suffix)] + suffix
+
+
+def hardware_summary(profile: dict) -> str:
+    return hhw.format_hardware_summary(profile).removeprefix("Hardware: ")
+
+
+class MenuTable:
+    """Choose one layout per table and clip long cells before applying color."""
+
+    def __init__(self, *columns, expand=None):
+        self.labels, widths = zip(*columns)
+        self.widths = list(widths)
+        width = 6 + sum(self.widths) + len(columns) - 1
+        self.available = _width()
+        self.compact = width > self.available
+        if not self.compact:
+            if expand:
+                self.widths[self.labels.index(expand)] += self.available - width
+                width = self.available
+            print(paint("   #  " + self._cells(self.labels), "1"))
+            divider(width - 2)
+
+    @staticmethod
+    def _badge(value: str) -> str:
+        if value.startswith(("[Ready]", "[INSTALLED]", "[API Ready]", "[Tuned]")):
+            return paint(value, "32")
+        if value.startswith(("[Install", "[+", "[Outdated", "[NO TOOLS]", "NO TOOLS")):
+            return paint(value, "33")
+        return value
+
+    def _cells(self, values) -> str:
+        return " ".join(self._badge(clipped(v, w).ljust(w)) for v, w in zip(values, self.widths)).rstrip()
+
+    def row(self, number: int, *values) -> None:
+        values = tuple(display(v) for v in values)
+        if self.compact:
+            option(number, values[0])
+            line = []
+            used = 6
+            for label, value in zip(self.labels[1:], values[1:]):
+                if not value:
+                    continue
+                item = value if label == "Status" else f"{label}: {value}"
+                if line and used + len(item) > self.available:
+                    print("      " + "   ".join(line))
+                    line, used = [], 6
+                line.append(self._badge(item) if label == "Status" else f"{label}: {self._badge(value)}")
+                used += len(item) + 3
+            if line:
+                print("      " + "   ".join(line))
+        else:
+            print(" " + paint(f"{number:>3})", "1;36") + " " + self._cells(values))
 
 
 def get_workspace(script_file: str) -> Path:
@@ -1753,17 +1910,17 @@ def configure_windows_console(workspace: Path) -> None:
 
 
 def _run_install_cmd(cmd: list[str], label: str) -> bool:
-    print(f"\n--> Installing {label}...")
+    section(f"Installing {label}")
     try:
         rc = subprocess.call(cmd, env=augmented_env())
     except FileNotFoundError as exc:
-        print(f"ERROR: Could not run installer for {label}: {exc}", file=sys.stderr)
+        notice(f"ERROR: Could not run installer for {label}: {exc}", file=sys.stderr)
         return False
     except KeyboardInterrupt:
         print(f"\nCancelled {label} installation.")
         return False
     if rc != 0:
-        print(f"ERROR: {label} installer exited with code {rc}.", file=sys.stderr)
+        notice(f"ERROR: {label} installer exited with code {rc}.", file=sys.stderr)
         return False
     return True
 
@@ -1772,7 +1929,7 @@ def _install_opencode_windows() -> bool:
     machine = platform.machine().lower()
     arch_tokens = ("arm64", "aarch64") if "arm" in machine or "aarch64" in machine else ("x64", "amd64", "x86_64")
     api_url = "https://api.github.com/repos/anomalyco/opencode/releases/latest"
-    print("\n--> Installing OpenCode v2 (Windows standalone CLI)...")
+    section("Installing OpenCode v2 (Windows standalone CLI)")
     try:
         req = urllib.request.Request(api_url, headers={"User-Agent": USER_AGENT, "Accept": "application/vnd.github+json"})
         with urllib.request.urlopen(req, timeout=20) as resp:
@@ -1812,13 +1969,13 @@ def _install_opencode_windows() -> bool:
             print(f"Installed OpenCode to {dest_dir / 'opencode.exe'}")
             return True
     except Exception as exc:
-        print(f"NOTE: Direct GitHub release download failed ({exc}). Trying npm fallback...", file=sys.stderr)
+        notice(f"NOTE: Direct GitHub release download failed ({exc}). Trying npm fallback...", file=sys.stderr)
 
     npm_bin = shutil.which("npm", path=augmented_env().get("PATH", ""))
     if npm_bin:
         return _run_install_cmd([npm_bin, "install", "-g", "@opencode/cli"], "OpenCode v2 (via npm)")
 
-    print(
+    notice(
         "ERROR: Could not automatically install OpenCode on Windows.\n"
         "Please install it manually from https://github.com/anomalyco/opencode/releases\n"
         "or install Node.js and run: npm install -g @opencode/cli",
@@ -1831,7 +1988,7 @@ def install_opencode() -> bool:
     if IS_WINDOWS:
         return _install_opencode_windows()
     if not shutil.which("curl"):
-        print("ERROR: 'curl' is required to install OpenCode. Install curl and retry.", file=sys.stderr)
+        notice("ERROR: 'curl' is required to install OpenCode. Install curl and retry.", file=sys.stderr)
         return False
     ok = _run_install_cmd(["bash", "-c", "curl -fsSL https://opencode.ai/v2/install | bash"], "OpenCode v2")
     return ok and find_opencode() is not None
@@ -1845,7 +2002,7 @@ def install_llama_cpp() -> bool:
         )
         return ok and find_llama_runtime() is not None
     if not shutil.which("curl"):
-        print("ERROR: 'curl' is required to install llama.cpp. Install curl and retry.", file=sys.stderr)
+        notice("ERROR: 'curl' is required to install llama.cpp. Install curl and retry.", file=sys.stderr)
         return False
     ok = _run_install_cmd(["sh", "-c", "curl -LsSf https://llama.app/install.sh | sh"], "llama.cpp")
     return ok and find_llama_runtime() is not None
@@ -1859,7 +2016,7 @@ def install_uv() -> bool:
         )
         return ok and find_uvx() is not None
     if not shutil.which("curl"):
-        print("ERROR: 'curl' is required to install uv. Install curl and retry.", file=sys.stderr)
+        notice("ERROR: 'curl' is required to install uv. Install curl and retry.", file=sys.stderr)
         return False
     ok = _run_install_cmd(["sh", "-c", "curl -LsSf https://astral.sh/uv/install.sh | sh"], "uv / uvx (optional MCP web tools)")
     return ok and find_uvx() is not None
@@ -1917,7 +2074,7 @@ def install_os_shortcuts(workspace: Path) -> bool:
             print(f"Installed desktop entry: {desktop_file}")
             return True
         except OSError as exc:
-            print(f"ERROR: Could not create Linux shortcuts: {exc}", file=sys.stderr)
+            notice(f"ERROR: Could not create Linux shortcuts: {exc}", file=sys.stderr)
             return False
 
     if IS_WINDOWS:
@@ -1925,7 +2082,7 @@ def install_os_shortcuts(workspace: Path) -> bool:
         bat_path = workspace / "Harness.bat"
         target_path = exe_path if exe_path.is_file() else bat_path
         if not target_path.is_file():
-            print(f"ERROR: Missing launcher file: {bat_path}", file=sys.stderr)
+            notice(f"ERROR: Missing launcher file: {bat_path}", file=sys.stderr)
             return False
 
         ico_path = (workspace / "assets" / "harness.ico").resolve()
@@ -1946,7 +2103,7 @@ def install_os_shortcuts(workspace: Path) -> bool:
             try:
                 lnk_path.parent.mkdir(parents=True, exist_ok=True)
             except OSError as exc:
-                print(f"ERROR: Could not create directory for shortcut {lnk_path}: {exc}", file=sys.stderr)
+                notice(f"ERROR: Could not create directory for shortcut {lnk_path}: {exc}", file=sys.stderr)
                 all_ok = False
                 continue
             ps_lnk = str(lnk_path).replace("'", "''")
@@ -1963,7 +2120,7 @@ def install_os_shortcuts(workspace: Path) -> bool:
             if rc == 0:
                 print(f"Created Windows shortcut: {lnk_path}")
             else:
-                print(f"ERROR: Could not create Windows shortcut: {lnk_path}", file=sys.stderr)
+                notice(f"ERROR: Could not create Windows shortcut: {lnk_path}", file=sys.stderr)
                 all_ok = False
         _notify_windows_shell_icon_change()
         return all_ok
@@ -1998,7 +2155,7 @@ def _format_eta(seconds: float) -> str:
 def _ask_yes_no(prompt: str, default_yes: bool = True) -> bool:
     suffix = " [Y/n]: " if default_yes else " [y/N]: "
     try:
-        ans = input(prompt + suffix).strip().lower()
+        ans = read_prompt(prompt + suffix).strip().lower()
     except EOFError:
         return default_yes
     if not ans:
@@ -2010,7 +2167,7 @@ def download_model(model: dict, models_dir: Path) -> bool:
     """Download a GGUF model from Hugging Face with resume & Tree API fallback."""
     dest = model_file_path(model, models_dir)
     if dest is None:
-        print(f"ERROR: Model '{model['id']}' does not have a configured local storage path.", file=sys.stderr)
+        notice(f"ERROR: Model '{model['id']}' does not have a configured local storage path.", file=sys.stderr)
         return False
 
     if is_model_installed(model, models_dir):
@@ -2020,7 +2177,7 @@ def download_model(model: dict, models_dir: Path) -> bool:
     hf_token = (os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN") or "").strip()
     source = resolve_hf_source(model, hf_token=hf_token, skip_direct=False)
     if source is None:
-        print(f"ERROR: Could not resolve a Hugging Face GGUF source for '{model['id']}'.", file=sys.stderr)
+        notice(f"ERROR: Could not resolve a Hugging Face GGUF source for '{model['id']}'.", file=sys.stderr)
         return False
 
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -2030,7 +2187,7 @@ def download_model(model: dict, models_dir: Path) -> bool:
             usage = shutil.disk_usage(dest.parent)
             needed_bytes = int((size_gib + 1.0) * (1024 ** 3))
             if usage.free < needed_bytes:
-                print(
+                notice(
                     f"WARNING: Low disk space at {dest.parent} "
                     f"(free: {_format_bytes(usage.free)}, recommended: {_format_bytes(needed_bytes)})."
                 )
@@ -2043,11 +2200,11 @@ def download_model(model: dict, models_dir: Path) -> bool:
     repo, filename, url = source
 
     print("")
-    print(f"Downloading {model['label']} from Hugging Face")
-    print(f"  Source: {repo} / {filename}")
-    print(f"  Target: {dest}")
+    section(f"Downloading {model['label']} from Hugging Face")
+    field("Source", f"{repo} / {filename}")
+    field("Target", dest)
     if size_gib > 0:
-        print(f"  Size:   ~{size_gib:.2f} GiB")
+        field("Size", f"~{size_gib:.2f} GiB")
 
     def _open_stream(target_url: str, offset: int):
         headers = {"User-Agent": USER_AGENT}
@@ -2119,9 +2276,10 @@ def download_model(model: dict, models_dir: Path) -> bool:
                         speed_mbps = speed_bps / (1024 * 1024)
                         if total_bytes > 0:
                             pct = min(downloaded * 100.0 / total_bytes, 100.0)
-                            bar_w = 24
+                            bar_w = max(6, min(24, _width() - 60))
                             filled = int(bar_w * pct / 100.0)
-                            bar = "#" * filled + "-" * (bar_w - filled)
+                            full, empty = ("━", "─") if _unicode() else ("#", "-")
+                            bar = paint(full * filled, "36") + empty * (bar_w - filled)
                             eta = _format_eta((total_bytes - downloaded) / speed_bps) if speed_bps > 0 else "--:--"
                             line = (
                                 f"\r  [{bar}] {pct:5.1f}%  "
@@ -2130,21 +2288,21 @@ def download_model(model: dict, models_dir: Path) -> bool:
                             )
                         else:
                             line = f"\r  {_format_bytes(downloaded)}  {speed_mbps:5.1f} MB/s   "
-                        sys.stdout.write(line)
+                        sys.stdout.write(line if sys.stdout.isatty() else line.strip() + "\n")
                         sys.stdout.flush()
                         last_print = now
 
         print("")
         final_size = part.stat().st_size
         if final_size < MIN_DOWNLOAD_GGUF_BYTES:
-            print(
+            notice(
                 f"ERROR: Downloaded file is unexpectedly small ({final_size} bytes). "
                 "Check the Hugging Face URL or network connection.",
                 file=sys.stderr,
             )
             return False
         if total_bytes > 0 and final_size != total_bytes:
-            print(
+            notice(
                 f"ERROR: Incomplete download ({final_size} of {total_bytes} bytes). "
                 f"Partial file kept at {part} — re-run to resume.",
                 file=sys.stderr,
@@ -2152,7 +2310,7 @@ def download_model(model: dict, models_dir: Path) -> bool:
             return False
 
         os.replace(part, dest)
-        print(f"Ready: {model['label']} ({_format_bytes(final_size)}) -> {dest}")
+        print(f"  {status_badge(True)} {model['label']} ({_format_bytes(final_size)}) -> {dest}")
         print(
             f"Tip: Run 'harness bench --local-model {model['id']}' "
             "(or Tests & Benchmarks) to tune GPU/RAM offload for your hardware."
@@ -2163,14 +2321,14 @@ def download_model(model: dict, models_dir: Path) -> bool:
         print(f"\nDownload paused. Partial file kept at:\n  {part}\nRe-run to resume.")
         return False
     except urllib.error.HTTPError as exc:
-        print(
+        notice(
             f"\nERROR: Hugging Face download failed (HTTP {exc.code}: {exc.reason}).\n"
             f"URL: {url}\nPartial file (if any) kept at {part} for resume.",
             file=sys.stderr,
         )
         return False
     except (urllib.error.URLError, OSError, TimeoutError) as exc:
-        print(
+        notice(
             f"\nERROR: Network or disk error during download: {exc}\n"
             f"Partial file (if any) kept at {part} — re-run to resume.",
             file=sys.stderr,
@@ -2184,26 +2342,31 @@ def print_doctor(workspace: Path, models_dir: Path) -> None:
     llama_rt = find_llama_runtime()
     llama_bench = find_llama_bench()
     uvx = find_uvx()
+    path_str = augmented_env().get("PATH", "")
+    pandoc = shutil.which("pandoc", path=path_str)
+    typst = shutil.which("typst", path=path_str)
     installed = get_installed_models(models_dir)
     downloadable = [m for m in LOCAL_MODELS if is_model_downloadable(m)]
     hw_profile = hhw.load_hardware_profile()
 
-    print("\n=== Harness Environment Doctor ===")
-    print(f"Workspace:     {workspace}")
-    print(f"OS:            {os_name}")
-    print(f"Python:        {platform.python_version()} ({sys.executable})")
-    print(f"CPU Threads:   {detect_threads()} (default for llama.cpp)")
-    print(f"OpenCode:      {'OK — ' + str(opencode) if opencode else 'MISSING'}")
-    print(f"llama.cpp:     {'OK — ' + llama_rt[2] if llama_rt else 'MISSING'}")
-    print(f"llama-bench:   {'OK — ' + llama_bench[2] if llama_bench else 'MISSING (optional: live tok/s benchmark)'}")
-    print(f"uv / uvx:      {'OK — ' + str(uvx) if uvx else 'MISSING (optional: web research MCP)'}")
+    section("Harness Environment Doctor")
+    field("Workspace", workspace)
+    field("OS", os_name)
+    field("Python", f"{platform.python_version()} ({sys.executable})")
+    field("CPU Threads", f"{detect_threads()} (default for llama.cpp)")
+    field("OpenCode", status_badge(bool(opencode), opencode))
+    field("llama.cpp", status_badge(bool(llama_rt), llama_rt[2] if llama_rt else ""))
+    field("llama-bench", status_badge(bool(llama_bench), llama_bench[2] if llama_bench else "", "live tok/s benchmark"))
+    field("uv / uvx", status_badge(bool(uvx), uvx, "web research MCP"))
+    field("pandoc", status_badge(bool(pandoc), pandoc, "Word document generation"))
+    field("typst", status_badge(bool(typst), typst, "PDF generation"))
     if IS_WINDOWS:
         d_ok = (_windows_desktop_dir() / "Harness.lnk").exists()
         p_dir = _windows_start_menu_programs_dir()
         s_ok = (p_dir / "Harness.lnk").exists() if p_dir is not None else False
-        print(f"Shortcuts:     Desktop={'OK' if d_ok else 'MISSING'}, StartMenu={'OK' if s_ok else 'MISSING'}")
+        field("Shortcuts", f"Desktop {status_badge(d_ok)}  Start menu {status_badge(s_ok)}")
     elif IS_LINUX:
-        print(f"Shortcuts:     {'OK' if shortcut_exists(workspace) else 'MISSING'}")
+        field("Shortcuts", status_badge(shortcut_exists(workspace)))
 
     free_str = "unknown"
     probe_dir = models_dir if models_dir.exists() else Path.home()
@@ -2212,66 +2375,29 @@ def print_doctor(workspace: Path, models_dir: Path) -> None:
         free_str = f"{_format_bytes(usage.free)} free"
     except OSError:
         pass
-    print(f"Models Dir:    {models_dir} ({free_str})")
+    field("Models Dir", f"{models_dir} ({free_str})")
 
-    print("\nHardware Profile:")
+    section("Hardware Profile")
     if hw_profile:
-        print(f"  {hhw.format_hardware_summary(hw_profile)}")
-        print(f"  CPU ~{hw_profile.get('cpu_bw_gbs')} GB/s · GPU ~{hw_profile.get('gpu_bw_gbs')} GB/s · Tested {hw_profile.get('tested_at')}")
+        field("Hardware", hardware_summary(hw_profile))
+        print(f"  CPU ~{hw_profile.get('cpu_bw_gbs')} GB/s | GPU ~{hw_profile.get('gpu_bw_gbs')} GB/s | Tested {hw_profile.get('tested_at')}")
     else:
-        print("  (not tested yet — run 'harness bench')")
+        print("  (not tested yet - run 'harness bench')")
 
-    print(f"\nInstalled Local Models ({len(installed)}):")
+    section(f"Installed Local Models ({len(installed)})")
     if installed:
         for m in installed:
             if m.get("single_launcher") and has_launcher_installed(m):
-                print(f"  [OK] {m['id']:24s} {m['label']:26s} (local launcher)")
+                size_str = "local launcher"
             else:
                 p = model_file_path(m, models_dir)
                 size_str = _format_bytes(p.stat().st_size) if p and p.exists() else "?"
-                print(f"  [OK] {m['id']:24s} {m['label']:26s} ({size_str})")
+            print(display(f"  {status_badge(True)} {clipped(m['id'], 24):24s} {clipped(m['label'], 26):26s} ({size_str})"))
     else:
-        print("  (none installed yet — run 'harness models' or 'harness setup')")
+        print("  (none installed yet - run 'harness models' or 'harness setup')")
 
-    print(f"\nDownloadable Catalog: {len(downloadable)} models on Hugging Face (run 'harness models' to browse/install)")
+    field("Catalog", f"{len(downloadable)} models on Hugging Face (browse with 'harness models')")
     print("")
-
-
-_ANSI_GREEN = "\033[32m"
-_ANSI_RESET = "\033[0m"
-
-
-def _enable_windows_ansi() -> bool:
-    if not IS_WINDOWS:
-        return True
-    try:
-        import ctypes
-
-        kernel32 = ctypes.windll.kernel32
-        handle = kernel32.GetStdHandle(-11)  # STD_OUTPUT_HANDLE
-        if handle in (0, -1):
-            return False
-        mode = ctypes.c_uint32()
-        if not kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
-            return False
-        if mode.value & 0x0004:  # ENABLE_VIRTUAL_TERMINAL_PROCESSING
-            return True
-        return bool(kernel32.SetConsoleMode(handle, mode.value | 0x0004))
-    except Exception:
-        return False
-
-
-def _supports_color() -> bool:
-    if os.environ.get("NO_COLOR"):
-        return False
-    force = os.environ.get("FORCE_COLOR", "").strip()
-    if force:
-        return force != "0"
-    if not sys.stdout.isatty():
-        return False
-    if os.environ.get("TERM", "").lower() == "dumb":
-        return False
-    return _enable_windows_ansi()
 
 
 def run_model_installer_menu(
@@ -2283,7 +2409,6 @@ def run_model_installer_menu(
     """Interactive catalog selector/downloader with hardware-aware recommendations & tier tabs."""
     downloadable = [m for m in LOCAL_MODELS if is_model_downloadable(m)]
     profile = hw_profile if hw_profile is not None else hhw.load_hardware_profile()
-    use_color = _supports_color()
     last_installed: Optional[str] = None
     active_tab = "a"
     search_query = ""
@@ -2326,17 +2451,17 @@ def run_model_installer_menu(
             heading = f"All Downloadable Models ({len(downloadable)})"
 
         print_banner()
-        print(f"\n=== Model Installer — {heading} ===")
+        section(f"Model Installer — {heading}")
         if profile is not None:
-            print(hhw.format_hardware_summary(profile))
-        print(f"Models directory: {models_dir}")
-        print(
-            "Tabs: [a] All  [r] Recommended  [t1] Tiny 1–2B  [t2] Small 3–4B  "
-            "[t3] Med 7–8B  [t4] Mid 9–16B  [t5] Large 20–35B"
-        )
-        print("")
-        print(f"  {'#':<3s} {'Model':<26s} {'Size':<7s} {'Status':<12s} {'Mode':<8s} {'Est. Speed':<19s} Role")
-        print("  " + "-" * 106)
+            field("Hardware", hardware_summary(profile))
+        field("Models directory", models_dir)
+        print("\n  [a] All        [r] Recommended")
+        print("  [t1] Tiny 1-2B   [t2] Small 3-4B   [t3] Med 7-8B")
+        print("  [t4] Mid 9-16B   [t5] Large 20-35B\n")
+        wide = _width() >= 100
+        catalog = MenuTable(("Model", 26 if wide else 18), ("Size", 5), ("Status", 11),
+                            ("Mode", 5), ("Speed", 19 if wide else 11),
+                            ("Role", 18), expand="Role")
 
         eval_map: dict[str, dict] = {}
         current_tier: Optional[str] = None
@@ -2348,7 +2473,7 @@ def run_model_installer_menu(
                 if m_tier in TIER_LABELS and m_tier != current_tier:
                     current_tier = m_tier
                     t_num = tier_to_num.get(m_tier, "")
-                    print(f"  --- Tier {t_num}: {TIER_LABELS[m_tier]} ---")
+                    print(paint(display(f"  Tier {t_num}  {TIER_LABELS[m_tier]}"), "1;36"))
             installed = is_model_installed(m, models_dir)
             size_str = f"{float(m.get('size_gib') or 0):.1f}G"
             status = "[INSTALLED]" if installed else "[Install]"
@@ -2357,6 +2482,8 @@ def run_model_installer_menu(
                 eval_map[m["id"]] = ev
                 mode_str = "Combo" if ev["mode"] == "Combined" else ev["mode"]
                 speed_str = ev["speed_display"]
+                if not wide:
+                    speed_str = speed_str.split("(")[-1].rstrip(")")
             else:
                 mode_str = "-"
                 speed_str = str(m.get("speed") or "-")
@@ -2367,18 +2494,12 @@ def run_model_installer_menu(
                 role_str = f"[{badge}] {role_str}"
             if not tools_ok:
                 role_str = f"[NO TOOLS] {role_str}"
-            line = (
-                f"  {idx:2d}) {m['label']:<26s} {size_str:<7s} {status:<12s} "
-                f"{mode_str:<8s} {speed_str:<19s} {role_str}"
-            )
-            if installed and use_color:
-                line = f"{_ANSI_GREEN}{line}{_ANSI_RESET}"
-            print(line)
+            catalog.row(idx, m["label"], size_str, status, mode_str, speed_str, role_str)
 
-        print("")
-        print("Enter number(s) to install (e.g. 2 or 1,3), filter (a/r/t1–t5 or keyword like 'deepseek'), or 's' to back:")
+        print("\n  Enter model numbers (2 or 1,3), a filter (a/r/t1-t5 or keyword),")
+        print("  or 's' to go back.")
         try:
-            raw = input("Choice: ").strip().lower()
+            raw = read_prompt("Choice: ").strip().lower()
         except EOFError:
             break
 
@@ -2406,7 +2527,7 @@ def run_model_installer_menu(
                 if m not in selected:
                     selected.append(m)
             if not valid or not selected:
-                print(f"Invalid model number. Enter 1–{len(shown)}, comma-separated numbers, filter, or 's'.")
+                notice(f"WARNING: Invalid model number. Enter 1-{len(shown)}, comma-separated numbers, filter, or 's'.")
                 continue
         else:
             search_query = raw
@@ -2414,7 +2535,7 @@ def run_model_installer_menu(
 
         for m in selected:
             if not model_supports_tools(m):
-                print(
+                notice(
                     f"\nWARNING: {m['label']} does not support OpenAI tool calling "
                     "(subagent delegation and agent tools will not work)."
                 )
@@ -2422,7 +2543,7 @@ def run_model_installer_menu(
                     continue
             ev = eval_map.get(m["id"])
             if ev is not None and not ev["fits"]:
-                print(
+                notice(
                     f"\nWARNING: {m['label']} (~{float(m.get('size_gib') or 0):.1f} GiB) "
                     "is projected to exceed your available RAM/VRAM."
                 )
@@ -2449,14 +2570,12 @@ def run_setup_wizard(
 ) -> Optional[str]:
     """First-run installer wizard: hardware test + tools + shortcuts + model download."""
     print_banner()
-    print("\n============================================")
-    print("         HARNESS FIRST-RUN SETUP")
-    print("============================================")
+    section("First-run setup")
     print("Gets your local environment ready (no agents needed):")
-    print("  1. Hardware test (CPU / GPU / Combined speed & fit)")
-    print("  2. OpenCode v2, llama.cpp, optional uv/uvx")
-    print("  3. OS shortcuts & Harness icon")
-    print("  4. Download recommended local model(s) from Hugging Face")
+    option(1, "Hardware test (CPU / GPU / Combined speed & fit)")
+    option(2, "OpenCode v2, llama.cpp, optional uv/uvx")
+    option(3, "OS shortcuts & Harness icon")
+    option(4, "Download recommended local model(s) from Hugging Face")
     print("")
 
     # Ensure default Harness Projects folder exists outside the repo
@@ -2468,7 +2587,7 @@ def run_setup_wizard(
         pass
 
     # Step 1/4: Hardware test
-    print("Step 1/4 — Hardware Test:")
+    section("Step 1/4 — Hardware Test")
     hw_profile = hhw.load_hardware_profile()
     llama_rt = find_llama_runtime()
     llama_bench_rt = find_llama_bench()
@@ -2484,7 +2603,7 @@ def run_setup_wizard(
             verbose=True,
         )
     else:
-        print(f"  Using saved profile: {hhw.format_hardware_summary(hw_profile)}")
+        field("Saved profile", hardware_summary(hw_profile))
 
     # Step 2/4: Environment prerequisites
     has_opencode = find_opencode() is not None
@@ -2492,10 +2611,10 @@ def run_setup_wizard(
     has_uvx = find_uvx() is not None
     installed_new_llama = False
 
-    print("\nStep 2/4 — Environment Check:")
-    print(f"  OpenCode v2:  {'OK' if has_opencode else 'MISSING'}")
-    print(f"  llama.cpp:    {'OK' if has_llama else 'MISSING'}")
-    print(f"  uv / uvx:     {'OK' if has_uvx else 'MISSING (optional)'}")
+    section("Step 2/4 — Environment Check")
+    field("OpenCode v2", status_badge(has_opencode))
+    field("llama.cpp", status_badge(has_llama))
+    field("uv / uvx", status_badge(has_uvx, optional="web research MCP"))
 
     missing_core = (not has_opencode) or (not has_llama)
     if missing_core or (not has_uvx) or force:
@@ -2533,7 +2652,7 @@ def run_setup_wizard(
         )
 
     # Step 3/4: OS shortcut / PATH integration
-    print("\nStep 3/4 — OS Shortcuts:")
+    section("Step 3/4 — OS Shortcuts")
     if IS_WINDOWS:
         if not shortcut_exists(workspace) or force:
             install_os_shortcuts(workspace)
@@ -2552,16 +2671,16 @@ def run_setup_wizard(
     installed = get_installed_models(models_dir)
     selected_model: Optional[str] = None
     if len(installed) == 0 or force:
-        print(f"\nStep 4/4 — Local Models ({len(installed)} installed):")
+        section(f"Step 4/4 — Local Models ({len(installed)} installed)")
         selected_model = run_model_installer_menu(
             models_dir,
             on_model_installed=on_model_installed,
             hw_profile=hw_profile,
         )
     else:
-        print(f"\nStep 4/4 — Local Models: {len(installed)} already installed.")
+        section(f"Step 4/4 — Local Models: {len(installed)} already installed.")
 
-    print("\nSetup complete.")
+    print("\n  " + paint("[OK]", "32") + " Setup complete.")
     print("Note: Harness runs 100% locally by default. To optionally use your own")
     print("OpenAI-compatible cloud API for Developer, run 'harness settings'.")
     return selected_model

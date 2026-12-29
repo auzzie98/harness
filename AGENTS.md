@@ -1,7 +1,7 @@
 # Working Rules
 
 - **Agent stacks & chain of command:** Harness supports three selectable stacks (`--stack solo|dual|team` or in-menu):
-  - **Full Team (`team`):** Owner → `Chief` (`primary` coordinator: scoping, decisions, delegation, synthesis only — never audits, edits production code, or searches the web directly) → specialists (`developer`, `reviewer`, `researcher`).
+  - **Full Team (`team`):** Owner → `Chief` (`primary` coordinator: scoping, decisions, delegation, synthesis only — never audits, edits production code, or searches the web directly) → specialists (`developer`, `reviewer`, `researcher`, `writer`).
   - **Dual (`dual`):** Owner → `Dual Chief` (`primary` coordinator & verifier: scopes, delegates execution to `worker`, and directly verifies changed files read-only) → `worker` (executes edits, shell commands, and web lookup).
   - **Solo (`solo`):** Owner → `Solo` (`primary` full-access engineer: plans, researches, implements, and verifies end-to-end with all tools).
   - Subagents cannot spawn subagents. Every active agent obeys its own role file and permission whitelist.

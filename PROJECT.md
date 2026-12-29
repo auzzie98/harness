@@ -25,6 +25,7 @@ Prompter       [primary · draft + session audit · active local model · temp 0
 Chief of Staff  [primary · POC: active local model (temp 0.4) · Phase 2: optional subscription]
   ├── delegates web research ─► Researcher [subagent · read-only · active local model · temp 0.5]
   │                               └── keyless duckduckgo + fetch MCP + webfetch
+  ├── delegates Word/PDF work ► Writer     [subagent · active local model · temp 0.4]
   ├── delegates scoped task ──► Developer  [subagent · active local model or optional user-configured API · temp 0.6]
   │       ▲                       └── autonomous inside scope · NO TESTS
   │       └── escalates UP only for out-of-scope work (e.g. new product features)
@@ -38,14 +39,15 @@ Chief of Staff  [primary · POC: active local model (temp 0.4) · Phase 2: optio
 
 ## Roles & Per-Agent Permissions
 
-All 5 roles enforce **deny-all-first (`* -> deny`) + explicit whitelists** (with `*.env` and `*.env.*` denied and OpenCode's built-in `general`/`explore` subagents blocked):
+All listed roles enforce **deny-all-first (`* -> deny`) + explicit whitelists** (with `*.env` and `*.env.*` denied and OpenCode's built-in `general`/`explore` subagents blocked):
 
 | Role | Mode | Temp | Max Out | Responsibility & Boundaries |
 | :--- | :--- | :---: | :---: | :--- |
-| **Prompter** (`.opencode/agents/prompter.md`) | `primary` | `0.3` | `4096` | **Draft + session trace review.** Whitelist: `read`, `glob`, `grep`, `question`, `shell` on `session-trace` / `bin/session-trace` only, `external_directory` on `*/harness/brain*`, and `edit` on `brain/*.md` only. Never audits code or implements fixes; drafts executive delegation briefs knowing `chief-of-staff` delegates to `reviewer`/`developer`/`researcher`. |
-| **Chief of Staff** (`.opencode/agents/chief-of-staff.md`) | `primary` | `0.4` | `4096` | Single owner interface (CEO: **scoping, reasoning, decisions, delegation, and synthesis only** — never audits, reviews code, edits code, or searches/fetches the web). Whitelist: `read`, `glob`, `grep` (light orientation only), `subagent` (`developer`, `reviewer`, `researcher` only — built-in `general`/`explore` blocked), `question`, `edit` on `TASKS.md` only. Denies blocked-capability escalations lacking concrete context. |
+| **Prompter** (`.opencode/agents/prompter.md`) | `primary` | `0.3` | `4096` | **Draft + session trace review.** Whitelist: `read`, `glob`, `grep`, `question`, `shell` on `session-trace` / `bin/session-trace` only, `external_directory` on `*/harness/brain*`, and `edit` on `brain/*.md` only. Never audits code or implements fixes; drafts executive delegation briefs knowing `chief-of-staff` delegates to `reviewer`/`developer`/`researcher`/`writer`. |
+| **Chief of Staff** (`.opencode/agents/chief-of-staff.md`) | `primary` | `0.4` | `4096` | Single owner interface (CEO: **scoping, reasoning, decisions, delegation, and synthesis only** — never audits, reviews code, edits code, or searches/fetches the web). Whitelist: `read`, `glob`, `grep` (light orientation only), `subagent` (`developer`, `reviewer`, `researcher`, `writer` only — built-in `general`/`explore` blocked), `question`, `edit` on `TASKS.md` only. Denies blocked-capability escalations lacking concrete context. |
 | **Developer** (`.opencode/agents/developer.md`) | `subagent` | `0.6` | `8192` | **Autonomous inside scope.** Whitelist: `read`, `glob`, `grep`, `edit`, `shell` (no `subagent`, no web/MCP). Runs on the active local model or an optional user-configured OpenAI-compatible API (BYO-API via `harness settings`). Escalates out-of-scope features or blocked capabilities (with concrete context) up to Chief of Staff. |
 | **Reviewer** (`.opencode/agents/reviewer.md`) | `subagent` | `0.2` | `4096` | **Fresh read-only reviewer & codebase auditor.** Whitelist: `read`, `glob`, `grep` only (no edits, shell, subagents, web, or MCP). Reports concrete verified findings/defects (`file`, `location`, `consequence`) or `no blocking issue found`. Escalates denied-capability needs up to Chief of Staff with concrete context. |
+| **Writer** (`.opencode/agents/writer.md`) | `subagent` | `0.4` | `8192` | Generates Word and PDF reports using `document-generation` and `harness-doc`. No delegation or web tools. |
 | **Researcher** (`.opencode/agents/researcher.md`) | `subagent` | `0.5` | `8192` | **Local read-only web/doc researcher.** Whitelist: `read`, `glob`, `grep`, `websearch`, `webfetch`, `duckduckgo_*`, `fetch_*` (no edits, shell, or subagents). Active local model lookup returning concise findings with source URLs. |
 
 ## Hardware & Local Parallel Inference
@@ -79,7 +81,7 @@ All 5 roles enforce **deny-all-first (`* -> deny`) + explicit whitelists** (with
   - Selectable agent stacks (`--stack solo|dual|team`, persisted in `AGENT_STACK` and switchable from the model menu, launch menu, or Settings):
     - `solo`: `Solo` (`.opencode/agents/solo.md` + `solo-execution` skill) with all tools (read/glob/grep/edit/shell/web, still denying `*.env` / `*.env.*`), 1 local slot for max context.
     - `dual`: `Dual Chief` (`.opencode/agents/dual-chief.md` + `dual-verification` skill, scopes & verifies read-only) + `worker` (`.opencode/agents/worker.md` + `dual-worker` skill, edits/shell/web); hybrid API routes `worker` to API and `Dual Chief` local.
-    - `team` (default): `Chief` + `developer` + `reviewer` + `researcher`.
+    - `team` (default): `Chief` + `developer` + `reviewer` + `researcher` + `writer`.
   - 100% local mode (1 slot in `solo`, parallel slots in `dual`/`team` when RAM/VRAM allows, API disabled): `harness [--dir <path>] [--stack solo|dual|team] local`
   - Hybrid BYO-API mode (saved OpenAI-compatible API agent for `developer`/`worker` + local team; full API in `solo`): `harness [--dir <path>] [--stack solo|dual|team] [--api-profile <name>] [--api-model <id>] api`
   - Full BYO-API mode (all active stack agents on a saved API profile, no local server needed): `harness [--dir <path>] [--stack solo|dual|team] [--api-profile <name>] [--api-model <id>] cloud`

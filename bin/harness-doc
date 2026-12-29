@@ -1,0 +1,64 @@
+#!/usr/bin/env python3
+"""Run fixed document conversions without forwarding the Harness API key."""
+
+import argparse
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+
+TEMPLATES = Path(__file__).resolve().parents[1] / ".opencode/skills/document-generation/templates"
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", choices=("docx", "pdf", "preview", "reference"))
+    parser.add_argument("source", type=Path, nargs="?")
+    parser.add_argument("output", type=Path, help="Output file, or PNG prefix for preview")
+    args = parser.parse_args()
+    env = os.environ.copy()
+    env.pop("CLOUD_CODER_API_KEY", None)
+
+    def run(*command):
+        subprocess.run(command, env=env, check=True)
+
+    dest = args.output.absolute()
+    if args.action == "reference":
+        if args.source or dest.suffix.lower() != ".docx":
+            parser.error("expected reference OUTPUT.docx")
+        run("uv", "run", "--no-project", "--no-config", "--with", "python-docx",
+            "python", "-I", TEMPLATES / "docx_helpers.py", dest)
+        return
+
+    if not args.source or not args.source.is_file():
+        parser.error("provide an existing local input file")
+    src = args.source.resolve()
+    ext = src.suffix.lower()
+    if args.action == "docx" and ext in (".md", ".markdown") and dest.suffix.lower() == ".docx":
+        run("pandoc", "--sandbox", src, "--reference-doc", TEMPLATES / "reference.docx", "-o", dest)
+    elif args.action == "pdf" and ext in (".md", ".markdown", ".typ") and dest.suffix.lower() == ".pdf":
+        if ext == ".typ":
+            run("typst", "compile", src, dest)
+        else:
+            run("pandoc", "--sandbox", src, "--pdf-engine=typst", "-o", dest)
+    elif args.action == "preview" and ext in (".pdf", ".docx"):
+        with tempfile.TemporaryDirectory() as work:
+            if ext == ".docx":
+                run(shutil.which("soffice") or "libreoffice", "--headless", "--convert-to",
+                    "pdf", "--outdir", work, src)
+                src = Path(work) / src.with_suffix(".pdf").name
+                if not src.is_file():
+                    parser.error("office conversion produced no PDF")
+            run("pdftoppm", "-scale-to", "1200", "-png", src, dest)
+    else:
+        parser.error("expected Markdown to DOCX/PDF, Typst to PDF, or DOCX/PDF to preview")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except subprocess.CalledProcessError as exc:
+        raise SystemExit(exc.returncode)
+    except OSError as exc:
+        raise SystemExit(str(exc))

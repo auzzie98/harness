@@ -75,7 +75,7 @@ Pick the agent stack that fits the task from the interactive menu (**Switch agen
 | :--- | :--- | :--- | :--- |
 | **Solo** | `--stack solo` | `Solo` (all tools: read, edit, shell, web) | Fast end-to-end tasks; uses 1 local slot for maximum context window |
 | **Dual** | `--stack dual` | `Dual Chief` (scopes & verifies read-only) + `worker` (edits, shell, web) | Lightweight builder/verifier loop; hybrid API puts `worker` on your API and `Dual Chief` local |
-| **Full Team** *(default)* | `--stack team` | `Chief` + `developer` + `reviewer` + `researcher` | Strict separation of coordination, implementation, read-only review, and web research |
+| **Full Team** *(default)* | `--stack team` | `Chief` + `developer` + `reviewer` + `researcher` + `writer` | Strict separation of coordination, implementation, read-only review, web research, and Word/PDF generation |
 
 Utility primaries (`Prompter` and `Session Trace`) stay available across all stacks; inactive stack agents are automatically disabled in OpenCode.
 
