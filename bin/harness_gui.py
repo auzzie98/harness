@@ -18,7 +18,7 @@ import tempfile
 from pathlib import Path
 from typing import Optional
 
-from PySide6.QtCore import QProcess, Qt
+from PySide6.QtCore import QEvent, QPoint, QProcess, Qt
 from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import (
     QApplication,
@@ -42,6 +42,7 @@ from PySide6.QtWidgets import (
     QTableWidget,
     QTableWidgetItem,
     QTabWidget,
+    QToolTip,
     QVBoxLayout,
     QWidget,
 )
@@ -481,6 +482,35 @@ def spawn_in_terminal(args: list[str], cwd: Optional[Path] = None) -> tuple[bool
     return False, "No terminal emulator found on PATH. Copy the command and run it in a terminal."
 
 
+class _InfoBadge(QLabel):
+    """Compact '!' badge that shows an instant tooltip popup on hover or click."""
+
+    def __init__(self, tooltip: str, parent: Optional[QWidget] = None) -> None:
+        super().__init__("!", parent)
+        self._tip = tooltip
+        self.setObjectName("infoBadge")
+        self.setAlignment(Qt.AlignCenter)
+        self.setFixedSize(18, 18)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setToolTip(tooltip)
+        self.setAttribute(Qt.WA_Hover, True)
+
+    def _show_popup(self) -> None:
+        QToolTip.showText(self.mapToGlobal(QPoint(0, self.height() + 2)), self._tip, self)
+
+    def enterEvent(self, event: QEvent) -> None:
+        super().enterEvent(event)
+        self._show_popup()
+
+    def leaveEvent(self, event: QEvent) -> None:
+        super().leaveEvent(event)
+        QToolTip.hideText()
+
+    def mousePressEvent(self, event) -> None:
+        super().mousePressEvent(event)
+        self._show_popup()
+
+
 # ---------------------------------------------------------------------------
 # Main Window
 # ---------------------------------------------------------------------------
@@ -762,13 +792,7 @@ class HarnessMainWindow(QMainWindow):
 
     @staticmethod
     def _make_info_badge(tooltip: str) -> QLabel:
-        badge = QLabel("!")
-        badge.setObjectName("infoBadge")
-        badge.setAlignment(Qt.AlignCenter)
-        badge.setFixedSize(18, 18)
-        badge.setCursor(Qt.WhatsThisCursor)
-        badge.setToolTip(tooltip)
-        return badge
+        return _InfoBadge(tooltip)
 
     def _current_agent(self) -> Optional[dict]:
         rows = self.agent_table.selectionModel().selectedRows()
