@@ -24,9 +24,10 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from PySide6.QtCore import QEvent, QPoint, QProcess, Qt, QThread, Signal
-from PySide6.QtGui import QIcon
+from PySide6.QtGui import QIcon, QKeyEvent, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
+    QButtonGroup,
     QCheckBox,
     QComboBox,
     QDialog,
@@ -48,9 +49,12 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
+    QRadioButton,
     QScrollArea,
+    QSizePolicy,
     QSpinBox,
     QSplitter,
+    QStackedWidget,
     QStatusBar,
     QTableWidget,
     QTableWidgetItem,
@@ -86,6 +90,9 @@ TOOL_CATEGORIES = [
 ]
 EDITABLE_TOOLS = [tool for _, tools in TOOL_CATEGORIES for tool in tools]
 UTILITY_AGENTS = ("Prompter", "Session Trace")  # available in stacks, rarely the lead
+CUSTOM_STACK_SENTINEL = "__custom__"
+NEW_AGENT_SENTINEL = "__new_agent__"
+DEFAULT_CUSTOM_TEMPLATE = ("chief-of-staff", "developer", "reviewer")
 ENV_GUARDED_TOOLS = {"read", "glob", "grep", "edit"}
 ENV_RULES = [
     ("*.env", "deny"),
@@ -241,6 +248,212 @@ QLabel#infoBadge:hover {
 }
 """
 
+HARNESS_THEME_QSS = """
+QMainWindow, QWidget {
+    background-color: #0D0B1A;
+    color: #F5F7FF;
+    font-family: "Inter", "Segoe UI", "Ubuntu", sans-serif;
+    font-size: 13px;
+}
+QTabWidget::pane {
+    border: 1px solid #2D2357;
+    background-color: #14102A;
+    top: -1px;
+}
+QTabBar::tab {
+    background-color: #0D0B1A;
+    color: #A69EC9;
+    border: 1px solid #2D2357;
+    border-bottom: none;
+    padding: 7px 16px;
+    margin-right: 2px;
+    font-weight: 600;
+}
+QTabBar::tab:selected {
+    background-color: #14102A;
+    color: #F5F7FF;
+    border-bottom: 2px solid #5CECC0;
+}
+QTabBar::tab:hover:!selected {
+    background-color: #1B1536;
+    color: #F5F7FF;
+}
+QGroupBox {
+    border: 1px solid #2D2357;
+    border-radius: 4px;
+    margin-top: 10px;
+    padding: 12px 10px 10px 10px;
+    font-weight: 600;
+    color: #A69EC9;
+}
+QGroupBox::title {
+    subcontrol-origin: margin;
+    left: 10px;
+    padding: 0 4px;
+    color: #A69EC9;
+}
+QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QPlainTextEdit {
+    background-color: #14102A;
+    border: 1px solid #2D2357;
+    border-radius: 3px;
+    padding: 5px 8px;
+    color: #F5F7FF;
+    selection-background-color: #7C5CFF;
+    selection-color: #F5F7FF;
+}
+QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus, QPlainTextEdit:focus {
+    border: 1px solid #5CECC0;
+}
+QLineEdit:read-only {
+    background-color: #110D22;
+    color: #A69EC9;
+}
+QComboBox QAbstractItemView {
+    background-color: #14102A;
+    color: #F5F7FF;
+    border: 1px solid #2D2357;
+    selection-background-color: #2D2357;
+    selection-color: #5CECC0;
+}
+QPushButton {
+    background-color: #1B1536;
+    border: 1px solid #2D2357;
+    border-radius: 4px;
+    padding: 6px 14px;
+    color: #F5F7FF;
+    font-weight: 600;
+}
+QPushButton:hover {
+    background-color: #241C47;
+    border-color: #7C5CFF;
+}
+QPushButton:pressed {
+    background-color: #14102A;
+}
+QPushButton:disabled {
+    background-color: #14102A;
+    color: #5B527F;
+    border-color: #221B42;
+}
+QPushButton#primary {
+    background-color: #5CECC0;
+    border: 1px solid #6FF7C7;
+    color: #0D0B1A;
+    font-weight: 700;
+}
+QPushButton#primary:hover {
+    background-color: #6FF7C7;
+    border-color: #6FF7C7;
+    color: #0D0B1A;
+}
+QPushButton#primary:pressed {
+    background-color: #47D4A9;
+    color: #0D0B1A;
+}
+QPushButton#primary:disabled {
+    background-color: #1E2E35;
+    border-color: #2D2357;
+    color: #5B527F;
+}
+QPushButton#danger {
+    background-color: #3D1622;
+    border: 1px solid #f85149;
+    color: #FFD8D6;
+}
+QPushButton#danger:hover {
+    background-color: #521D2C;
+    border-color: #ff6b63;
+    color: #ffffff;
+}
+QListWidget {
+    background-color: #14102A;
+    border: 1px solid #2D2357;
+}
+QListWidget::item:selected {
+    background-color: #2D2357;
+    color: #5CECC0;
+}
+QTableWidget {
+    background-color: #14102A;
+    alternate-background-color: #181332;
+    border: 1px solid #2D2357;
+    gridline-color: #231B45;
+    selection-background-color: #2D2357;
+    selection-color: #F5F7FF;
+}
+QHeaderView::section {
+    background-color: #1B1536;
+    color: #A69EC9;
+    padding: 5px 8px;
+    border: none;
+    border-right: 1px solid #2D2357;
+    border-bottom: 1px solid #2D2357;
+    font-weight: 600;
+}
+QCheckBox {
+    spacing: 6px;
+}
+QCheckBox:disabled {
+    color: #5B527F;
+}
+QCheckBox::indicator {
+    width: 15px;
+    height: 15px;
+    border: 1px solid #2D2357;
+    border-radius: 3px;
+    background-color: #14102A;
+}
+QCheckBox::indicator:hover {
+    border-color: #7C5CFF;
+}
+QCheckBox::indicator:checked {
+    background-color: #5CECC0;
+    border-color: #6FF7C7;
+}
+QRadioButton::indicator {
+    width: 14px;
+    height: 14px;
+    border: 1px solid #2D2357;
+    border-radius: 7px;
+    background-color: #14102A;
+}
+QRadioButton::indicator:hover {
+    border-color: #7C5CFF;
+}
+QRadioButton::indicator:checked {
+    background-color: #5CECC0;
+    border-color: #6FF7C7;
+}
+QStatusBar {
+    background-color: #0B0918;
+    border-top: 1px solid #2D2357;
+    color: #A69EC9;
+}
+QToolTip {
+    background-color: #14102A;
+    color: #F5F7FF;
+    border: 1px solid #7C5CFF;
+    padding: 6px 8px;
+}
+QLabel#infoBadge {
+    background-color: #1B1536;
+    color: #5CECC0;
+    border: 1px solid #7C5CFF;
+    border-radius: 9px;
+    font-weight: 700;
+    font-size: 11px;
+}
+QLabel#infoBadge:hover {
+    background-color: #2D2357;
+    border-color: #5CECC0;
+    color: #F5F7FF;
+}
+"""
+
+
+def get_theme_qss(theme_id: str) -> str:
+    return INDUSTRIAL_QSS if (theme_id or "").strip().lower() == "industrial" else HARNESS_THEME_QSS
+
 
 # ---------------------------------------------------------------------------
 # Agent markdown frontmatter reader/writer (preserves body, scoped rules, env)
@@ -257,6 +470,24 @@ def load_skills() -> list[str]:
     return sorted(
         d.name for d in SKILLS_DIR.iterdir() if d.is_dir() and (d / "SKILL.md").is_file()
     )
+
+
+def _slugify(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", text.strip().lower()).strip("-")[:64]
+
+
+def _available_agent_names() -> list[str]:
+    fn = getattr(hc, "get_available_agent_names", None)
+    if callable(fn):
+        try:
+            names = [str(n).strip() for n in fn() if str(n).strip()]
+            if names:
+                return names
+        except Exception:
+            pass
+    if AGENTS_DIR.is_dir():
+        return sorted(p.stem for p in AGENTS_DIR.glob("*.md"))
+    return []
 
 
 def _parse_agent(path: Path) -> dict:
@@ -839,6 +1070,70 @@ class _UpdateCheckThread(QThread):
             self.checked.emit(result)
 
 
+class _SplashPage(QWidget):
+    """Full-window startup splash screen dismissed by Enter/Return/Space or button click."""
+
+    def __init__(self, image_path: Path, on_dismiss, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self._on_dismiss = on_dismiss
+        self._pixmap = QPixmap(str(image_path)) if image_path.is_file() else QPixmap()
+        self.setObjectName("splashPage")
+        self.setFocusPolicy(Qt.StrongFocus)
+        self.setStyleSheet("QWidget#splashPage { background-color: #0B0918; }")
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(24, 24, 24, 28)
+        layout.setSpacing(18)
+
+        self.image_label = QLabel()
+        self.image_label.setAlignment(Qt.AlignCenter)
+        self.image_label.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self.image_label.setStyleSheet("background-color: transparent;")
+        if self._pixmap.isNull():
+            self.image_label.setText("HARNESS")
+            self.image_label.setStyleSheet(
+                "background-color: transparent; color: #5CECC0; font-size: 42px; font-weight: 700;"
+            )
+        layout.addWidget(self.image_label, 1)
+
+        btn_row = QHBoxLayout()
+        btn_row.addStretch(1)
+        self.launch_btn = QPushButton("Launch Harness  [Enter]")
+        self.launch_btn.setObjectName("primary")
+        self.launch_btn.setCursor(Qt.PointingHandCursor)
+        self.launch_btn.setMinimumHeight(38)
+        self.launch_btn.setMinimumWidth(220)
+        self.launch_btn.setAutoDefault(True)
+        self.launch_btn.setDefault(True)
+        self.launch_btn.clicked.connect(self._on_dismiss)
+        btn_row.addWidget(self.launch_btn)
+        btn_row.addStretch(1)
+        layout.addLayout(btn_row)
+
+    def _update_pixmap(self) -> None:
+        if self._pixmap.isNull():
+            return
+        size = self.image_label.size()
+        if size.width() > 0 and size.height() > 0:
+            scaled = self._pixmap.scaled(size, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+            self.image_label.setPixmap(scaled)
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._update_pixmap()
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self._update_pixmap()
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:
+        if event.key() in (Qt.Key_Return, Qt.Key_Enter, Qt.Key_Space):
+            self._on_dismiss()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+
 class HarnessMainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
@@ -862,11 +1157,22 @@ class HarnessMainWindow(QMainWindow):
         self.md_path: Optional[Path] = None
         self.md_loaded = ""  # editor baseline (LF line endings)
         self.md_crlf = False
+        self._cs_rows: list[dict] = []
+        self._cs_loaded_key: Optional[str] = None
+        self._cs_editing_id = ""
+        self._cs_id_edited = False
 
+        self.root_stack = QStackedWidget()
+        self.splash_page = _SplashPage(WORKSPACE / "assets" / "harness-splash.jpg", self.dismiss_splash)
         self.tabs = QTabWidget()
-        self.setCentralWidget(self.tabs)
+        self.root_stack.addWidget(self.splash_page)
+        self.root_stack.addWidget(self.tabs)
+        self.root_stack.setCurrentIndex(0)
+        self.setCentralWidget(self.root_stack)
+
         self.status = QStatusBar()
         self.setStatusBar(self.status)
+        self.status.hide()
         self.update_badge = QLabel("")
         self.update_badge.setStyleSheet("padding: 0 6px;")
         self.update_badge.hide()
@@ -880,6 +1186,24 @@ class HarnessMainWindow(QMainWindow):
 
         self.reload_all()
         self._start_update_check()
+        self.splash_page.setFocus()
+
+    def dismiss_splash(self) -> None:
+        self.root_stack.setCurrentIndex(1)
+        self.status.show()
+        self.tabs.setFocus()
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        if self.root_stack.currentIndex() == 0:
+            self.splash_page.setFocus()
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:
+        if self.root_stack.currentIndex() == 0 and event.key() in (Qt.Key_Return, Qt.Key_Enter, Qt.Key_Space):
+            self.dismiss_splash()
+            event.accept()
+            return
+        super().keyPressEvent(event)
 
     # ----- Tab 1: Launch -----
 
@@ -956,6 +1280,10 @@ class HarnessMainWindow(QMainWindow):
 
         layout.addWidget(cfg_box)
 
+        self.custom_stack_box = self._build_custom_stack_builder()
+        self.custom_stack_box.hide()
+        layout.addWidget(self.custom_stack_box)
+
         cmd_box = QGroupBox("Command Preview")
         cmd_layout = QHBoxLayout(cmd_box)
         self.launch_cmd_preview = QLineEdit()
@@ -1001,8 +1329,366 @@ class HarnessMainWindow(QMainWindow):
         if d:
             self.launch_project.setCurrentText(d)
 
+    def _build_custom_stack_builder(self) -> QGroupBox:
+        box = QGroupBox("Custom Agent Stack Builder")
+        vbox = QVBoxLayout(box)
+        vbox.setSpacing(8)
+
+        top = QHBoxLayout()
+        top.addWidget(QLabel("Stack Name:"))
+        self.cs_label = QLineEdit()
+        self.cs_label.setPlaceholderText("My Custom Team")
+        self.cs_label.textEdited.connect(self._on_cs_label_edited)
+        top.addWidget(self.cs_label, 2)
+
+        top.addWidget(QLabel("Stack ID:"))
+        self.cs_id = QLineEdit()
+        self.cs_id.setPlaceholderText("my-custom-team")
+        self.cs_id.textEdited.connect(self._on_cs_id_edited)
+        top.addWidget(self.cs_id, 1)
+
+        self.cs_btn_delete = QPushButton("Delete Stack")
+        self.cs_btn_delete.setObjectName("danger")
+        self.cs_btn_delete.setEnabled(False)
+        self.cs_btn_delete.clicked.connect(self._delete_custom_stack_inline)
+        top.addWidget(self.cs_btn_delete)
+        vbox.addLayout(top)
+
+        self.cs_rows_scroll = QScrollArea()
+        self.cs_rows_scroll.setWidgetResizable(True)
+        self.cs_rows_scroll.setMinimumHeight(150)
+        self.cs_rows_scroll.setFrameShape(QFrame.StyledPanel)
+        rows_host = QWidget()
+        self.cs_rows_layout = QVBoxLayout(rows_host)
+        self.cs_rows_layout.setContentsMargins(6, 6, 6, 6)
+        self.cs_rows_layout.setSpacing(4)
+        self.cs_rows_layout.addStretch(1)
+        self.cs_rows_scroll.setWidget(rows_host)
+        self.cs_primary_group = QButtonGroup(self)
+        self.cs_primary_group.setExclusive(True)
+        vbox.addWidget(self.cs_rows_scroll, 1)
+
+        bot = QHBoxLayout()
+        self.cs_add_combo = QComboBox()
+        self.cs_add_combo.setMinimumWidth(210)
+        self.cs_btn_add = QPushButton("+ Add Agent")
+        self.cs_btn_add.clicked.connect(self._cs_add_selected_agent)
+        self.cs_btn_save = QPushButton("Save Custom Stack")
+        self.cs_btn_save.setObjectName("primary")
+        self.cs_btn_save.clicked.connect(self._save_custom_stack_inline)
+        bot.addWidget(self.cs_add_combo)
+        bot.addWidget(self.cs_btn_add)
+        bot.addStretch(1)
+        bot.addWidget(self.cs_btn_save)
+        vbox.addLayout(bot)
+        return box
+
+    def _on_cs_label_edited(self, text: str) -> None:
+        if not self._cs_id_edited and not self._cs_editing_id:
+            self.cs_id.blockSignals(True)
+            self.cs_id.setText(_slugify(text))
+            self.cs_id.blockSignals(False)
+        self._update_launch_preview()
+
+    def _on_cs_id_edited(self, _text: str) -> None:
+        self._cs_id_edited = True
+        self._update_launch_preview()
+
+    def _cs_populate_model_combo(self, combo: QComboBox, selected_route: str = "local") -> None:
+        combo.blockSignals(True)
+        combo.clear()
+        combo.addItem("Local model (uses selected Local Model)", "local")
+        for p in hc.get_saved_api_profiles():
+            pid = p.get("id") or p.get("name", "")
+            if not pid:
+                continue
+            combo.addItem(f"API: {p.get('name', pid)} ({p.get('model', '')})", f"api:{pid}")
+        route = selected_route or "local"
+        idx = combo.findData(route)
+        if idx < 0 and route.startswith("api:"):
+            missing_id = route.split(":", 1)[1]
+            combo.addItem(f"API: {missing_id} [missing]", route)
+            idx = combo.findData(route)
+        combo.setCurrentIndex(idx if idx >= 0 else 0)
+        combo.blockSignals(False)
+
+    def _cs_refresh_row_models(self) -> None:
+        for row in self._cs_rows:
+            current = row["model_combo"].currentData() or "local"
+            self._cs_populate_model_combo(row["model_combo"], str(current))
+
+    def _cs_clear_rows(self) -> None:
+        for row in self._cs_rows:
+            self.cs_primary_group.removeButton(row["radio"])
+            row["widget"].setParent(None)
+            row["widget"].deleteLater()
+        self._cs_rows.clear()
+
+    def _cs_add_agent_row(self, agent_name: str, route: str = "local", is_primary: bool = False) -> None:
+        if any(r["agent"] == agent_name for r in self._cs_rows):
+            return
+        row_w = QWidget()
+        row_l = QHBoxLayout(row_w)
+        row_l.setContentsMargins(2, 2, 2, 2)
+        row_l.setSpacing(8)
+
+        radio = QRadioButton("★")
+        radio.setToolTip("Set as Primary (default) agent for this stack")
+        self.cs_primary_group.addButton(radio)
+        radio.toggled.connect(self._on_cs_builder_changed)
+
+        lbl = QLabel(agent_name)
+        lbl.setStyleSheet("font-weight: 700; color: #eef2f8;")
+        lbl.setMinimumWidth(135)
+
+        combo = QComboBox()
+        self._cs_populate_model_combo(combo, route)
+        combo.currentIndexChanged.connect(self._on_cs_builder_changed)
+
+        btn_rm = QPushButton("✕")
+        btn_rm.setFixedWidth(30)
+        btn_rm.clicked.connect(lambda _checked=False, a=agent_name: self._cs_remove_agent_row(a))
+
+        row_l.addWidget(radio)
+        row_l.addWidget(lbl)
+        row_l.addWidget(combo, 1)
+        row_l.addWidget(btn_rm)
+
+        self.cs_rows_layout.insertWidget(self.cs_rows_layout.count() - 1, row_w)
+        self._cs_rows.append(
+            {
+                "agent": agent_name,
+                "widget": row_w,
+                "radio": radio,
+                "model_combo": combo,
+                "remove_btn": btn_rm,
+            }
+        )
+        if is_primary or len(self._cs_rows) == 1:
+            radio.setChecked(True)
+        self._cs_sync_row_controls()
+
+    def _cs_remove_agent_row(self, agent_name: str) -> None:
+        if len(self._cs_rows) <= 1:
+            return
+        target = next((r for r in self._cs_rows if r["agent"] == agent_name), None)
+        if target is None:
+            return
+        was_primary = target["radio"].isChecked()
+        self.cs_primary_group.removeButton(target["radio"])
+        target["widget"].setParent(None)
+        target["widget"].deleteLater()
+        self._cs_rows.remove(target)
+        if was_primary and self._cs_rows:
+            self._cs_rows[0]["radio"].setChecked(True)
+        self._cs_sync_row_controls()
+        self._on_cs_builder_changed()
+
+    def _cs_sync_row_controls(self) -> None:
+        can_remove = len(self._cs_rows) > 1
+        for row in self._cs_rows:
+            row["remove_btn"].setEnabled(can_remove)
+            row["remove_btn"].setToolTip(
+                "Remove agent from stack" if can_remove else "A stack must have at least 1 agent."
+            )
+        self._cs_refresh_add_combo()
+
+    def _cs_refresh_add_combo(self) -> None:
+        existing = {r["agent"] for r in self._cs_rows}
+        self.cs_add_combo.blockSignals(True)
+        self.cs_add_combo.clear()
+        for name in _available_agent_names():
+            if name not in existing:
+                self.cs_add_combo.addItem(name, name)
+        self.cs_add_combo.addItem("+ New custom agent...", NEW_AGENT_SENTINEL)
+        self.cs_add_combo.blockSignals(False)
+
+    def _cs_add_selected_agent(self) -> None:
+        choice = self.cs_add_combo.currentData()
+        if choice == NEW_AGENT_SENTINEL:
+            raw, ok = QInputDialog.getText(
+                self, "New Custom Agent", "Agent slug / name (lowercase letters, digits, hyphens):"
+            )
+            if not ok:
+                return
+            slug = _slugify(raw)
+            if not slug or not hc.SLUG_RE.match(slug):
+                QMessageBox.warning(
+                    self, "Invalid Agent Name", "Agent name must use lowercase letters, digits, and hyphens."
+                )
+                return
+            if any(r["agent"] == slug for r in self._cs_rows):
+                self.status.showMessage(f"Agent '{slug}' is already in this stack.", 3000)
+                return
+            ensure_fn = getattr(hc, "ensure_agent_markdown", None)
+            if callable(ensure_fn):
+                try:
+                    ensure_fn(slug)
+                    self._reload_agents()
+                except Exception as exc:
+                    QMessageBox.warning(self, "Create Agent Failed", str(exc))
+                    return
+            self._cs_add_agent_row(slug, route="local", is_primary=False)
+            self._on_cs_builder_changed()
+            self.status.showMessage(f"Added agent '{slug}' to custom stack.", 3000)
+            return
+        if choice:
+            self._cs_add_agent_row(str(choice), route="local", is_primary=False)
+            self._on_cs_builder_changed()
+
+    def _cs_load_template(self) -> None:
+        self._cs_loaded_key = CUSTOM_STACK_SENTINEL
+        self._cs_editing_id = ""
+        self._cs_id_edited = False
+        self.cs_label.blockSignals(True)
+        self.cs_label.clear()
+        self.cs_label.blockSignals(False)
+        self.cs_id.blockSignals(True)
+        self.cs_id.clear()
+        self.cs_id.blockSignals(False)
+        self.cs_btn_delete.setEnabled(False)
+        self._cs_clear_rows()
+        available = _available_agent_names()
+        starter = [a for a in DEFAULT_CUSTOM_TEMPLATE if a in available] or list(DEFAULT_CUSTOM_TEMPLATE)
+        for idx, ag in enumerate(starter):
+            self._cs_add_agent_row(ag, route="local", is_primary=(idx == 0))
+        self._cs_sync_row_controls()
+
+    def _cs_load_saved_stack(self, stack_id: str) -> None:
+        spec = hc.get_all_stacks().get(stack_id)
+        if not spec:
+            return
+        self._cs_loaded_key = stack_id
+        self._cs_editing_id = stack_id
+        self._cs_id_edited = True
+        self.cs_label.blockSignals(True)
+        self.cs_label.setText(str(spec.get("label") or ""))
+        self.cs_label.blockSignals(False)
+        self.cs_id.blockSignals(True)
+        self.cs_id.setText(str(spec.get("id") or stack_id))
+        self.cs_id.blockSignals(False)
+        self.cs_btn_delete.setEnabled(stack_id not in hc.AGENT_STACKS)
+        self._cs_clear_rows()
+        active = list(spec.get("active_agents") or ())
+        default_agent = str(spec.get("default_agent") or "")
+        agent_models = spec.get("agent_models") if isinstance(spec.get("agent_models"), dict) else {}
+        for idx, ag in enumerate(active):
+            route = str(agent_models.get(ag) or "local")
+            is_primary = (ag == default_agent) if default_agent in active else (idx == 0)
+            self._cs_add_agent_row(ag, route=route, is_primary=is_primary)
+        self._cs_sync_row_controls()
+
+    def _on_cs_builder_changed(self) -> None:
+        if self.launch_stack.currentData() == CUSTOM_STACK_SENTINEL:
+            self._update_custom_draft_summary()
+        self._update_launch_preview()
+
+    def _update_custom_draft_summary(self) -> None:
+        agents = [r["agent"] for r in self._cs_rows]
+        is_solo = len(agents) <= 1
+        execution = "focused" if is_solo else hc.get_execution_mode(self.cfg, "team", self.launch_mode.currentData())
+        self.launch_execution.setCurrentIndex(self.launch_execution.findData(execution))
+        self.launch_execution.setEnabled(not is_solo)
+        roles = ", ".join(agents) if agents else "(none)"
+        self.launch_stack_info.setText(
+            f"{roles}  (Unsaved custom stack — click Save Custom Stack below before launching)"
+        )
+
+    def _save_custom_stack_inline(self) -> bool:
+        label = self.cs_label.text().strip()
+        if not label:
+            QMessageBox.warning(self, "Save Custom Stack", "Please enter a Stack Name.")
+            self.cs_label.setFocus()
+            return False
+        stack_id = self.cs_id.text().strip() or _slugify(label)
+        if not stack_id or not hc.SLUG_RE.match(stack_id):
+            QMessageBox.warning(
+                self, "Save Custom Stack", "Stack ID must use lowercase letters, digits, and hyphens."
+            )
+            self.cs_id.setFocus()
+            return False
+        if stack_id in hc.STACK_ALIASES:
+            QMessageBox.warning(
+                self, "Save Custom Stack", f"'{stack_id}' is a stock stack ID. Choose a different Stack ID."
+            )
+            self.cs_id.setFocus()
+            return False
+        if not self._cs_rows:
+            QMessageBox.warning(self, "Save Custom Stack", "Add at least one agent to the stack.")
+            return False
+
+        active_agents = [r["agent"] for r in self._cs_rows]
+        default_agent = next(
+            (r["agent"] for r in self._cs_rows if r["radio"].isChecked()),
+            active_agents[0],
+        )
+        agent_models = {
+            r["agent"]: str(r["model_combo"].currentData() or "local")
+            for r in self._cs_rows
+        }
+        api_agents = [a for a, route in agent_models.items() if route != "local"]
+        local_count = sum(1 for route in agent_models.values() if route == "local")
+        local_slots = min(hc.MAX_LOCAL_SLOTS, max(1, local_count))
+        stack_dict = {
+            "id": stack_id,
+            "label": label,
+            "short_desc": f"{len(active_agents)} agent(s), default {default_agent}",
+            "default_agent": default_agent,
+            "active_agents": active_agents,
+            "agent_models": agent_models,
+            "api_agents": api_agents,
+            "local_slots": local_slots,
+            "supports_hybrid": bool(api_agents),
+        }
+        try:
+            spec = hc.save_custom_stack(stack_dict)
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, "Save Custom Stack Failed", str(exc))
+            return False
+
+        self._cs_loaded_key = None
+        self._populate_stack_combos(spec["id"], self.set_stack.currentData() or "team")
+        self.status.showMessage(f"Saved custom stack '{spec['label']}' ({spec['id']}).", 4000)
+        return True
+
+    def _delete_custom_stack_inline(self) -> None:
+        stack_id = self._cs_editing_id
+        if not stack_id or stack_id in hc.AGENT_STACKS:
+            return
+        if QMessageBox.question(self, "Delete Stack", f"Delete custom stack '{stack_id}'?") != QMessageBox.Yes:
+            return
+        was_default = hc.load_env_vars().get("AGENT_STACK") == stack_id
+        try:
+            hc.delete_custom_stack(stack_id)
+            if was_default:
+                cfg = hc.load_env_vars()
+                cfg["AGENT_STACK"] = "team"
+                hc.save_env_vars(cfg)
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, "Delete Failed", str(exc))
+            return
+        self._cs_loaded_key = None
+        self._cs_editing_id = ""
+        self._populate_stack_combos("team", "team" if was_default else (self.set_stack.currentData() or "team"))
+        self.status.showMessage(f"Deleted custom stack '{stack_id}'.", 4000)
+
     def _on_launch_stack_changed(self) -> None:
         sid = self.launch_stack.currentData() or "team"
+        if sid == CUSTOM_STACK_SENTINEL:
+            self.custom_stack_box.show()
+            if self._cs_loaded_key != CUSTOM_STACK_SENTINEL:
+                self._cs_load_template()
+            self._update_custom_draft_summary()
+            self._update_launch_preview()
+            return
+
+        if sid not in hc.AGENT_STACKS:
+            self.custom_stack_box.show()
+            if self._cs_loaded_key != sid:
+                self._cs_load_saved_stack(sid)
+        else:
+            self.custom_stack_box.hide()
+
         spec = hc.get_agent_stack_spec(sid)
         roles = ", ".join(spec["active_agents"])
         run_mode = self.launch_mode.currentData()
@@ -1036,6 +1722,11 @@ class HarnessMainWindow(QMainWindow):
                 if combo is self.launch_stack:
                     text = f"{spec['label']} — {spec['short_desc']}"
                 combo.addItem(text, sid)
+            if combo is self.launch_stack:
+                combo.addItem(
+                    "Custom Agent Stack... (configure agents & models inline)",
+                    CUSTOM_STACK_SENTINEL,
+                )
             combo.setCurrentIndex(max(0, combo.findData(selected)))
             combo.blockSignals(False)
         self._on_launch_stack_changed()
@@ -1043,8 +1734,10 @@ class HarnessMainWindow(QMainWindow):
     def _manage_stacks(self) -> None:
         launch_id = self.launch_stack.currentData() or "team"
         pending_default = self.set_stack.currentData() or "team"
-        dlg = StackManagerDialog(self, load_agents(), launch_id)
+        dialog_select = "team" if launch_id == CUSTOM_STACK_SENTINEL else launch_id
+        dlg = StackManagerDialog(self, load_agents(), dialog_select)
         dlg.exec()
+        self._cs_loaded_key = None
         self._populate_stack_combos(dlg.saved_id or launch_id, pending_default)
 
     def _save_execution_mode(self) -> None:
@@ -1052,12 +1745,15 @@ class HarnessMainWindow(QMainWindow):
         self.cfg["EXECUTION_MODE"] = self.launch_execution.currentData()
         hc.save_env_vars(self.cfg)
         self._on_launch_stack_changed()
+
     def _build_launch_args(self) -> list[str]:
         args: list[str] = []
         proj = self.launch_project.currentData() or self.launch_project.currentText().strip()
         if proj:
             args.extend(["--dir", str(proj)])
         sid = self.launch_stack.currentData() or "team"
+        if sid == CUSTOM_STACK_SENTINEL:
+            sid = self.cs_id.text().strip() or _slugify(self.cs_label.text()) or "custom-stack"
         args.extend(["--stack", sid, "--exec-mode", self.launch_execution.currentData()])
         mode = self.launch_mode.currentData() or "local"
         model_id = self.launch_local_model.currentData() or ""
@@ -1075,6 +1771,8 @@ class HarnessMainWindow(QMainWindow):
         self.launch_api_profile.setEnabled(mode != "local")
         args = self._build_launch_args()
         rendered = " ".join(["harness", *(shlex.quote(a) for a in args)])
+        if self.launch_stack.currentData() == CUSTOM_STACK_SENTINEL:
+            rendered += "   # click 'Save Custom Stack' first"
         self.launch_cmd_preview.setText(rendered)
 
     def _copy_launch_command(self) -> None:
@@ -1082,6 +1780,17 @@ class HarnessMainWindow(QMainWindow):
         self.status.showMessage("Launch command copied to clipboard.", 3000)
 
     def _launch_session(self) -> None:
+        if self.launch_stack.currentData() == CUSTOM_STACK_SENTINEL:
+            if not self.cs_label.text().strip():
+                QMessageBox.information(
+                    self,
+                    "Save Custom Stack",
+                    "Enter a Stack Name and click 'Save Custom Stack' before launching.",
+                )
+                self.cs_label.setFocus()
+                return
+            if not self._save_custom_stack_inline():
+                return
         ok, msg = spawn_in_terminal(self._build_launch_args())
         if ok:
             self.status.showMessage(msg, 4000)
@@ -1814,6 +2523,13 @@ class HarnessMainWindow(QMainWindow):
         )
         form.addRow("Interface Mode:", self.set_interface)
 
+        self.set_theme = QComboBox()
+        self.set_theme.addItem("Harness (Midnight Alpine)", "harness")
+        self.set_theme.addItem("Industrial (Classic)", "industrial")
+        self.set_theme.setToolTip("Select the Desktop App visual theme. Changes preview live; click Save Settings to persist.")
+        self.set_theme.currentIndexChanged.connect(self._on_theme_changed)
+        form.addRow("Theme:", self.set_theme)
+
         self.set_stack = QComboBox()
         for sid in ("team", "dual", "solo"):
             self.set_stack.addItem(hc.AGENT_STACKS[sid]["label"], sid)
@@ -2270,9 +2986,15 @@ class HarnessMainWindow(QMainWindow):
         if d:
             field.setText(d)
 
+    def _on_theme_changed(self) -> None:
+        app = QApplication.instance()
+        if app is not None:
+            app.setStyleSheet(get_theme_qss(self.set_theme.currentData() or "harness"))
+
     def _save_settings(self) -> None:
         cfg = hc.load_env_vars()
         cfg["INTERFACE"] = self.set_interface.currentData() or "cli"
+        cfg["GUI_THEME"] = self.set_theme.currentData() or "harness"
         cfg["AGENT_STACK"] = self.set_stack.currentData() or "team"
         cfg["LOCAL_MODEL_ID"] = self.set_local_model.currentData() or ""
         cfg["COMPUTE_MODE"] = self.set_compute.currentData() or "auto"
@@ -2280,6 +3002,10 @@ class HarnessMainWindow(QMainWindow):
         cfg["MODELS_DIR"] = self.set_models_dir.text().strip()
         cfg["AUTO_UPDATE_CHECK"] = "true" if self.set_auto_update.isChecked() else "false"
         hc.save_env_vars(cfg)
+        self.cfg["GUI_THEME"] = cfg["GUI_THEME"]
+        app = QApplication.instance()
+        if app is not None:
+            app.setStyleSheet(get_theme_qss(cfg["GUI_THEME"]))
         self.reload_all()
         if not self.set_auto_update.isChecked():
             self._apply_update_status({"status": "disabled"})
@@ -2423,7 +3149,10 @@ class HarnessMainWindow(QMainWindow):
 
         # Stack
         active_stack = hc.get_agent_stack(self.cfg)
-        self._populate_stack_combos(active_stack, active_stack)
+        launch_sel = self.launch_stack.currentData() or active_stack
+        if launch_sel != CUSTOM_STACK_SENTINEL and launch_sel not in hc.get_all_stacks():
+            launch_sel = active_stack
+        self._populate_stack_combos(launch_sel, active_stack)
 
         # Models dropdowns + table
         saved_model = self.cfg.get("LOCAL_MODEL_ID", "")
@@ -2480,6 +3209,12 @@ class HarnessMainWindow(QMainWindow):
         iface_idx = self.set_interface.findData(hc.get_interface(self.cfg))
         if iface_idx >= 0:
             self.set_interface.setCurrentIndex(iface_idx)
+        theme_id = "industrial" if (self.cfg.get("GUI_THEME", "harness") or "").strip().lower() == "industrial" else "harness"
+        self.set_theme.blockSignals(True)
+        theme_idx = self.set_theme.findData(theme_id)
+        if theme_idx >= 0:
+            self.set_theme.setCurrentIndex(theme_idx)
+        self.set_theme.blockSignals(False)
         comp_idx = self.set_compute.findData(hc.get_compute_mode(self.cfg))
         if comp_idx >= 0:
             self.set_compute.setCurrentIndex(comp_idx)
@@ -2491,6 +3226,8 @@ class HarnessMainWindow(QMainWindow):
 
         self._reload_llama_models()
         self._reload_agents()
+        self._cs_refresh_row_models()
+        self._cs_refresh_add_combo()
         self._update_launch_preview()
         self.status.showMessage(f"Loaded {len(self.agents)} agents, {len(self.skills)} skills, {len(installed)} installed models.", 3000)
 
@@ -2498,7 +3235,8 @@ class HarnessMainWindow(QMainWindow):
 def main() -> int:
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
-    app.setStyleSheet(INDUSTRIAL_QSS)
+    theme_id = hc.load_env_vars().get("GUI_THEME", "harness")
+    app.setStyleSheet(get_theme_qss(theme_id))
     win = HarnessMainWindow()
     win.show()
     rc = app.exec()

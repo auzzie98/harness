@@ -122,7 +122,7 @@ _PAUSE_ON_ERROR = False
 
 
 def usage() -> None:
-    print(hs.paint("Usage: ", "1;36") + "harness [--dir <path>] [--stack <solo|dual|team|custom-id>] [--exec-mode <focused|parallel>]")
+    print(hs.rgb("Usage: ", *hs.MINT, bold=True) + "harness [--dir <path>] [--stack <solo|dual|team|custom-id>] [--exec-mode <focused|parallel>]")
     print("               [--local-model <id>] [--api-profile <name>]")
     print("               [--api-model <id>] [--cli] [--pause-on-error] [command]")
     hs.section("Commands")
@@ -143,6 +143,7 @@ def usage() -> None:
   update      Check for and apply Harness updates from git origin
   wipe-traces Wipe saved OpenCode session traces (all or for --dir <path>)
   -h, --help  Show this help message""")
+    print("  Custom per-agent routes override local, api and cloud launch modes and API flags.")
     hs.section("Options")
     print("""  --dir, --project <path>    Target project directory to open in OpenCode
   --stack <id>               Agent stack to launch (solo, dual, team, or a custom stack id)
@@ -180,6 +181,7 @@ def load_env_vars() -> dict[str, str]:
         "PROJECTS_DIR": "",
         "MODELS_DIR": "",
         "INTERFACE": "cli",
+        "GUI_THEME": "harness",
         "AUTO_UPDATE_CHECK": "true",
     }
     if not ENV_FILE.is_file():
@@ -215,6 +217,7 @@ def save_env_vars(cfg: dict[str, str]) -> None:
         f"export PROJECTS_DIR={_shell_quote(cfg.get('PROJECTS_DIR', str(DEFAULT_PROJECTS_DIR)))}",
         f"export MODELS_DIR={_shell_quote(cfg.get('MODELS_DIR', str(hs.default_models_dir())))}",
         f"export INTERFACE={_shell_quote(get_interface(cfg))}",
+        f"export GUI_THEME={_shell_quote(get_gui_theme(cfg))}",
         f"export AUTO_UPDATE_CHECK={_shell_quote(cfg.get('AUTO_UPDATE_CHECK', 'true'))}",
     ]
     content = "\n".join(lines) + "\n"
@@ -247,6 +250,12 @@ def get_compute_mode(cfg: dict[str, str]) -> str:
 
 def get_interface(cfg: dict[str, str]) -> str:
     return "frontend" if (cfg.get("INTERFACE") or "").strip().lower() == "frontend" else "cli"
+
+
+def get_gui_theme(cfg=None) -> str:
+    if cfg is None:
+        cfg = load_env_vars()
+    return "industrial" if (cfg.get("GUI_THEME") or "").strip().lower() == "industrial" else "harness"
 
 
 def _change_interface() -> None:
@@ -503,12 +512,29 @@ def _clean_custom_stack(item: object) -> dict:
     default_agent = str(item.get("default_agent") or "").strip()
     if default_agent not in active:
         raise ValueError("The default agent must be one of the enabled agents.")
-    api_agents = _names("api_agents")
-    if not set(api_agents) <= set(active):
-        raise ValueError("Cloud API agents must also be enabled agents.")
-    supports_hybrid = bool(item.get("supports_hybrid"))
-    if supports_hybrid and not api_agents:
-        raise ValueError("Hybrid stacks need at least one Cloud API agent.")
+    routes = {}
+    if "agent_models" in item:
+        raw = item["agent_models"]
+        if not isinstance(raw, dict) or not set(raw) <= set(active):
+            raise ValueError("agent_models must map enabled agents to model routes.")
+        for agent, route in raw.items():
+            if route == "local":
+                routes[agent] = route
+            elif isinstance(route, str) and route.startswith("api:") and route[4:].strip():
+                routes[agent] = "api:" + route[4:].strip()
+            else:
+                raise ValueError(f"Invalid route for {agent}. Use local or api:<profile_id>.")
+        for agent in active:
+            routes.setdefault(agent, "local")
+        api_agents = tuple(a for a, route in routes.items() if route.startswith("api:"))
+        supports_hybrid = bool(api_agents) and "local" in routes.values()
+    else:
+        api_agents = _names("api_agents")
+        if not set(api_agents) <= set(active):
+            raise ValueError("Cloud API agents must also be enabled agents.")
+        supports_hybrid = bool(item.get("supports_hybrid"))
+        if supports_hybrid and not api_agents:
+            raise ValueError("Hybrid stacks need at least one Cloud API agent.")
     try:
         local_slots = int(item.get("local_slots", 1))
     except (TypeError, ValueError):
@@ -521,6 +547,7 @@ def _clean_custom_stack(item: object) -> dict:
         "short_desc": _text("short_desc") or f"{len(active)} agent(s), default {default_agent}",
         "default_agent": default_agent,
         "active_agents": active,
+        **({"agent_models": routes} if routes else {}),
         "api_agents": api_agents,
         "local_slots": local_slots,
         "supports_hybrid": supports_hybrid,
@@ -2016,7 +2043,7 @@ def create_agent(
     """
     agent_id = _require_slug(agent_id, "Agent ID")
     name = (name or "").strip()
-    if not AGENT_NAME_RE.match(name):
+    if name != agent_id and not AGENT_NAME_RE.match(name):
         raise ValueError("Agent name may use letters, digits, spaces, '_' and '-' (max 48).")
     if mode not in ("primary", "subagent"):
         raise ValueError("Mode must be 'primary' or 'subagent'.")
@@ -2035,7 +2062,8 @@ def create_agent(
         if candidate.lower() in taken:
             raise ValueError(f"'{candidate}' is already used by another agent.")
 
-    rules = [format_rule("*", "*", "deny")]
+    rules = [format_rule("*", "*", "deny"), format_rule("read", "*.env", "deny"),
+             format_rule("read", "*.env.*", "deny")]
     prompt = (
         f"You are {name}. {desc}\n\n"
         "- Stay inside the assigned scope and report only what you actually verified.\n"
@@ -2149,25 +2177,23 @@ def write_markdown(path: Path, text: str, workspace: Optional[Path] = None) -> N
     _atomic_write(path, text, mode)
 
 
-def _discover_agent_names() -> list[str]:
-    agents_dir = WORKSPACE / ".opencode" / "agents"
-    names: list[str] = []
-    for p in sorted(agents_dir.glob("*.md")):
-        agent_id = p.stem
-        try:
-            head = p.read_text(encoding="utf-8", errors="replace").splitlines()[:15]
-            if head and head[0].strip() == "---":
-                for line in head[1:]:
-                    if line.strip() == "---":
-                        break
-                    m = re.match(r"^name:\s*(.+?)\s*$", line)
-                    if m:
-                        agent_id = m.group(1).strip().strip("\"'")
-                        break
-        except OSError:
-            pass
-        names.append(agent_id)
-    return names if names else ["Chief", "developer", "reviewer", "researcher", "writer"]
+def get_available_agent_names() -> list[str]:
+    stock = ("chief-of-staff", "developer", "reviewer", "researcher", "writer",
+             "prompter", "solo", "dual-chief", "worker", "session-trace")
+    names = {p.stem for p in (WORKSPACE / ".opencode" / "agents").glob("*.md") if p.is_file()}
+    return [name for name in stock if name in names] + sorted(names.difference(stock))
+
+
+def ensure_agent_markdown(agent_slug: str, role_summary: str = "") -> Path:
+    slug = _require_slug(agent_slug, "Agent ID")
+    path = agent_file_path(slug)
+    if path.is_file():
+        return path
+    return create_agent(slug, slug, "subagent", role_summary.strip() or f"Assist with assigned {slug} tasks.")
+
+
+def _agent_names() -> dict[str, str]:
+    return {slug: _agent_display_name(agent_file_path(slug)) for slug in get_available_agent_names()}
 
 
 def _patch_prompter_copy(prompter_path: Path, workspace: Path) -> None:
@@ -2244,43 +2270,121 @@ def prepare_runtime_config_dir(workspace: Path) -> Path:
     return rdir
 
 
-def _build_stack_agents_config(
-    stack_id: str,
-    default_model_ref: str,
-    api_model_ref: Optional[str] = None,
-) -> tuple[str, dict]:
-    """Return (default_agent, agents_cfg) enabling only the selected stack's agents."""
-    spec = get_agent_stack_spec(stack_id)
-    active_set = set(spec["active_agents"])
-    api_set = set(spec["api_agents"]) if api_model_ref else set()
+def _profile_index(profiles: list[dict]) -> dict[str, dict]:
+    # An exact ID takes precedence over another profile's display name.
+    return {p[field].casefold(): p for field in ("name", "id") for p in profiles}
 
-    all_names = list(_discover_agent_names())
-    if spec["id"] not in AGENT_STACKS:
-        # Never define a model for an agent whose .md file no longer exists.
-        missing = sorted(active_set - set(all_names))
-        if spec["default_agent"] in missing:
-            raise StackError(
-                f"Stack '{spec['label']}': default agent '{spec['default_agent']}' has no agent file."
-            )
-        if missing:
-            hs.notice(f"WARNING: Stack '{spec['label']}' skips missing agent(s): {', '.join(missing)}")
-        active_set -= set(missing)
-    for stack_spec in AGENT_STACKS.values():
-        for name in stack_spec["active_agents"]:
-            if name not in all_names:
-                all_names.append(name)
 
-    agents: dict = {
-        "build": {"disabled": True},
-        "plan": {"disabled": True},
+def _stack_profiles(spec: dict) -> dict[str, dict]:
+    profiles = _profile_index(get_saved_api_profiles()) if spec["api_agents"] else {}
+    resolved = {}
+    for agent in spec["api_agents"]:
+        query = spec["agent_models"][agent][4:]
+        profile = profiles.get(query.casefold())
+        if not profile:
+            raise StackError(f"Agent '{agent}' needs missing API profile '{query}'. Edit the stack or restore the profile.")
+        resolved[agent] = profile
+    return resolved
+
+
+def _cloud_provider(name: str, model: str, url: str, env_name: str) -> dict:
+    return {
+        "name": name or "Custom OpenAI-Compatible API",
+        "package": "@opencode/ai/providers/openai-compatible",
+        "env": [env_name],
+        "settings": {"baseURL": url, "headerTimeout": 300000, "chunkTimeout": 600000},
+        "models": {
+            model: {
+                "modelID": model,
+                "name": model,
+                "capabilities": {"tools": True, "input": ["text"], "output": ["text"]},
+                "limit": {"context": 131072, "output": 8192},
+            }
+        },
     }
-    for name in all_names:
-        if name in active_set:
-            model_ref = api_model_ref if (api_model_ref and name in api_set) else default_model_ref
-            agents[name] = {"model": model_ref}
-        else:
+
+
+def _stack_config(target_dir: Path, spec: dict, providers: dict, refs: dict[str, str],
+                  default_ref: str) -> str:
+    names = _agent_names()
+    available = names.values()
+    agents = {name: {"disabled": True} for name in (*RESERVED_AGENT_NAMES, *available)}
+    for stock in AGENT_STACKS.values():
+        for name in stock["active_agents"]:
             agents[name] = {"disabled": True}
-    return spec["default_agent"], agents
+    primary = names.get(spec["default_agent"], spec["default_agent"])
+    enabled = set()
+    for agent in spec["active_agents"]:
+        name = names.get(agent, agent)
+        if spec["id"] not in AGENT_STACKS and name not in available:
+            if name == primary or "agent_models" in spec:
+                raise StackError(f"Stack '{spec['label']}': agent '{agent}' has no agent file.")
+            hs.notice(f"WARNING: Stack '{spec['label']}' skips missing agent: {agent}")
+            continue
+        if name in enabled:
+            raise StackError(f"Duplicate agent '{name}' in stack '{spec['label']}'.")
+        enabled.add(name)
+        agents[name] = {"model": refs[agent]}
+        if name == primary and "agent_models" in spec:
+            agents[name]["mode"] = "primary"
+    provider, model = default_ref.split("/", 1)
+    cfg = {
+        "default_agent": primary,
+        "model": {"providerID": provider, "model": model},
+        "providers": providers,
+        "agents": agents,
+    }
+    if target_dir.resolve() != WORKSPACE.resolve():
+        cfg["instructions"] = [str(WORKSPACE / "AGENTS.md")]
+    return json.dumps(cfg)
+
+
+def _build_config(target_dir: Path, spec: dict, local_model: Optional[dict],
+                  ctx_limit: Optional[int], supports_tools: Optional[bool],
+                  api_model: str = "", base_url: str = "", provider_name: str = "",
+                  profiles: Optional[dict] = None) -> tuple[str, dict[str, str]]:
+    """Build OpenCode config and separate child-only credentials for routed stacks."""
+    routed = "agent_models" in spec
+    providers = {}
+    refs = {}
+    secrets = {}
+    default_ref = ""
+    needs_local = "local" in spec["agent_models"].values() if routed else local_model is not None
+    if needs_local:
+        if not local_model:
+            raise StackError("This stack requires a local model.")
+        model_id = local_model["id"]
+        if ctx_limit is None:
+            ctx_limit = local_model["single_ctx" if api_model or spec["local_slots"] == 1 else "parallel_ctx"]
+        tools_ok = local_model.get("tools", True) if supports_tools is None else supports_tools
+        providers["local"] = {"models": {
+            model_id: {
+                "modelID": model_id,
+                "name": local_model["label"],
+                "capabilities": {"tools": bool(tools_ok), "input": ["text"], "output": ["text"]},
+                "limit": {"context": int(ctx_limit), "output": 8192},
+            }
+        }}
+        default_ref = f"local/{model_id}"
+        refs = dict.fromkeys(spec["active_agents"], default_ref)
+    if routed:
+        if profiles is None:
+            profiles = _stack_profiles(spec)
+        keys = {}
+        for agent, profile in profiles.items():
+            key = keys.setdefault(profile["id"], f"cloud_{len(keys)}")
+            if key not in providers:
+                env_name = f"HARNESS_{key.upper()}_API_KEY"
+                secrets[env_name] = profile["api_key"]
+                providers[key] = _cloud_provider(profile["name"], profile["model"], profile["base_url"], env_name)
+            refs[agent] = f"{key}/{profile['model']}"
+        default_ref = refs[spec["default_agent"]]
+    elif api_model:
+        providers["cloud"] = _cloud_provider(provider_name, api_model, base_url, "CLOUD_CODER_API_KEY")
+        cloud_ref = f"cloud/{api_model}"
+        default_ref = default_ref or cloud_ref
+        refs.update(dict.fromkeys(spec["api_agents"] if local_model else spec["active_agents"], cloud_ref))
+    return _stack_config(target_dir, spec, providers, refs, default_ref), secrets
 
 
 def build_local_config(
@@ -2290,33 +2394,7 @@ def build_local_config(
     supports_tools: Optional[bool] = None,
     stack: str = "team",
 ) -> str:
-    model_id = model["id"]
-    local_ref = f"local/{model_id}"
-    spec = get_agent_stack_spec(stack)
-    default_ctx = model["single_ctx"] if spec["local_slots"] == 1 else model["parallel_ctx"]
-    eff_ctx = int(ctx_limit if ctx_limit is not None else default_ctx)
-    tools_ok = bool(model.get("tools", True)) if supports_tools is None else bool(supports_tools)
-    default_agent, agents = _build_stack_agents_config(stack, default_model_ref=local_ref)
-    cfg: dict = {
-        "default_agent": default_agent,
-        "model": {"providerID": "local", "model": model_id},
-        "providers": {
-            "local": {
-                "models": {
-                    model_id: {
-                        "modelID": model_id,
-                        "name": model["label"],
-                        "capabilities": {"tools": tools_ok, "input": ["text"], "output": ["text"]},
-                        "limit": {"context": eff_ctx, "output": 8192},
-                    }
-                }
-            }
-        },
-        "agents": agents,
-    }
-    if target_dir.resolve() != WORKSPACE.resolve():
-        cfg["instructions"] = [str(WORKSPACE / "AGENTS.md")]
-    return json.dumps(cfg)
+    return _build_config(target_dir, get_agent_stack_spec(stack), model, ctx_limit, supports_tools)[0]
 
 
 def build_api_config(
@@ -2329,53 +2407,8 @@ def build_api_config(
     provider_name: str = "Custom OpenAI-Compatible API",
     stack: str = "team",
 ) -> str:
-    local_id = local_model["id"]
-    local_ref = f"local/{local_id}"
-    eff_ctx = int(ctx_limit if ctx_limit is not None else local_model["single_ctx"])
-    tools_ok = bool(local_model.get("tools", True)) if supports_tools is None else bool(supports_tools)
-    default_agent, agents = _build_stack_agents_config(
-        stack,
-        default_model_ref=local_ref,
-        api_model_ref=f"cloud/{api_model}",
-    )
-    cfg: dict = {
-        "default_agent": default_agent,
-        "model": {"providerID": "local", "model": local_id},
-        "providers": {
-            "local": {
-                "models": {
-                    local_id: {
-                        "modelID": local_id,
-                        "name": local_model["label"],
-                        "capabilities": {"tools": tools_ok, "input": ["text"], "output": ["text"]},
-                        "limit": {"context": eff_ctx, "output": 8192},
-                    }
-                }
-            },
-            "cloud": {
-                "name": provider_name or "Custom OpenAI-Compatible API",
-                "package": "@opencode/ai/providers/openai-compatible",
-                "env": ["CLOUD_CODER_API_KEY"],
-                "settings": {
-                    "baseURL": base_url,
-                    "headerTimeout": 300000,
-                    "chunkTimeout": 600000,
-                },
-                "models": {
-                    api_model: {
-                        "modelID": api_model,
-                        "name": api_model,
-                        "capabilities": {"tools": True, "input": ["text"], "output": ["text"]},
-                        "limit": {"context": 131072, "output": 8192},
-                    }
-                },
-            },
-        },
-        "agents": agents,
-    }
-    if target_dir.resolve() != WORKSPACE.resolve():
-        cfg["instructions"] = [str(WORKSPACE / "AGENTS.md")]
-    return json.dumps(cfg)
+    return _build_config(target_dir, get_agent_stack_spec(stack), local_model, ctx_limit, supports_tools,
+                         api_model, base_url, provider_name)[0]
 
 
 def build_cloud_only_config(
@@ -2385,36 +2418,11 @@ def build_cloud_only_config(
     provider_name: str = "Custom OpenAI-Compatible API",
     stack: str = "team",
 ) -> str:
-    cloud_ref = f"cloud/{api_model}"
-    default_agent, agents = _build_stack_agents_config(stack, default_model_ref=cloud_ref)
-    cfg: dict = {
-        "default_agent": default_agent,
-        "model": {"providerID": "cloud", "model": api_model},
-        "providers": {
-            "cloud": {
-                "name": provider_name or "Custom OpenAI-Compatible API",
-                "package": "@opencode/ai/providers/openai-compatible",
-                "env": ["CLOUD_CODER_API_KEY"],
-                "settings": {
-                    "baseURL": base_url,
-                    "headerTimeout": 300000,
-                    "chunkTimeout": 600000,
-                },
-                "models": {
-                    api_model: {
-                        "modelID": api_model,
-                        "name": api_model,
-                        "capabilities": {"tools": True, "input": ["text"], "output": ["text"]},
-                        "limit": {"context": 131072, "output": 8192},
-                    }
-                },
-            },
-        },
-        "agents": agents,
-    }
-    if target_dir.resolve() != WORKSPACE.resolve():
-        cfg["instructions"] = [str(WORKSPACE / "AGENTS.md")]
-    return json.dumps(cfg)
+    spec = get_agent_stack_spec(stack)
+    model = None
+    if "local" in spec.get("agent_models", {}).values():
+        model = resolve_active_local_model("", load_env_vars(), allow_download_prompt=False)
+    return _build_config(target_dir, spec, model, None, None, api_model, base_url, provider_name)[0]
 
 
 def build_cli_config() -> str:
@@ -2442,7 +2450,8 @@ def _set_terminal_title(title: str) -> None:
             pass
 
 
-def _run_opencode(target_dir: Path, cfg_json: str, api_key: str, execution_mode: str, slots: int) -> int:
+def _run_opencode(target_dir: Path, cfg_json: str, api_key: str, execution_mode: str, slots: int,
+                  provider_env: Optional[dict[str, str]] = None) -> int:
     opencode_bin = hs.find_opencode()
     if opencode_bin is None:
         hs.notice("ERROR: OpenCode binary not found. Run 'harness setup' to install it.", file=sys.stderr)
@@ -2450,6 +2459,7 @@ def _run_opencode(target_dir: Path, cfg_json: str, api_key: str, execution_mode:
 
     env = hs.augmented_env(extra_paths=[WORKSPACE / "bin"])
     env["CLOUD_CODER_API_KEY"] = api_key
+    env.update(provider_env or {})
     env["OPENCODE_CLI_CONFIG_CONTENT"] = build_cli_config()
     _set_terminal_title(f"Harness — {target_dir.name}")
 
@@ -2490,14 +2500,11 @@ def ensure_ready_for_launch(allow_interactive: bool = True, require_local_model:
     cfg = load_env_vars()
     models_dir = get_models_dir(cfg)
     has_opencode = hs.find_opencode() is not None
-    ready = hs.env_is_ready()
-    has_models = len(hs.get_installed_models(models_dir)) > 0
-    has_api_profiles = len(get_saved_api_profiles()) > 0
     if not require_local_model and has_opencode:
         return True
+    ready = hs.env_is_ready()
+    has_models = len(hs.get_installed_models(models_dir)) > 0
     if ready and has_models:
-        return True
-    if not require_local_model and has_opencode and has_api_profiles:
         return True
     if not allow_interactive or not sys.stdin.isatty():
         if not ready:
@@ -2821,39 +2828,56 @@ def _resolve_api_profile_for_launch(
 
 
 def launch_local(
-    target_dir: Path, model: dict, stack_override: str = "", exec_override: str = ""
+    target_dir: Path, model: Optional[dict], stack_override: str = "", exec_override: str = "",
+    local_model_id: str = "",
 ) -> int:
+    """Launch a local stack or honor explicit per-agent routes from any launch mode."""
     cfg = load_env_vars()
     stack = get_agent_stack(cfg, stack_override)
+    spec = get_agent_stack_spec(stack)
     execution = get_execution_mode(cfg, stack, "local", exec_override)
-    models_dir = get_models_dir(cfg)
-    hw_profile = ensure_hardware_profile(models_dir, force=False)
-    compute_mode = get_compute_mode(cfg)
-    tools_ok = hs.model_supports_tools(model, models_dir)
-    if not tools_ok:
-        hs.notice(
-            f"WARNING: {model['label']} ({model['id']}) does not support OpenAI tool calling; "
-            "agent tools and delegation will not work.",
-            file=sys.stderr,
+    profiles = None
+    if "agent_models" in spec:
+        try:
+            profiles = _stack_profiles(spec)
+        except StackError as exc:
+            hs.notice(f"ERROR: {exc}", file=sys.stderr)
+            return 1
+    needs_local = profiles is None or "local" in spec["agent_models"].values()
+    slots = 0
+    ctx_per_slot = tools_ok = None
+    if needs_local:
+        if model is None:
+            if not ensure_ready_for_launch(allow_interactive=True):
+                return 1
+            cfg = load_env_vars()
+            model = resolve_active_local_model(local_model_id, cfg, allow_download_prompt=True)
+        models_dir = get_models_dir(cfg)
+        hw_profile = ensure_hardware_profile(models_dir, force=False)
+        compute_mode = get_compute_mode(cfg)
+        tools_ok = hs.model_supports_tools(model, models_dir)
+        if not tools_ok:
+            hs.notice(
+                f"WARNING: {model['label']} ({model['id']}) does not support OpenAI tool calling; "
+                "agent tools and delegation will not work.",
+                file=sys.stderr,
+            )
+        ctx_per_slot, slots = ensure_local_server(
+            model,
+            models_dir,
+            slots=requested_slots(stack, execution),
+            hw_profile=hw_profile,
+            compute_override=compute_mode,
         )
-    ctx_per_slot, slots = ensure_local_server(
-        model,
-        models_dir,
-        slots=requested_slots(stack, execution),
-        hw_profile=hw_profile,
-        compute_override=compute_mode,
-    )
-    cfg_json = build_local_config(
-        target_dir,
-        model,
-        ctx_limit=ctx_per_slot,
-        supports_tools=tools_ok,
-        stack=stack,
-    )
+    cfg_json, provider_env = _build_config(target_dir, spec, model, ctx_per_slot, tools_ok, profiles=profiles)
     hs.field("Project", f"{target_dir.name} ({target_dir})")
     hs.field("Stack", format_agent_stack(stack))
-    print(f"Launching OpenCode in 100% LOCAL mode ({model['id']}, ctx {ctx_per_slot}/slot)...")
-    return _run_opencode(target_dir, cfg_json, "", execution, slots)
+    if profiles is not None:
+        for agent in spec["active_agents"]:
+            hs.field(agent, _route_label(profiles[agent]) if agent in profiles else f"Local ({model['id']})")
+    else:
+        print(f"Launching OpenCode in 100% LOCAL mode ({model['id']}, ctx {ctx_per_slot}/slot)...")
+    return _run_opencode(target_dir, cfg_json, "", execution, slots, provider_env)
 
 
 def launch_api(
@@ -2868,6 +2892,8 @@ def launch_api(
     cfg = load_env_vars()
     stack = get_agent_stack(cfg, stack_override)
     spec = get_agent_stack_spec(stack)
+    if "agent_models" in spec:
+        return launch_local(target_dir, local_model, stack, exec_override)
     if not spec["supports_hybrid"]:
         return launch_cloud_only(
             target_dir,
@@ -2934,6 +2960,8 @@ def launch_cloud_only(
 ) -> int:
     cfg = load_env_vars()
     stack = get_agent_stack(cfg, stack_override)
+    if "agent_models" in get_agent_stack_spec(stack):
+        return launch_local(target_dir, None, stack, exec_override)
     execution = get_execution_mode(cfg, stack, "cloud", exec_override)
     profile = _resolve_api_profile_for_launch(api_profile=api_profile, api_profile_query=api_profile_query)
     if profile is None:
@@ -3159,6 +3187,145 @@ def select_execution_mode_menu() -> None:
         hs.pause_enter()
 
 
+STACK_BUILDER_LABEL = "Create / edit Custom Agent Stack (pick agents & per-agent models)"
+
+
+def _route_label(profile: dict) -> str:
+    return f"API: {profile['name']} ({profile['model']})"
+
+
+def _show_routes(routes: dict[str, str], primary: str, profiles: list[dict]) -> None:
+    index = _profile_index(profiles)
+    width = max(16, max(map(len, routes), default=0))
+    print(f"    {'Agent':<{width}}  Model  (★ primary)")
+    for agent, route in routes.items():
+        label = "Local"
+        if route != "local":
+            profile = index.get(route[4:].casefold())
+            label = _route_label(profile) if profile else f"Missing API profile: {route[4:]}"
+        print(f"  {'★' if agent == primary else ' '} {agent:<{width}}  {label}")
+
+
+def _builder_pick(title: str, options: list[str]) -> Optional[int]:
+    hs.clear_screen()
+    hs.section(title)
+    for i, label in enumerate(options, 1):
+        hs.option(i, label)
+    hs.option(len(options) + 1, "Back")
+    raw = hs.read_prompt("Choose: ").strip()
+    if raw.isdecimal() and 1 <= int(raw) <= len(options):
+        return int(raw) - 1
+    return None
+
+
+def custom_stack_builder_menu() -> str:
+    cfg = load_env_vars()
+    current = get_agent_stack(cfg)
+    stacks = load_custom_stacks()
+    choice = _builder_pick("Custom Agent Stacks", ["Create a new stack"] + [
+        f"Edit {s['label']} ({s['id']})" for s in stacks
+    ])
+    if choice is None:
+        return current
+    editing = choice > 0
+    if editing:
+        spec = stacks[choice - 1]
+    else:
+        hs.clear_screen()
+        hs.section("New Custom Agent Stack")
+        sid = hs.read_prompt("Stack ID (lowercase letters, digits and hyphens): ").strip()
+        if not SLUG_RE.fullmatch(sid) or sid in STACK_ALIASES or sid in get_all_stacks():
+            hs.notice("Choose a valid, unused stack ID.")
+            hs.pause_enter()
+            return current
+        spec = {"id": sid, "label": hs.read_prompt(f"Label [{sid}]: ").strip() or sid}
+
+    slugs = {name: slug for slug, name in _agent_names().items()}
+    primary = spec.get("default_agent", "")
+    primary = slugs.get(primary, primary)
+    routes = {slugs.get(a, a): spec.get("agent_models", {}).get(a, "local")
+              for a in spec.get("active_agents", ())}
+    profiles = get_saved_api_profiles()
+    while True:
+        hs.clear_screen()
+        hs.section(f"Custom Agent Stack — {spec['label']}")
+        _show_routes(routes, primary, profiles)
+        if editing and "agent_models" not in spec:
+            print("  Saving replaces legacy launch settings with the routes shown above.")
+        hs.option(1, "Add agent")
+        hs.option(2, "Remove agent")
+        hs.option(3, "Change model for an agent")
+        hs.option(4, "Set primary (default) agent")
+        hs.option(5, "Save & use this stack")
+        if editing:
+            hs.option(6, "Delete this custom stack")
+        hs.option(7, "Back")
+        action = hs.read_prompt("Choose: ").strip()
+        try:
+            if action == "1":
+                available = [a for a in get_available_agent_names() if a not in routes]
+                idx = _builder_pick("Add agent", available + ["Create a new agent file"])
+                if idx is None:
+                    continue
+                if idx == len(available):
+                    hs.clear_screen()
+                    hs.section("Create agent Markdown")
+                    slug = hs.read_prompt("New agent slug: ").strip()
+                    if not slug:
+                        continue
+                    if slug in routes:
+                        raise ValueError("Agent already enabled.")
+                    ensure_agent_markdown(slug, hs.read_prompt("Role summary (optional): "))
+                else:
+                    slug = available[idx]
+                routes[slug] = "local"
+                primary = primary or slug
+            elif action in ("2", "3", "4"):
+                if not routes:
+                    raise ValueError("Add an agent first.")
+                if action == "2" and len(routes) == 1:
+                    raise ValueError("Keep at least one agent in the stack.")
+                idx = _builder_pick("Choose agent", list(routes))
+                if idx is None:
+                    continue
+                agent = list(routes)[idx]
+                if action == "2":
+                    del routes[agent]
+                    if primary == agent:
+                        primary = next(iter(routes))
+                elif action == "3":
+                    idx = _builder_pick(f"Model for {agent}", ["Local model"] + [_route_label(p) for p in profiles])
+                    if idx is not None:
+                        routes[agent] = "local" if idx == 0 else "api:" + profiles[idx - 1]["id"]
+                else:
+                    primary = agent
+            elif action == "5":
+                draft = {**spec, "active_agents": list(routes), "default_agent": primary, "agent_models": routes}
+                old_summary = f"{len(spec.get('active_agents', ()))} agent(s), default {spec.get('default_agent')}"
+                if draft.get("short_desc") == old_summary:
+                    draft.pop("short_desc")
+                if not editing:
+                    draft["local_slots"] = min(MAX_LOCAL_SLOTS, max(1, list(routes.values()).count("local")))
+                saved = save_custom_stack(draft)
+                cfg["AGENT_STACK"] = saved["id"]
+                save_env_vars(cfg)
+                return saved["id"]
+            elif action == "6" and editing:
+                if hs.read_prompt(f"Delete stack '{spec['id']}'? [y/N]: ").strip().lower() in ("y", "yes"):
+                    delete_custom_stack(spec["id"])
+                    if current == spec["id"]:
+                        cfg["AGENT_STACK"] = current = "team"
+                        save_env_vars(cfg)
+                    return current
+            elif action == "7":
+                return current
+            else:
+                _invalid_option()
+        except (OSError, ValueError) as exc:
+            hs.notice(str(exc))
+            hs.pause_enter()
+
+
 def select_agent_stack_menu() -> str:
     """Interactive selector for the active Harness agent stack (persisted to settings)."""
     hs.clear_screen()
@@ -3174,8 +3341,9 @@ def select_agent_stack_menu() -> str:
         mark = " *" if sid == current else ""
         custom = "" if sid in AGENT_STACKS else " [custom]"
         hs.option(idx, f"{spec['label']:<10s} — {spec['short_desc']}{custom}{mark}")
-    hs.option(len(order) + 1, "Back")
-    choice = hs.read_prompt(f"Choose [1-{len(order) + 1}]: ").strip()
+    hs.option(len(order) + 1, STACK_BUILDER_LABEL)
+    hs.option(len(order) + 2, "Back")
+    choice = hs.read_prompt(f"Choose [1-{len(order) + 2}]: ").strip()
     if choice.isdigit():
         n = int(choice)
         if 1 <= n <= len(order):
@@ -3186,6 +3354,8 @@ def select_agent_stack_menu() -> str:
             hs.pause_enter()
             return chosen
         if n == len(order) + 1:
+            return custom_stack_builder_menu()
+        if n == len(order) + 2:
             return current
     hs.notice("WARNING: Invalid selection. No change made.")
     hs.pause_enter()
@@ -3797,8 +3967,9 @@ def settings_menu() -> None:
         hs.option(13, "Advanced llama.cpp server config (per-model)")
         enabled = is_update_check_enabled(cfg)
         hs.option(14, f"Check for updates on startup (currently: {'ON' if enabled else 'OFF'})")
-        hs.option(15, "Back")
-        choice = hs.read_prompt("Choose [1-15]: ").strip()
+        hs.option(15, STACK_BUILDER_LABEL)
+        hs.option(16, "Back")
+        choice = hs.read_prompt("Choose [1-16]: ").strip()
         if choice == "1":
             select_agent_stack_menu()
         elif choice == "2":
@@ -3843,6 +4014,8 @@ def settings_menu() -> None:
             if not enabled:
                 start_background_update_check()
         elif choice == "15":
+            custom_stack_builder_menu()
+        elif choice == "16":
             return
         else:
             _invalid_option()
@@ -3997,6 +4170,8 @@ def harness_menu(target_dir: Path, local_model: dict) -> tuple[str, int]:
         cfg = load_env_vars()
         stack = get_agent_stack(cfg)
         spec = get_agent_stack_spec(stack)
+        if "agent_models" in spec:
+            return "back_model", 0
         store = load_api_profiles()
         profiles = store["profiles"]
         active_id = store["active_id"]
@@ -4106,6 +4281,8 @@ def api_agent_menu(target_dir: Path, profile: dict) -> tuple[str, int]:
         cfg = load_env_vars()
         stack = get_agent_stack(cfg)
         spec = get_agent_stack_spec(stack)
+        if "agent_models" in spec:
+            return "back_model", 0
         models_dir = get_models_dir(cfg)
         installed = hs.get_installed_models(models_dir)
         default_local: Optional[dict] = None
@@ -4448,12 +4625,12 @@ def _show_update_status() -> None:
         return
     dot = "●" if hs.display("●") == "●" else "*"
     if status == "update_available":
-        hs.field("Updates", hs.paint(dot, "31") + " Update available — Settings → Update Harness")
+        hs.field("Updates", hs.rgb(dot, *hs.ALPINE) + " Update available — Settings → Update Harness")
     else:
-        hs.field("Updates", hs.paint(dot, "32") + (" Offline" if status == "offline" else " Up to date"))
+        hs.field("Updates", hs.rgb(dot, *hs.GLACIER) + (" Offline" if status == "offline" else " Up to date"))
 
 
-def model_menu(target_dir: Path) -> tuple[str, int]:
+def model_menu(target_dir: Path, local_model_id: str = "") -> tuple[str, int]:
     """Return (action, exit_code) where action is 'exit' or 'back_project'."""
     downloadable_count = sum(1 for m in hs.LOCAL_MODELS if hs.is_model_downloadable(m))
     while True:
@@ -4461,6 +4638,32 @@ def model_menu(target_dir: Path) -> tuple[str, int]:
         cfg = load_env_vars()
         stack = get_agent_stack(cfg)
         stack_spec = get_agent_stack_spec(stack)
+        if "agent_models" in stack_spec:
+            needs_local = "local" in stack_spec["agent_models"].values()
+            hs.field("Project", target_dir)
+            hs.section(stack_spec["label"])
+            _show_routes(stack_spec["agent_models"], stack_spec["default_agent"], get_saved_api_profiles())
+            if needs_local:
+                hs.field("Local model", local_model_id or cfg.get("LOCAL_MODEL_ID") or "auto")
+            hs.option(1, "Launch with saved routes")
+            hs.option(2, "Change agent stack")
+            hs.option(3, "Back to projects")
+            if needs_local:
+                hs.option(4, "Choose installed local model")
+            choice = hs.read_prompt("Choose: ").strip()
+            if choice == "1":
+                return "exit", launch_local(target_dir, None, stack, local_model_id=local_model_id)
+            if choice == "2":
+                select_agent_stack_menu()
+            elif choice == "3":
+                return "back_project", 0
+            elif choice == "4" and needs_local:
+                selected = _pick_local_model_for_hybrid(get_models_dir(cfg))
+                if selected:
+                    local_model_id = selected["id"]
+            else:
+                _invalid_option()
+            continue
         models_dir = get_models_dir(cfg)
         compute_mode = get_compute_mode(cfg)
         hw_profile = ensure_hardware_profile(models_dir, force=False)
@@ -4630,7 +4833,8 @@ def project_menu(cli_local_model: str = "") -> int:
         download_opt = count + 3
         settings_opt = count + 4
         serve_opt = count + 5
-        quit_opt = count + 6
+        builder_opt = count + 6
+        quit_opt = count + 7
 
         if hw_profile is not None:
             hs.field("Hardware", hs.hardware_summary(hw_profile))
@@ -4646,6 +4850,7 @@ def project_menu(cli_local_model: str = "") -> int:
         hs.option(download_opt, f"Install / Download models (browse ALL {downloadable_count} models on Hugging Face)")
         hs.option(settings_opt, "Settings (stack, API agents, compute mode, folders, update)")
         hs.option(serve_opt, "Host Local API server (OpenAI-compatible endpoint)")
+        hs.option(builder_opt, STACK_BUILDER_LABEL)
         hs.option(quit_opt, "Quit")
         choice = hs.read_prompt(f"Choose [1-{quit_opt}]: ").strip()
         if not choice.isdigit():
@@ -4672,6 +4877,9 @@ def project_menu(cli_local_model: str = "") -> int:
         elif n == settings_opt:
             settings_menu()
             continue
+        elif n == builder_opt:
+            custom_stack_builder_menu()
+            continue
         elif n == serve_opt:
             if run_local_api_server(cli_local_model, interactive=True):
                 hs.pause_enter()
@@ -4682,7 +4890,7 @@ def project_menu(cli_local_model: str = "") -> int:
             _invalid_option()
             continue
 
-        if cli_local_model:
+        if cli_local_model and "agent_models" not in get_agent_stack_spec(get_agent_stack(cfg)):
             cfg = load_env_vars()
             local_model = resolve_active_local_model(cli_local_model, cfg, allow_download_prompt=True)
             action, rc = harness_menu(target_dir, local_model)
@@ -4696,7 +4904,7 @@ def project_menu(cli_local_model: str = "") -> int:
                 continue
             return rc
 
-        action, rc = model_menu(target_dir)
+        action, rc = model_menu(target_dir, cli_local_model)
         if action == "back_project":
             continue
         return rc
@@ -4990,15 +5198,18 @@ def main(argv: list[str]) -> int:
             cfg["EXECUTION_MODE"] = cli_exec
         if cli_stack or cli_exec:
             save_env_vars(cfg)
+        if plain:
+            hs.show_launch_splash()
         start_background_update_check()
-        ensure_hardware_profile(get_models_dir(cfg), force=False)
+        if "agent_models" not in get_agent_stack_spec(get_agent_stack(cfg)):
+            ensure_hardware_profile(get_models_dir(cfg), force=False)
         if not ensure_ready_for_launch(allow_interactive=True, require_local_model=False):
             return 1
         if cli_target_dir:
             target_dir = resolve_target_dir(cli_target_dir)
             if target_dir is None:
                 return 1
-            if cli_local_model:
+            if cli_local_model and "agent_models" not in get_agent_stack_spec(get_agent_stack(cfg)):
                 cfg = load_env_vars()
                 local_model = resolve_active_local_model(cli_local_model, cfg, allow_download_prompt=True)
                 action, rc = harness_menu(target_dir, local_model)
@@ -5010,11 +5221,15 @@ def main(argv: list[str]) -> int:
                 if action == "back_project":
                     return project_menu("")
                 return rc
-            action, rc = model_menu(target_dir)
+            action, rc = model_menu(target_dir, cli_local_model)
             if action == "back_project":
                 return project_menu("")
             return rc
         return project_menu(cli_local_model)
+
+    effective_stack = get_agent_stack(load_env_vars(), cli_stack)
+    if "agent_models" in get_agent_stack_spec(effective_stack):
+        return launch_local(init_target_dir_for_cli(cli_target_dir), None, effective_stack, cli_exec, cli_local_model)
 
     if cmd == "cloud":
         if not ensure_ready_for_launch(allow_interactive=True, require_local_model=False):
@@ -5032,7 +5247,6 @@ def main(argv: list[str]) -> int:
     if cli_local_model and hs.get_model_by_id(cli_local_model) is None:
         resolve_active_local_model(cli_local_model, load_env_vars(), allow_download_prompt=False)
 
-    effective_stack = get_agent_stack(load_env_vars(), cli_stack)
     if cmd == "api" and not get_agent_stack_spec(effective_stack)["supports_hybrid"]:
         if not ensure_ready_for_launch(allow_interactive=True, require_local_model=False):
             return 1

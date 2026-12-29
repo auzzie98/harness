@@ -1364,11 +1364,11 @@ def _enable_windows_ansi(stream) -> bool:
 def _supports_color(stream=None) -> bool:
     stream = stream or sys.stdout
     force = os.environ.get("FORCE_COLOR", "").strip()
-    if "NO_COLOR" in os.environ or force == "0":
+    if "NO_COLOR" in os.environ or force == "0" or not stream.isatty():
         return False
     if force == "1":
         return True
-    if not stream.isatty() or os.environ.get("TERM", "").lower() == "dumb":
+    if os.environ.get("TERM", "").lower() == "dumb":
         return False
     return _enable_windows_ansi(stream)
 
@@ -1391,13 +1391,31 @@ def paint(text: str, code: str, stream=None) -> str:
     return f"\033[{code}m{text}\033[0m" if _supports_color(stream) else text
 
 
+MINT = (111, 247, 199)
+GLACIER = (76, 227, 178)
+ALPINE = (139, 107, 255)
+VIOLET = (109, 74, 255)
+ROYAL = (124, 92, 255)
+INDIGO = (61, 40, 140)
+SNOW = (245, 247, 255)
+LAVENDER = (166, 158, 201)
+MIDNIGHT = (13, 11, 26)
+
+
+def rgb(text, r, g, b, bold=False, bg=None) -> str:
+    code = f"38;2;{r};{g};{b}"
+    if bg is not None:
+        code += f";48;2;{bg[0]};{bg[1]};{bg[2]}"
+    return paint(text, ("1;" if bold else "") + code)
+
+
 def _width() -> int:
     return max(24, shutil.get_terminal_size().columns - 1)
 
 
 def divider(width: int) -> None:
     rule = "─" if _unicode() else "-"
-    print(paint("  " + rule * min(width, _width() - 2), "2"))
+    print(rgb("  " + rule * min(width, _width() - 2), *VIOLET))
 
 
 def clear_screen() -> None:
@@ -1410,37 +1428,117 @@ def clear_screen() -> None:
         sys.stdout.flush()
 
 
+def show_launch_splash() -> None:
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        return
+    clear_screen()
+    columns, rows = shutil.get_terminal_size()
+    width = max(1, columns - 1)
+
+    def center(line: str) -> None:
+        size = len(re.sub(r"\033\[[0-9;]+m", "", line))
+        print(" " * ((columns - size) // 2) + line)
+
+    # Each ridge frames a 17-column climbing clip. Crop around the summits
+    # on smaller screens, keeping the gate and terminal prompt intact.
+    scene = (
+        (SNOW,            "     +                 ·",          "            ✦"),
+        (LAVENDER,        "          ·       ✦          ·",    "  ·"),
+        (SNOW,           r"             /\/\ ",                "        ▄█████▄"),
+        ((219, 206, 255), r"       ·    /▟  ▜\    +",           "      ▄██▀   ▀██"),
+        ((193, 169, 253), r"      /\   /▟ ▞\ ▜\_     ·",        "     ██▀      ▀▀"),
+        ((167, 139, 250), r"    _/▞ \_/▟ ▞ ░\ ▓█\  /˄\ ",       "    ██       ▄█"),
+        ((146, 116, 253), r"  /\/░ ░▟█▀ ▞ ▒▒ ▚ ▀█\/▞ ▜\ ",      "   ██  >_   ██"),
+        (ROYAL,          r"_/▞ ░▒▄█▀ ▄▀▄▄▓▓▄ ▚ ▀█▙ ░ ▜\_ ",     "  ██       ██"),
+        ((106, 75, 219), r"▞ ▒▄██▀ ▄█▀▀ ░ ▀██▄ ▚ ▀▓▄ ░▜█\_ ",    "  ██      ▀▀"),
+        ((83, 57, 179),  r"▄██▀░▄▓▀▀ ▒▄▄▓▄  ▀█▓▄ ░ ▀█▄ ▀▓▄\ ",   "  ▀██▄  ▄██"),
+        (INDIGO,          "▀▀▄▓▀▀░▄▓█▀▀░▀▓▓▄▄ ▀▀█▓▄▄░▀▓▄▄▂▁", "    ▀████▀"),
+    )
+    wordmark = (
+        "██   ██  ▄███▄  ██████  ██   ██ ███████  ▄█████  ▄█████",
+        "██   ██ ██   ██ ██   ██ ███  ██ ██      ██      ██     ",
+        "███████ ██   ██ ██████  ████ ██ ██████  ▀█████▄ ▀█████▄",
+        "██   ██ ███████ ██ ██   ██ ████ ██           ██      ██",
+        "██   ██ ██   ██ ██  ██  ██  ███ ██           ██      ██",
+        "██   ██ ██   ██ ██   ██ ██   ██ ███████ ██████▀ ██████▀",
+    )
+    unicode_art = (sys.stdout.encoding or "").lower().replace("-", "") in ("utf8", "utf_8")
+    print("\n" * max(0, (rows - 22) // 2), end="")
+    if unicode_art and width >= 17:
+        span = 32 if columns >= 84 else min(27, (width - 17) // 2)
+        start = max(0, 14 - span // 2)
+        mirror = str.maketrans("/\\▟▜▞▚", "\\/▙▛▚▞")
+        for i, (color, ridge, clip) in enumerate(scene):
+            left = ridge.ljust(32)[start:start + span]
+            right = left[::-1].translate(mirror)
+            clip = clip.ljust(17)
+            if i < 2:
+                icon = rgb(clip, *color)
+            elif 5 <= i <= 7:
+                icon = rgb(clip[:6], *MINT, bold=True) + rgb(clip[6:], *SNOW, bold=True)
+            else:
+                icon = rgb(clip, *MINT, bold=True)
+            center(rgb(left, *color) + icon + rgb(right, *color))
+        print()
+
+    if unicode_art and width >= len(wordmark[0]) + 1:
+        fade = (SNOW, (224, 247, 246), (196, 247, 237), (167, 247, 224), (137, 247, 211), MINT)
+        shadow = rgb("▌", *INDIGO) if _supports_color() else " "
+        for line, color in zip(wordmark, fade):
+            center(re.sub(r"(\S+) ", lambda m: rgb(m[1], *color, bold=True) + shadow, line + " "))
+        if _supports_color():
+            center(rgb(" " + wordmark[-1].replace("█", "▀"), *INDIGO))
+    else:
+        center(rgb(("HARNESS" if unicode_art else ">_  HARNESS")[:width], *MINT, bold=True))
+    print()
+
+    prompt = rgb("Press  ", *SNOW) + rgb("[ENTER]", *MIDNIGHT, bold=True, bg=MINT)
+    if width >= 36:
+        prompt += rgb("  to launch Harness ", *SNOW) + rgb("█" if unicode_art else "_", *MINT)
+    elif width < 14:
+        prompt = rgb("ENTER"[:width], *MINT, bold=True)
+    if unicode_art and width >= 53:
+        rule = "─" * (12 if columns >= 84 else 4)
+        prompt = rgb("◆ " + rule + "   ", *ROYAL) + prompt + rgb("   " + rule + " ◆", *ROYAL)
+    center(prompt)
+    try:
+        input()
+    except (EOFError, KeyboardInterrupt):
+        pass
+    clear_screen()
+
+
 def print_banner(clear: bool = True) -> None:
     if clear:
         clear_screen()
-    name = "HARNESS"
+    name = rgb(">_", *MINT, bold=True) + rgb("  HARNESS", *SNOW, bold=True)
     subtitle = "Agentic terminal platform (beta)"
-    width = len(name) + len(subtitle) + 5
+    width = len(">_  HARNESS") + len(subtitle) + 5
     if _width() < width + 4:
-        print("\n  " + paint(name, "1;36"))
-        print("  " + subtitle)
+        print("\n  " + name)
+        print("  " + rgb(clipped(subtitle, _width() - 2), *LAVENDER))
         return
     tl, tr, bl, br, bar, side = "╭╮╰╯─│" if _unicode() else "++++-|"
-    edge = paint(side, "36")
-    print("\n  " + paint(tl + bar * width + tr, "36"))
-    print(f"  {edge} {paint(name, '1;36')}   {subtitle} {edge}")
-    print("  " + paint(bl + bar * width + br, "36"))
+    edge = rgb(side, *VIOLET)
+    print("\n  " + rgb(tl + bar * width + tr, *VIOLET))
+    print(f"  {edge} {name}   {rgb(subtitle, *LAVENDER)} {edge}")
+    print("  " + rgb(bl + bar * width + br, *VIOLET))
 
 
 def section(title: str) -> None:
     title = display(title)
-    print("\n  " + paint(title, "1;36"))
+    print("\n  " + rgb(title, *SNOW, bold=True))
     divider(max(40, len(title)))
 
 
 def field(label: str, value) -> None:
-    print("  " + paint(f"{label:<16}", "1") + "  " + display(value))
+    print("  " + rgb(f"{label:<16}", *LAVENDER) + "  " + rgb(display(value), *SNOW))
 
 
 def read_prompt(label: str) -> str:
     marker = "›" if _unicode() else ">"
     spacing = "\n  " if label.startswith("\n") else "  "
-    return input(spacing + paint(marker + " " + display(label).strip(), "1;36") + " ")
+    return input(spacing + rgb(marker, *MINT, bold=True) + " " + rgb(display(label).strip(), *SNOW) + " ")
 
 
 def pause_enter() -> None:
@@ -1452,9 +1550,9 @@ def pause_enter() -> None:
 
 
 def option(number: int, label: str) -> None:
-    prefix = paint(f"{number:>3})", "1;36")
+    prefix = rgb(f"{number:>3})", *MINT, bold=True)
     lines = textwrap.wrap(display(label), max(16, _width() - 6), break_on_hyphens=False, break_long_words=False)
-    print(" " + prefix + " " + "\n      ".join(lines))
+    print(" " + prefix + " " + rgb("\n      ".join(lines), *SNOW))
 
 
 def notice(message: str, *, file=None) -> None:
@@ -1466,8 +1564,8 @@ def notice(message: str, *, file=None) -> None:
 
 def status_badge(ready: bool, detail="", optional="") -> str:
     if ready:
-        return paint("[OK]", "32") + (f"  {detail}" if detail else "")
-    return paint("[MISSING]", "33") + (f"  (optional: {optional})" if optional else "")
+        return rgb("[OK]", *GLACIER, bold=True) + (f"  {detail}" if detail else "")
+    return rgb("[MISSING]", *ALPINE, bold=True) + (f"  (optional: {optional})" if optional else "")
 
 
 def clipped(value: str, width: int) -> str:
@@ -1509,21 +1607,21 @@ class MenuTable:
                 idx = header_labels.index(expand)
                 self.widths[idx] += self.available - width
                 width = self.available
-            print(paint("   #  " + self._cells(header_labels, self.widths[:len(header_labels)]), "1"))
+            print(rgb("   #  " + self._cells(header_labels, self.widths[:len(header_labels)]), *SNOW, bold=True))
             divider(width - 2)
 
     @staticmethod
-    def _badge_code(value: str) -> Optional[str]:
+    def _badge_color(value: str) -> Optional[tuple[int, int, int]]:
         if value.startswith(("[Ready]", "[INSTALLED]", "[API Ready]", "[Tuned]")):
-            return "32"
+            return GLACIER
         if value.startswith(("[Install", "[+", "[Outdated", "[NO TOOLS]", "NO TOOLS")):
-            return "33"
+            return ALPINE
         return None
 
     @classmethod
     def _badge(cls, value: str) -> str:
-        code = cls._badge_code(value)
-        return paint(value, code) if code else value
+        color = cls._badge_color(value)
+        return rgb(value, *color, bold=True) if color else value
 
     def _cells(self, values, widths=None, strip_trailing: bool = True) -> str:
         cols = self.widths if widths is None else widths
@@ -1551,10 +1649,10 @@ class MenuTable:
         elif self.sub_last:
             head_vals = values[:-1]
             head_widths = self.widths[:-1]
-            print(" " + paint(f"{number:>3})", "1;36") + " " + self._cells(head_vals, head_widths))
+            print(" " + rgb(f"{number:>3})", *MINT, bold=True) + " " + self._cells(head_vals, head_widths))
             tail = values[-1].strip()
             if tail:
-                code = self._badge_code(tail)
+                color = self._badge_color(tail)
                 wrapped = textwrap.wrap(
                     tail,
                     max(20, self.available - 6),
@@ -1562,11 +1660,11 @@ class MenuTable:
                     break_long_words=False,
                 )
                 for chunk in wrapped:
-                    rendered = paint(chunk, code) if code else chunk
+                    rendered = rgb(chunk, *color, bold=True) if color else chunk
                     print("      " + rendered)
         elif self.wrap_last and len(values) >= 2 and len(values[-1]) > self.widths[-1]:
             tail = values[-1]
-            code = self._badge_code(tail)
+            color = self._badge_color(tail)
             wrapped = textwrap.wrap(
                 tail,
                 max(12, self.widths[-1]),
@@ -1575,16 +1673,16 @@ class MenuTable:
             ) or [tail]
             head_vals = values[:-1]
             head_widths = self.widths[:-1]
-            first_tail = paint(wrapped[0], code) if code else wrapped[0]
+            first_tail = rgb(wrapped[0], *color, bold=True) if color else wrapped[0]
             sep = " " * self.gap
             head_str = self._cells(head_vals, head_widths, strip_trailing=False)
-            print(" " + paint(f"{number:>3})", "1;36") + " " + head_str + sep + first_tail)
+            print(" " + rgb(f"{number:>3})", *MINT, bold=True) + " " + head_str + sep + first_tail)
             indent = " " * (6 + sum(head_widths) + self.gap * len(head_widths))
             for chunk in wrapped[1:]:
-                rendered = paint(chunk, code) if code else chunk
+                rendered = rgb(chunk, *color, bold=True) if color else chunk
                 print(indent + rendered)
         else:
-            print(" " + paint(f"{number:>3})", "1;36") + " " + self._cells(values))
+            print(" " + rgb(f"{number:>3})", *MINT, bold=True) + " " + self._cells(values))
 
 
 def get_workspace(script_file: str) -> Path:
@@ -2715,7 +2813,7 @@ def download_model(model: dict, models_dir: Path) -> bool:
                             bar_w = max(6, min(24, _width() - 60))
                             filled = int(bar_w * pct / 100.0)
                             full, empty = ("━", "─") if _unicode() else ("#", "-")
-                            bar = paint(full * filled, "36") + empty * (bar_w - filled)
+                            bar = rgb(full * filled, *GLACIER) + empty * (bar_w - filled)
                             eta = _format_eta((total_bytes - downloaded) / speed_bps) if speed_bps > 0 else "--:--"
                             line = (
                                 f"\r  [{bar}] {pct:5.1f}%  "
@@ -2993,7 +3091,7 @@ def run_model_installer_menu(
                             print("")
                         current_tier = m_tier
                         t_num = tier_to_num.get(m_tier, "")
-                        print(paint(display(f"  Tier {t_num}  {TIER_LABELS[m_tier]}"), "1;36"))
+                        print(rgb(display(f"  Tier {t_num}  {TIER_LABELS[m_tier]}"), *MINT, bold=True))
                 speed_val = r["speed_full"] if use_full_speed else r["speed_short"]
                 catalog.row(r["idx"], r["label"], r["size"], r["status"], r["mode"], speed_val, r["role"])
 
@@ -3204,7 +3302,7 @@ def run_setup_wizard(
             except OSError:
                 pyside_ok = False
             if pyside_ok:
-                print("  " + paint("[OK]", "32") + " Visual Desktop App components are already installed.")
+                print("  " + status_badge(True) + " Visual Desktop App components are already installed.")
             else:
                 aug_env = augmented_env()
                 uv_bin = shutil.which("uv", path=aug_env.get("PATH"))
@@ -3217,7 +3315,7 @@ def run_setup_wizard(
                         )
                         if res.returncode == 0:
                             pyside_ok = True
-                            print("  " + paint("[OK]", "32") + " Visual Desktop App is ready.")
+                            print("  " + status_badge(True) + " Visual Desktop App is ready.")
                         else:
                             notice(
                                 f"WARNING: Could not finish installing Desktop App components (exit code {res.returncode}). "
@@ -3265,7 +3363,7 @@ def run_setup_wizard(
     else:
         section(f"Step 5/5 — Offline AI Models: {len(installed)} already installed.")
 
-    print("\n  " + paint("[OK]", "32") + " Setup complete!")
+    print("\n  " + status_badge(True) + " Setup complete!")
     print("Note: Harness runs 100% on your computer by default. If you ever want to")
     print("connect a cloud AI API key instead, open Settings (or run 'harness settings').")
     return selected_model
