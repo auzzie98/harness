@@ -2403,6 +2403,33 @@ def install_uv() -> bool:
     return ok and find_uvx() is not None
 
 
+def _github_release_assets_html_fallback(repo: str) -> list[dict[str, str]]:
+    """Fallback release asset discovery via github.com HTML (avoids api.github.com 60/hr 403 rate limit)."""
+    latest_url = f"https://github.com/{repo}/releases/latest"
+    req = urllib.request.Request(latest_url, headers={"User-Agent": USER_AGENT})
+    with _urlopen(req, timeout=20) as resp:
+        final_url = resp.geturl() if hasattr(resp, "geturl") else latest_url
+        body = resp.read().decode("utf-8", errors="replace")
+    m = re.search(r"/releases/tag/([^/?#<>\s\"\']+)", final_url) or re.search(
+        rf"/{re.escape(repo)}/releases/tag/([^/?#<>\s\"\']+)", body
+    )
+    if not m:
+        return []
+    tag = m.group(1)
+    assets_url = f"https://github.com/{repo}/releases/expanded_assets/{tag}"
+    req2 = urllib.request.Request(assets_url, headers={"User-Agent": USER_AGENT})
+    with _urlopen(req2, timeout=20) as resp2:
+        html = resp2.read().decode("utf-8", errors="replace")
+    assets: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for href in re.findall(rf'href="(/{re.escape(repo)}/releases/download/[^"]+)"', html):
+        name = urllib.parse.unquote(href.rsplit("/", 1)[-1])
+        if name and name not in seen:
+            seen.add(name)
+            assets.append({"name": name, "browser_download_url": f"https://github.com{href}"})
+    return assets
+
+
 def _install_github_release_binary(
     repo: str,
     binary_name: str,
@@ -2413,17 +2440,25 @@ def _install_github_release_binary(
     exe_name = f"{binary_name}.exe" if IS_WINDOWS else binary_name
     api_url = f"https://api.github.com/repos/{repo}/releases/latest"
     print(f"\nInstalling {label}...")
+    assets_list: list[dict] = []
     try:
         req = urllib.request.Request(api_url, headers={"User-Agent": USER_AGENT, "Accept": "application/vnd.github+json"})
         with _urlopen(req, timeout=20) as resp:
             release = json.loads(resp.read().decode("utf-8"))
+            assets_list = list(release.get("assets", []))
     except Exception as exc:
-        notice(f"ERROR: Could not query {repo} releases ({exc}).", file=sys.stderr)
-        return False
+        # Fallback to non-API github.com release page (avoids 60/hr unauthenticated 403 rate limits)
+        try:
+            assets_list = _github_release_assets_html_fallback(repo)
+        except Exception:
+            assets_list = []
+        if not assets_list:
+            notice(f"ERROR: Could not query {repo} releases ({exc}).", file=sys.stderr)
+            return False
 
     download_url = ""
     asset_name = ""
-    for asset in release.get("assets", []):
+    for asset in assets_list:
         name = str(asset.get("name", ""))
         if asset_matcher(name):
             download_url = str(asset.get("browser_download_url", ""))
@@ -3325,7 +3360,25 @@ def run_setup_wizard(
     else:
         section(f"Step 5/5 — Offline AI Models: {len(installed)} already installed.")
 
-    print("\n  " + status_badge(True) + " Setup complete!")
+    still_missing = [
+        name
+        for name, ok in (
+            ("OpenCode v2", find_opencode() is not None),
+            ("llama.cpp", find_llama_runtime() is not None),
+            ("uv / uvx", find_uvx() is not None),
+            ("pandoc", find_pandoc() is not None),
+            ("typst", find_typst() is not None),
+        )
+        if not ok
+    ]
+    if still_missing:
+        notice(
+            "WARNING: Setup finished with missing tool(s): "
+            + ", ".join(still_missing)
+            + ". Re-run 'harness setup' anytime to retry."
+        )
+    else:
+        print("\n  " + status_badge(True) + " Setup complete!")
     print("Note: Harness runs 100% on your computer by default. If you ever want to")
     print("connect a cloud AI API key instead, open Settings (or run 'harness settings').")
     return selected_model

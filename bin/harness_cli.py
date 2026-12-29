@@ -2321,6 +2321,25 @@ def _stack_config(target_dir: Path, spec: dict, providers: dict, refs: dict[str,
         for name in stock["active_agents"]:
             agents[name] = {"disabled": True}
     primary = names.get(spec["default_agent"], spec["default_agent"])
+    # Keep OpenCode's startup-default 'build' agent hidden & locked-down rather than disabled,
+    # so submitting a prompt while the TUI is still syncing default_agent never errors with
+    # 'Agent not found: "build"'.
+    agents["build"] = {
+        "disabled": False,
+        "hidden": True,
+        "mode": "primary",
+        "model": default_ref,
+        "description": f"Startup fallback for {primary}",
+        "prompt": (
+            f"You are a temporary startup fallback while Harness switches to {primary}. "
+            f"Answer briefly without modifying files, and advise the user to continue with {primary}."
+        ),
+        "permissions": [
+            {"action": "*", "resource": "*", "effect": "deny"},
+            {"action": "read", "resource": "*.env", "effect": "deny"},
+            {"action": "read", "resource": "*.env.*", "effect": "deny"},
+        ],
+    }
     enabled = set()
     for agent in spec["active_agents"]:
         name = names.get(agent, agent)

@@ -729,7 +729,12 @@ class TestCustomStacksAndAgentFiles(unittest.TestCase):
         rules = cli.read_rules(lines)["rules"]
         self.assertEqual(
             [(r["action"], r["resource"], r["effect"]) for r in rules],
-            [("*", "*", "deny"), ("skill", "doc-check", "allow")],
+            [
+                ("*", "*", "deny"),
+                ("read", "*.env", "deny"),
+                ("read", "*.env.*", "deny"),
+                ("skill", "doc-check", "allow"),
+            ],
         )
         self.assertTrue(cli.skill_file_path("doc-check", self.workspace).is_file())
         self.assertEqual(cli.lint_markdown(path, text, self.workspace), [])
