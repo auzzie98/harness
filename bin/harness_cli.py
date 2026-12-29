@@ -13,6 +13,7 @@ import os
 import re
 import shutil
 import signal
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -99,6 +100,7 @@ Commands:
   doctor      Show environment, hardware profile, and installed model diagnostics
   settings    Manage agent stack, saved API agents, compute mode, default local model, and folders
   update      Check for and apply Harness updates from git origin
+  wipe-traces Wipe saved OpenCode session traces (all or for --dir <path>)
   -h, --help  Show this help message
 
 Options:
@@ -2286,6 +2288,228 @@ def update_harness(workspace: Optional[Path] = None, auto_confirm: bool = False)
     return (True, msg)
 
 
+def default_opencode_db_path() -> Path:
+    if hs.IS_WINDOWS:
+        candidates: list[Path] = []
+        local_app_data = os.environ.get("LOCALAPPDATA")
+        if local_app_data:
+            candidates.append(Path(local_app_data) / "opencode" / "opencode.db")
+        app_data = os.environ.get("APPDATA")
+        if app_data:
+            candidates.append(Path(app_data) / "opencode" / "opencode.db")
+        candidates.append(Path.home() / ".local" / "share" / "opencode" / "opencode.db")
+        for p in candidates:
+            if p.is_file():
+                return p
+        return candidates[0]
+    return Path.home() / ".local" / "share" / "opencode" / "opencode.db"
+
+
+def get_session_trace_stats(db_path: Optional[Path] = None) -> dict:
+    target = Path(db_path) if db_path is not None else default_opencode_db_path()
+    info = {
+        "exists": False,
+        "path": target,
+        "sessions": 0,
+        "messages": 0,
+        "size_mb": 0.0,
+        "directories": [],
+    }
+    if not target.is_file():
+        return info
+    info["exists"] = True
+    try:
+        info["size_mb"] = round(target.stat().st_size / (1024 * 1024), 2)
+    except OSError:
+        pass
+    try:
+        conn = sqlite3.connect(f"file:{target}?mode=ro", uri=True, timeout=3.0)
+        try:
+            tables = {
+                r[0]
+                for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+            }
+            if "session_v2" in tables:
+                info["sessions"] = int(conn.execute("SELECT COUNT(*) FROM session_v2").fetchone()[0])
+                dirs = [
+                    (str(r[0]), int(r[1]))
+                    for r in conn.execute(
+                        "SELECT directory, COUNT(*) AS cnt FROM session_v2 "
+                        "WHERE directory IS NOT NULL AND directory != '' "
+                        "GROUP BY directory ORDER BY cnt DESC, directory ASC"
+                    ).fetchall()
+                ]
+                info["directories"] = dirs
+            if "session_message" in tables:
+                info["messages"] = int(conn.execute("SELECT COUNT(*) FROM session_message").fetchone()[0])
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        pass
+    return info
+
+
+def wipe_session_traces(
+    db_path: Optional[Path] = None,
+    directory: Optional[Path] = None,
+) -> tuple[bool, str]:
+    """Wipe OpenCode session trace tables while preserving accounts, credentials, and migrations."""
+    target = Path(db_path) if db_path is not None else default_opencode_db_path()
+    if not target.is_file():
+        return (True, f"No OpenCode database found at {target} (nothing to wipe).")
+
+    try:
+        conn = sqlite3.connect(str(target), timeout=5.0)
+        try:
+            conn.execute("PRAGMA foreign_keys = ON;")
+            tables = {
+                r[0]
+                for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+            }
+
+            deleted_sessions = 0
+            deleted_messages = 0
+
+            if directory is not None:
+                dir_str = str(directory.resolve())
+                if "session_v2" not in tables:
+                    return (True, "No session table found (nothing to wipe).")
+                rows = conn.execute(
+                    "SELECT id FROM session_v2 WHERE directory = ? OR directory = ?",
+                    (dir_str, str(directory)),
+                ).fetchall()
+                seed_ids = {str(r[0]) for r in rows}
+                # Include child/descendant subagent sessions
+                all_ids = set(seed_ids)
+                frontier = list(seed_ids)
+                while frontier:
+                    placeholders = ",".join("?" for _ in frontier)
+                    child_rows = conn.execute(
+                        f"SELECT id FROM session_v2 WHERE parent_id IN ({placeholders})",
+                        frontier,
+                    ).fetchall()
+                    next_frontier = []
+                    for cr in child_rows:
+                        cid = str(cr[0])
+                        if cid not in all_ids:
+                            all_ids.add(cid)
+                            next_frontier.append(cid)
+                    frontier = next_frontier
+
+                if not all_ids:
+                    return (True, f"No session traces found for {dir_str}.")
+
+                id_list = list(all_ids)
+                placeholders = ",".join("?" for _ in id_list)
+                with conn:
+                    if "session_part" in tables:
+                        conn.execute(f"DELETE FROM session_part WHERE session_id IN ({placeholders})", id_list)
+                    if "session_message" in tables:
+                        cur = conn.execute(
+                            f"DELETE FROM session_message WHERE session_id IN ({placeholders})", id_list
+                        )
+                        deleted_messages = cur.rowcount if cur.rowcount >= 0 else 0
+                    if "session_asset" in tables:
+                        conn.execute(f"DELETE FROM session_asset WHERE session_id IN ({placeholders})", id_list)
+                    if "session_inbox" in tables:
+                        conn.execute(f"DELETE FROM session_inbox WHERE session_id IN ({placeholders})", id_list)
+                    if "artifact" in tables:
+                        conn.execute(f"DELETE FROM artifact WHERE session_id IN ({placeholders})", id_list)
+                    cur = conn.execute(f"DELETE FROM session_v2 WHERE id IN ({placeholders})", id_list)
+                    deleted_sessions = cur.rowcount if cur.rowcount >= 0 else len(id_list)
+            else:
+                with conn:
+                    if "session_part" in tables:
+                        conn.execute("DELETE FROM session_part")
+                    if "session_message" in tables:
+                        cur = conn.execute("DELETE FROM session_message")
+                        deleted_messages = cur.rowcount if cur.rowcount >= 0 else 0
+                    if "session_asset" in tables:
+                        conn.execute("DELETE FROM session_asset")
+                    if "session_inbox" in tables:
+                        conn.execute("DELETE FROM session_inbox")
+                    if "artifact" in tables:
+                        conn.execute("DELETE FROM artifact")
+                    if "event" in tables:
+                        conn.execute("DELETE FROM event")
+                    if "event_sequence" in tables:
+                        conn.execute("DELETE FROM event_sequence")
+                    if "session_v2" in tables:
+                        cur = conn.execute("DELETE FROM session_v2")
+                        deleted_sessions = cur.rowcount if cur.rowcount >= 0 else 0
+
+            conn.execute("VACUUM;")
+        finally:
+            conn.close()
+    except sqlite3.OperationalError as exc:
+        if "locked" in str(exc).lower():
+            return (False, "OpenCode database is currently locked. Close any running OpenCode sessions and try again.")
+        return (False, f"SQLite error while wiping traces: {exc}")
+    except sqlite3.Error as exc:
+        return (False, f"SQLite error while wiping traces: {exc}")
+
+    scope = f" for {directory.resolve()}" if directory is not None else ""
+    return (
+        True,
+        f"Wiped {deleted_sessions} session(s) and {deleted_messages} message(s){scope} "
+        f"(OpenCode accounts & settings preserved).",
+    )
+
+
+def _wipe_session_traces_menu() -> None:
+    while True:
+        stats = get_session_trace_stats()
+        print("\n=== Wipe Session Traces ===")
+        print(f"Database: {stats['path']}")
+        if not stats["exists"]:
+            print("No OpenCode database found yet (0 traces).")
+            return
+        print(f"Stored:   {stats['sessions']} session(s), {stats['messages']} message(s) ({stats['size_mb']:.2f} MB)")
+        print("Note:     Only conversation/session traces are deleted; OpenCode accounts & settings stay intact.\n")
+        print("  1) Wipe ALL session traces")
+        print("  2) Wipe session traces for a specific project directory")
+        print("  3) Back")
+        choice = input("Choose [1-3]: ").strip()
+        if choice == "1":
+            if stats["sessions"] == 0 and stats["messages"] == 0:
+                print("Session traces are already empty.")
+                continue
+            ans = input(
+                f"Permanently delete ALL {stats['sessions']} session(s) and {stats['messages']} message(s)? [y/N]: "
+            ).strip().lower()
+            if ans not in ("y", "yes"):
+                print("Cancelled.")
+                continue
+            ok, msg = wipe_session_traces()
+            print(msg if ok else f"ERROR: {msg}")
+        elif choice == "2":
+            dirs = stats["directories"]
+            if not dirs:
+                print("No project session traces found.")
+                continue
+            print("\nProjects with recorded traces:")
+            for idx, (dpath, cnt) in enumerate(dirs, start=1):
+                print(f"  {idx:2d}) {dpath}  ({cnt} session(s))")
+            raw = input(f"Select project to wipe [1-{len(dirs)}] (blank to cancel): ").strip()
+            if not raw:
+                continue
+            if not raw.isdigit() or not (1 <= int(raw) <= len(dirs)):
+                print("Invalid selection.")
+                continue
+            target_dir = Path(dirs[int(raw) - 1][0])
+            cnt = dirs[int(raw) - 1][1]
+            ans = input(f"Delete all {cnt} session(s) for '{target_dir}'? [y/N]: ").strip().lower()
+            if ans not in ("y", "yes"):
+                print("Cancelled.")
+                continue
+            ok, msg = wipe_session_traces(directory=target_dir)
+            print(msg if ok else f"ERROR: {msg}")
+        elif choice == "3":
+            return
+        else:
+            print("Invalid option.")
+
+
 def settings_menu() -> None:
     while True:
         cfg = load_env_vars()
@@ -2326,9 +2550,10 @@ def settings_menu() -> None:
         print("  6) Re-run hardware tester (CPU / GPU / Combined)")
         print("  7) Change projects directory")
         print("  8) Change models storage directory")
-        print("  9) Update Harness (check & pull latest updates)")
-        print(" 10) Back")
-        choice = input("Choose [1-10]: ").strip()
+        print("  9) Wipe session traces (clear OpenCode conversation history)")
+        print(" 10) Update Harness (check & pull latest updates)")
+        print(" 11) Back")
+        choice = input("Choose [1-11]: ").strip()
         if choice == "1":
             select_agent_stack_menu()
         elif choice == "2":
@@ -2346,12 +2571,14 @@ def settings_menu() -> None:
         elif choice == "8":
             _change_models_dir()
         elif choice == "9":
+            _wipe_session_traces_menu()
+        elif choice == "10":
             update_harness()
             try:
                 input("Press Enter to continue...")
             except EOFError:
                 pass
-        elif choice == "10":
+        elif choice == "11":
             return
         else:
             print("Invalid option.")
@@ -3215,7 +3442,7 @@ def main(argv: list[str]) -> int:
         elif arg == "--pause-on-error":
             _PAUSE_ON_ERROR = True
             i += 1
-        elif arg in ("local", "api", "cloud", "setup", "models", "test", "tests", "bench", "test-hw", "hardware", "doctor", "settings", "update"):
+        elif arg in ("local", "api", "cloud", "setup", "models", "test", "tests", "bench", "test-hw", "hardware", "doctor", "settings", "update", "wipe-traces"):
             if cmd:
                 print(f"ERROR: Unexpected extra command: {arg}", file=sys.stderr)
                 return 1
@@ -3293,6 +3520,19 @@ def main(argv: list[str]) -> int:
         return 0
     if cmd == "update":
         ok, _msg = update_harness()
+        return 0 if ok else 1
+    if cmd == "wipe-traces":
+        target_proj = resolve_target_dir(cli_target_dir) if cli_target_dir else None
+        if cli_target_dir and target_proj is None:
+            return 1
+        if sys.stdin.isatty():
+            scope = f"for '{target_proj}'" if target_proj is not None else "ALL projects"
+            ans = input(f"Permanently wipe OpenCode session traces ({scope})? [y/N]: ").strip().lower()
+            if ans not in ("y", "yes"):
+                print("Cancelled.")
+                return 0
+        ok, msg = wipe_session_traces(directory=target_proj)
+        print(msg if ok else f"ERROR: {msg}", file=sys.stdout if ok else sys.stderr)
         return 0 if ok else 1
 
     if hs.IS_WINDOWS:

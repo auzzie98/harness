@@ -454,6 +454,65 @@ class TestSavedApiProfiles(unittest.TestCase):
         self.assertEqual([m["id"] for m, _inst, _rec in installed_items], ["gemma-4-26b-a4b"])
         self.assertTrue(all(inst for _m, inst, _rec in installed_items))
 
+    def test_wipe_session_traces_per_project_and_full_preserves_accounts(self) -> None:
+        import sqlite3
+
+        db = self.tmp / "opencode.db"
+        proj_a = self.tmp / "proj-a"
+        proj_b = self.tmp / "proj-b"
+        proj_a.mkdir()
+        proj_b.mkdir()
+
+        conn = sqlite3.connect(str(db))
+        conn.executescript(
+            """
+            CREATE TABLE account (id TEXT PRIMARY KEY, email TEXT);
+            CREATE TABLE session_v2 (id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT);
+            CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT);
+            CREATE TABLE session_part (id TEXT PRIMARY KEY, session_id TEXT);
+            CREATE TABLE event_sequence (aggregate_id TEXT PRIMARY KEY, seq INTEGER);
+            CREATE TABLE event (id TEXT PRIMARY KEY, aggregate_id TEXT);
+            INSERT INTO account VALUES ('acc1', 'owner@example.com');
+            INSERT INTO event_sequence VALUES ('agg1', 1);
+            INSERT INTO event VALUES ('ev1', 'agg1');
+            """
+        )
+        conn.execute("INSERT INTO session_v2 VALUES ('s1', NULL, ?)", (str(proj_a.resolve()),))
+        conn.execute("INSERT INTO session_v2 VALUES ('s1-child', 's1', ?)", (str(proj_a.resolve()),))
+        conn.execute("INSERT INTO session_v2 VALUES ('s2', NULL, ?)", (str(proj_b.resolve()),))
+        conn.execute("INSERT INTO session_message VALUES ('m1', 's1')")
+        conn.execute("INSERT INTO session_message VALUES ('m2', 's1-child')")
+        conn.execute("INSERT INTO session_message VALUES ('m3', 's2')")
+        conn.execute("INSERT INTO session_part VALUES ('p1', 's1')")
+        conn.execute("INSERT INTO session_part VALUES ('p2', 's2')")
+        conn.commit()
+        conn.close()
+
+        stats = cli.get_session_trace_stats(db)
+        self.assertEqual(stats["sessions"], 3)
+        self.assertEqual(stats["messages"], 3)
+
+        # Wipe only proj_a (parent + child); proj_b and account remain intact
+        ok, msg = cli.wipe_session_traces(db_path=db, directory=proj_a)
+        self.assertTrue(ok, msg)
+        stats_after_a = cli.get_session_trace_stats(db)
+        self.assertEqual(stats_after_a["sessions"], 1)
+        self.assertEqual(stats_after_a["messages"], 1)
+
+        # Wipe ALL remaining traces; account still preserved
+        ok, msg = cli.wipe_session_traces(db_path=db)
+        self.assertTrue(ok, msg)
+        stats_after_all = cli.get_session_trace_stats(db)
+        self.assertEqual(stats_after_all["sessions"], 0)
+        self.assertEqual(stats_after_all["messages"], 0)
+
+        conn = sqlite3.connect(str(db))
+        try:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM account").fetchone()[0], 1)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM event").fetchone()[0], 0)
+        finally:
+            conn.close()
+
 
 if __name__ == "__main__":
     unittest.main()
