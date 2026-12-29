@@ -5211,6 +5211,9 @@ def main(argv: list[str]) -> int:
             cfg["EXECUTION_MODE"] = cli_exec
         if cli_stack or cli_exec:
             save_env_vars(cfg)
+        if plain:
+            hs.apply_terminal_theme()
+            atexit.register(hs.restore_terminal_theme)
         if plain and is_splash_enabled(cfg):
             hs.show_launch_splash()
         start_background_update_check()
@@ -5313,6 +5316,7 @@ if __name__ == "__main__":
     finally:
         cleanup_runtime()
         cleanup_server()
+        hs.restore_terminal_theme()
         if _PAUSE_ON_ERROR and exit_code not in (0, 129, 130, 143) and sys.stdin.isatty():
             try:
                 hs.read_prompt(f"\nExited with error (code {exit_code}). Press Enter to close...")

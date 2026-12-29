@@ -1418,6 +1418,39 @@ def divider(width: int) -> None:
     print(rgb("  " + rule * min(width, _width() - 2), *VIOLET))
 
 
+_TERM_THEME_APPLIED = False
+
+
+def apply_terminal_theme() -> None:
+    """Set Harness midnight-alpine terminal colors (OSC 10/11/12) on interactive TTYs."""
+    global _TERM_THEME_APPLIED
+    if _TERM_THEME_APPLIED:
+        return
+    if os.environ.get("HARNESS_NO_TERM_THEME", "").strip().lower() in ("1", "true", "yes"):
+        return
+    if not (sys.stdin.isatty() and sys.stdout.isatty() and _supports_color()):
+        return
+    try:
+        sys.stdout.write("\033]11;#0A091A\007\033]10;#F2F5FF\007\033]12;#5CECC0\007")
+        sys.stdout.flush()
+        _TERM_THEME_APPLIED = True
+    except OSError:
+        pass
+
+
+def restore_terminal_theme() -> None:
+    """Restore the user's original terminal colors if Harness changed them."""
+    global _TERM_THEME_APPLIED
+    if not _TERM_THEME_APPLIED:
+        return
+    _TERM_THEME_APPLIED = False
+    try:
+        sys.stdout.write("\033]111\007\033]110\007\033]112\007")
+        sys.stdout.flush()
+    except OSError:
+        pass
+
+
 def clear_screen() -> None:
     if not sys.stdout.isatty():
         return
