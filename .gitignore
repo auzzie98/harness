@@ -4,6 +4,7 @@
 !*.env.example
 api-profiles.json
 custom-models.json
+custom-projects.json
 
 # Logs, caches, and temporary review staging files
 *.log

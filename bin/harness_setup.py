@@ -1227,6 +1227,10 @@ def default_models_dir() -> Path:
     return Path.home() / "AI" / "models"
 
 
+def default_projects_dir() -> Path:
+    return Path.home() / "Harness" / "Projects"
+
+
 def extra_bin_dirs() -> list[Path]:
     home = Path.home()
     if IS_WINDOWS:
@@ -2454,6 +2458,14 @@ def run_setup_wizard(
     print("  3. OS shortcuts & Harness icon")
     print("  4. Download recommended local model(s) from Hugging Face")
     print("")
+
+    # Ensure default Harness Projects folder exists outside the repo
+    try:
+        proj_dir = default_projects_dir()
+        proj_dir.mkdir(parents=True, exist_ok=True)
+        print(f"Projects folder ready: {proj_dir}\n")
+    except OSError:
+        pass
 
     # Step 1/4: Hardware test
     print("Step 1/4 — Hardware Test:")

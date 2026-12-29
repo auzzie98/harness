@@ -388,6 +388,43 @@ class TestSavedApiProfiles(unittest.TestCase):
         self.assertEqual((clone / "app.txt").read_text(encoding="utf-8"), "v2\n")
         self.assertEqual((clone / "personal-only.txt").read_text(encoding="utf-8"), "my custom tweak\n")
 
+    def test_default_projects_dir_and_saved_custom_projects(self) -> None:
+        default_proj = self.tmp / "Harness" / "Projects"
+        custom_file = self.tmp / "custom-projects.json"
+        ext_repo = self.tmp / "my-external-app"
+        ext_repo.mkdir(parents=True)
+
+        with (
+            mock.patch.object(cli, "DEFAULT_PROJECTS_DIR", default_proj),
+            mock.patch.object(cli, "CUSTOM_PROJECTS_FILE", custom_file),
+        ):
+            # Auto-creates default Projects dir and lists it first
+            labels, paths, root = cli.discover_projects()
+            self.assertTrue(default_proj.is_dir())
+            self.assertEqual(root, default_proj.resolve())
+            self.assertEqual(paths[0], default_proj.resolve())
+            self.assertIn("[default]", labels[0])
+
+            # Subfolder inside default Projects dir appears automatically
+            sub = default_proj / "demo-project"
+            sub.mkdir()
+            labels, paths, _root = cli.discover_projects()
+            self.assertIn(sub.resolve(), paths)
+
+            # Adding a custom directory persists until removed
+            self.assertTrue(cli.add_custom_project(ext_repo))
+            self.assertFalse(cli.add_custom_project(ext_repo))  # deduplicated
+            labels, paths, _root = cli.discover_projects()
+            self.assertIn(ext_repo.resolve(), paths)
+            idx = paths.index(ext_repo.resolve())
+            self.assertIn("[saved]", labels[idx])
+
+            # Removing unpins from menu without deleting directory on disk
+            self.assertTrue(cli.remove_custom_project(ext_repo))
+            self.assertTrue(ext_repo.is_dir())
+            labels, paths, _root = cli.discover_projects()
+            self.assertNotIn(ext_repo.resolve(), paths)
+
 
 if __name__ == "__main__":
     unittest.main()

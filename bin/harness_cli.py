@@ -31,9 +31,10 @@ import harness_hw as hw  # noqa: E402
 import harness_setup as hs  # noqa: E402
 
 WORKSPACE = hs.get_workspace(__file__)
-DEFAULT_PROJECTS_DIR = WORKSPACE.parent.parent
+DEFAULT_PROJECTS_DIR = hs.default_projects_dir()
 ENV_FILE = Path.home() / ".config" / "opencode" / "cloud-coder.env"
 API_PROFILES_FILE = Path.home() / ".config" / "opencode" / "api-profiles.json"
+CUSTOM_PROJECTS_FILE = Path.home() / ".config" / "opencode" / "custom-projects.json"
 SERVER_MODELS_URL = "http://127.0.0.1:8080/v1/models"
 SERVER_PROPS_URL = "http://127.0.0.1:8080/props"
 SERVER_LOG = Path(tempfile.gettempdir()) / "harness-server.log"
@@ -237,6 +238,96 @@ def ensure_hardware_profile(models_dir: Path, force: bool = False) -> dict:
 def get_projects_dir(cfg: dict[str, str]) -> Path:
     raw = cfg.get("PROJECTS_DIR", "").strip()
     return Path(os.path.expanduser(raw)) if raw else DEFAULT_PROJECTS_DIR
+
+
+def ensure_projects_dir(cfg: Optional[dict[str, str]] = None) -> Path:
+    target = get_projects_dir(cfg if cfg is not None else load_env_vars())
+    try:
+        target.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
+    return target
+
+
+def load_custom_projects() -> list[Path]:
+    """Load saved custom project directories from ~/.config/opencode/custom-projects.json."""
+    if not CUSTOM_PROJECTS_FILE.is_file():
+        return []
+    try:
+        raw = json.loads(CUSTOM_PROJECTS_FILE.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, json.JSONDecodeError):
+        return []
+    entries = raw.get("directories") if isinstance(raw, dict) else raw
+    if not isinstance(entries, list):
+        return []
+    out: list[Path] = []
+    seen: set[str] = set()
+    for item in entries:
+        raw_path = str(item or "").strip()
+        if not raw_path:
+            continue
+        p = Path(os.path.expanduser(raw_path))
+        try:
+            key = str(p.resolve())
+        except OSError:
+            key = str(p)
+        if key not in seen:
+            seen.add(key)
+            out.append(p)
+    return out
+
+
+def save_custom_projects(paths: list[Path]) -> None:
+    """Persist saved custom project directories privately outside the repo."""
+    CUSTOM_PROJECTS_FILE.parent.mkdir(parents=True, exist_ok=True)
+    seen: set[str] = set()
+    cleaned: list[str] = []
+    for p in paths:
+        try:
+            rp = str(p.resolve())
+        except OSError:
+            rp = str(p)
+        if rp and rp not in seen:
+            seen.add(rp)
+            cleaned.append(rp)
+    payload = {"version": 1, "directories": cleaned}
+    content = json.dumps(payload, indent=2) + "\n"
+    fd, tmp_name = tempfile.mkstemp(prefix=".custom-projects.json.", dir=str(CUSTOM_PROJECTS_FILE.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+        if not hs.IS_WINDOWS:
+            os.chmod(tmp_name, 0o600)
+        os.replace(tmp_name, CUSTOM_PROJECTS_FILE)
+        if not hs.IS_WINDOWS:
+            os.chmod(CUSTOM_PROJECTS_FILE, 0o600)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def add_custom_project(path: Path) -> bool:
+    resolved = path.resolve()
+    existing = load_custom_projects()
+    existing_keys = {str(p.resolve()) for p in existing}
+    if str(resolved) in existing_keys:
+        return False
+    existing.append(resolved)
+    save_custom_projects(existing)
+    return True
+
+
+def remove_custom_project(path: Path) -> bool:
+    target_key = str(path.resolve()) if path.exists() else str(path)
+    existing = load_custom_projects()
+    kept = [p for p in existing if (str(p.resolve()) if p.exists() else str(p)) != target_key]
+    if len(kept) == len(existing):
+        return False
+    save_custom_projects(kept)
+    return True
 
 
 def is_valid_http_url(url: str) -> bool:
@@ -2273,32 +2364,49 @@ def format_ctx(ctx: int) -> str:
 
 def discover_projects() -> tuple[list[str], list[Path], Path]:
     cfg = load_env_vars()
-    projects_root = get_projects_dir(cfg)
-    ws_real = WORKSPACE.resolve()
-    ws_parent_real = ws_real.parent
+    projects_root = ensure_projects_dir(cfg)
+    root_real = projects_root.resolve()
 
     labels: list[str] = []
     paths: list[Path] = []
-    if projects_root.is_dir():
+    seen: set[str] = set()
+
+    # 1) Always list the default Projects folder first so all work has an instant home
+    labels.append(f"{root_real.name}  [default]")
+    paths.append(root_real)
+    seen.add(str(root_real))
+
+    # 2) Any project subdirectories created inside the default Projects folder
+    if root_real.is_dir():
         try:
             entries = sorted(
-                (p for p in projects_root.iterdir() if p.is_dir() and not p.name.startswith(".")),
-                key=lambda p: p.name,
+                (p for p in root_real.iterdir() if p.is_dir() and not p.name.startswith(".")),
+                key=lambda p: p.name.lower(),
             )
             for p in entries:
                 rp = p.resolve()
-                if rp == ws_parent_real or rp == ws_real:
+                key = str(rp)
+                if key in seen:
                     continue
                 labels.append(rp.name)
                 paths.append(rp)
+                seen.add(key)
         except OSError:
             pass
-    else:
-        print(f"NOTE: Projects directory does not exist: {projects_root} (change it in Settings).", file=sys.stderr)
 
-    labels.append(f"Agent Harness ({ws_real.name})  [harness repo]")
-    paths.append(ws_real)
-    return labels, paths, projects_root
+    # 3) Persisted custom directories added by the user
+    for custom_p in load_custom_projects():
+        if not custom_p.is_dir():
+            continue
+        rp = custom_p.resolve()
+        key = str(rp)
+        if key in seen:
+            continue
+        labels.append(f"{rp.name}  [saved]")
+        paths.append(rp)
+        seen.add(key)
+
+    return labels, paths, root_real
 
 
 def prompt_custom_project() -> Optional[Path]:
@@ -2306,6 +2414,48 @@ def prompt_custom_project() -> Optional[Path]:
     if not raw:
         return None
     return resolve_target_dir(raw)
+
+
+def manage_custom_projects_menu() -> None:
+    """Add or remove saved custom project directories (persisted until deleted)."""
+    while True:
+        saved = load_custom_projects()
+        print("\n=== Custom Project Directories ===")
+        if saved:
+            for idx, p in enumerate(saved, start=1):
+                status = "" if p.is_dir() else "  [missing]"
+                print(f"  {idx:2d}) {p.name:<28s} {p}{status}")
+        else:
+            print("  (No saved custom directories yet.)")
+        print("")
+        print("  1) Add a custom directory (saves to main menu)")
+        print("  2) Remove a saved custom directory")
+        print("  3) Back")
+        choice = input("Choose [1-3]: ").strip()
+        if choice == "1":
+            chosen = prompt_custom_project()
+            if chosen is not None:
+                if add_custom_project(chosen):
+                    print(f"Saved custom directory: {chosen}")
+                else:
+                    print(f"Directory is already saved: {chosen}")
+        elif choice == "2":
+            if not saved:
+                print("No saved custom directories to remove.")
+                continue
+            raw = input(f"Select directory number to remove [1-{len(saved)}] (blank to cancel): ").strip()
+            if not raw:
+                continue
+            if not raw.isdigit() or not (1 <= int(raw) <= len(saved)):
+                print("Invalid selection.")
+                continue
+            target = saved[int(raw) - 1]
+            if remove_custom_project(target):
+                print(f"Removed from menu (files on disk untouched): {target}")
+        elif choice == "3":
+            return
+        else:
+            print("Invalid option.")
 
 
 def project_menu_select_only() -> Optional[Path]:
@@ -2317,7 +2467,7 @@ def project_menu_select_only() -> Optional[Path]:
         print(f"\nSelect a project to work on ({root}):\n")
         for idx, (lbl, pth) in enumerate(zip(labels, paths), start=1):
             print(f"  {idx:2d}) {lbl:<42s} {pth}")
-        print(f"\n  {custom_opt:2d}) Custom directory path...")
+        print(f"\n  {custom_opt:2d}) Add / remove custom directory...")
         print(f"  {quit_opt:2d}) Quit")
         choice = input(f"Choose [1-{quit_opt}]: ").strip()
         if not choice.isdigit():
@@ -2327,9 +2477,7 @@ def project_menu_select_only() -> Optional[Path]:
         if 1 <= n <= count:
             return paths[n - 1]
         if n == custom_opt:
-            chosen = prompt_custom_project()
-            if chosen is not None:
-                return chosen
+            manage_custom_projects_menu()
         elif n == quit_opt:
             return None
         else:
@@ -2950,10 +3098,10 @@ def project_menu(cli_local_model: str = "") -> int:
         print(f"\nSelect a project to work on ({root}):\n")
         for idx, (lbl, pth) in enumerate(zip(labels, paths), start=1):
             print(f"  {idx:2d}) {lbl:<42s} {pth}")
-        print(f"\n  {custom_opt:2d}) Custom directory path...")
+        print(f"\n  {custom_opt:2d}) Add / remove custom directory")
         print(f"  {tests_opt:2d}) Tests & Benchmarks (hardware test + speed test downloaded models)")
         print(f"  {download_opt:2d}) Install / Download models (browse ALL {downloadable_count} models on Hugging Face)")
-        print(f"  {settings_opt:2d}) Settings (BYO API, compute mode, default model, folders)")
+        print(f"  {settings_opt:2d}) Settings (stack, API agents, compute mode, folders, update)")
         print(f"  {quit_opt:2d}) Quit")
         choice = input(f"Choose [1-{quit_opt}]: ").strip()
         if not choice.isdigit():
@@ -2963,10 +3111,8 @@ def project_menu(cli_local_model: str = "") -> int:
         if 1 <= n <= count:
             target_dir = paths[n - 1]
         elif n == custom_opt:
-            chosen = prompt_custom_project()
-            if chosen is None:
-                continue
-            target_dir = chosen
+            manage_custom_projects_menu()
+            continue
         elif n == tests_opt:
             tests_menu()
             continue
