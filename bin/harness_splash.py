@@ -199,9 +199,21 @@ def _show_uv_pyside6(img_path: Path) -> bool:
     uv = shutil.which("uv") or str(Path.home() / ".local" / "bin" / "uv")
     if not Path(uv).is_file():
         return False
+    allowed = {
+        "PATH", "HOME", "USER", "LOGNAME", "LANG", "TMPDIR", "TEMP", "TMP",
+        "DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "DBUS_SESSION_BUS_ADDRESS",
+        "LOCALAPPDATA", "APPDATA", "SYSTEMROOT", "USERPROFILE",
+    }
+    prefixes = ("LC_", "XDG_", "QT_", "GTK_", "GDK_", "FONTCONFIG_")
+    env = {
+        k: v for k, v in os.environ.items()
+        if k.upper() in allowed or k.upper().startswith(prefixes)
+    }
     try:
         res = subprocess.run(
-            [uv, "run", "--with", "PySide6-Essentials", "python", str(Path(__file__).resolve()), str(img_path)],
+            [uv, "run", "--no-project", "--no-config", "--with", "PySide6-Essentials==6.12.1",
+             "python", str(Path(__file__).resolve()), str(img_path)],
+            env=env,
             check=False,
         )
         return res.returncode == 0

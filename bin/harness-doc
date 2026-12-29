@@ -121,7 +121,7 @@ def main():
         _atomic_run(
             dest,
             lambda tmp: (
-                "uv", "run", "--no-project", "--no-config", "--with", "python-docx",
+                "uv", "run", "--no-project", "--no-config", "--with", "python-docx==1.2.0",
                 "python", "-I", TEMPLATES / "docx_helpers.py", tmp,
             ),
             run,

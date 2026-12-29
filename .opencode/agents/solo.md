@@ -52,6 +52,42 @@ permissions:
   - action: shell
     resource: "*"
     effect: allow
+  - action: shell
+    resource: "cat *.env*"
+    effect: deny
+  - action: shell
+    resource: "head *.env*"
+    effect: deny
+  - action: shell
+    resource: "tail *.env*"
+    effect: deny
+  - action: shell
+    resource: "grep *.env*"
+    effect: deny
+  - action: shell
+    resource: "rg *.env*"
+    effect: deny
+  - action: shell
+    resource: "sed *.env*"
+    effect: deny
+  - action: shell
+    resource: "awk *.env*"
+    effect: deny
+  - action: shell
+    resource: "less *.env*"
+    effect: deny
+  - action: shell
+    resource: "more *.env*"
+    effect: deny
+  - action: shell
+    resource: "printenv*"
+    effect: deny
+  - action: shell
+    resource: "env"
+    effect: deny
+  - action: shell
+    resource: "env *"
+    effect: deny
   - action: webfetch
     resource: "*"
     effect: allow

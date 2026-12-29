@@ -393,7 +393,7 @@ def _relaunch_in_terminal(
             ("alacritty", ["-e", *args]),
             ("xterm", ["-e", *args]),
         ]
-    aug_env = hs.augmented_env()
+    aug_env = hs.augmented_env(hw.child_env())
     for term_name, term_args in candidates:
         term_bin = shutil.which(term_name, path=aug_env.get("PATH"))
         if term_bin:
@@ -416,7 +416,7 @@ def run_frontend() -> bool:
         hs.notice(f"WARNING: Standalone GUI not found at {gui_script}. Using the CLI.")
         return False
 
-    aug_env = hs.augmented_env()
+    aug_env = hs.augmented_env(hw.child_env())
     cmd: Optional[list[str]] = None
     try:
         import PySide6  # type: ignore  # noqa: F401
@@ -424,7 +424,7 @@ def run_frontend() -> bool:
     except ImportError:
         uv = shutil.which("uv", path=aug_env.get("PATH"))
         if uv:
-            cmd = [uv, "run", "--with", "PySide6-Essentials", "python", str(gui_script)]
+            cmd = [uv, "run", "--no-project", "--no-config", "--with", "PySide6-Essentials==6.12.1", "python", str(gui_script)]
 
     if cmd is None:
         hs.notice("WARNING: Standalone GUI requires 'uv' or PySide6. Falling back to the CLI.")
@@ -2094,7 +2094,14 @@ def ensure_local_server(
             hs.notice(f"ERROR: Cannot open server log safely: {exc}", file=sys.stderr)
             sys.exit(1)
         try:
-            _SERVER_PROC = hw.spawn_server(cmd, stdout=log_fh, stderr=subprocess.STDOUT, env=env)
+            _SERVER_PROC = hw.spawn_server(
+                cmd,
+                port=port,
+                model_path=(mpath if not use_launcher else None),
+                stdout=log_fh,
+                stderr=subprocess.STDOUT,
+                env=env,
+            )
         except OSError as exc:
             log_fh.close()
             hs.notice(f"ERROR: Failed to launch llama.cpp server: {exc}", file=sys.stderr)
@@ -2410,6 +2417,12 @@ def lint_markdown(path: Path, text: str, workspace: Optional[Path] = None) -> li
         after = triples[triples.index(("read", "*", "allow")) :]
         if any(("read", res, "deny") not in after for res in ("*.env", "*.env.*")):
             warnings.append("read is allowed without *.env / *.env.* deny rules.")
+    for tool in ("shell", "edit", "webfetch", "websearch"):
+        if (tool, "*", "allow") in triples:
+            warnings.append(f"{tool} is allowed for every resource (resource '*').")
+    for act, res, eff in triples:
+        if eff == "allow" and isinstance(act, str) and act.endswith("_*") and res == "*":
+            warnings.append(f"MCP wildcard '{act}' is allowed for every resource (resource '*').")
     return warnings
 
 
@@ -2428,6 +2441,12 @@ def _permission_blockers(path: Path) -> list[str]:
         problems.append("action '*' is allowed")
     if ("subagent", "*", "allow") in triples:
         problems.append("every subagent is allowed")
+    for tool in ("shell", "edit", "webfetch", "websearch"):
+        if (tool, "*", "allow") in triples:
+            problems.append(f"unconstrained '{tool}' wildcard ('*') is allowed")
+    for act, res, eff in triples:
+        if eff == "allow" and isinstance(act, str) and act.endswith("_*") and res == "*":
+            problems.append(f"unconstrained MCP wildcard '{act}' ('*') is allowed")
     if any(re.match(r"^(permission|tools):", line) for line in lines):
         problems.append("use only the 'permissions:' list")
     for tool in ("read", "grep", "glob"):
@@ -3646,9 +3665,9 @@ def _show_routes(routes: dict[str, str], primary: str, profiles: list[dict]) -> 
 
 def _builder_pick(title: str, options: list[str]) -> Optional[int]:
     hs.clear_screen()
-    hs.section(title)
+    hs.section(_strip_control(title))
     for i, label in enumerate(options, 1):
-        hs.option(i, label)
+        hs.option(i, _strip_control(label))
     hs.option(len(options) + 1, "Back")
     raw = _read_prompt("Choose: ").strip()
     if raw.isdecimal() and 1 <= int(raw) <= len(options):
@@ -3676,7 +3695,7 @@ def custom_stack_builder_menu() -> str:
             hs.notice("Choose a valid, unused stack ID.")
             hs.pause_enter()
             return current
-        spec = {"id": sid, "label": _read_prompt(f"Label [{sid}]: ").strip() or sid}
+        spec = {"id": sid, "label": _strip_control(_read_prompt(f"Label [{sid}]: ").strip()) or sid}
 
     slugs = {name: slug for slug, name in _agent_names().items()}
     primary = spec.get("default_agent", "")
@@ -3686,7 +3705,7 @@ def custom_stack_builder_menu() -> str:
     profiles = get_saved_api_profiles()
     while True:
         hs.clear_screen()
-        hs.section(f"Custom Agent Stack — {spec['label']}")
+        hs.section(f"Custom Agent Stack — {_strip_control(spec['label'])}")
         _show_routes(routes, primary, profiles)
         if editing and "agent_models" not in spec:
             print("  Saving replaces legacy launch settings with the routes shown above.")
@@ -3954,6 +3973,22 @@ def update_harness(workspace: Optional[Path] = None, auto_confirm: bool = False)
         hs.notice(f"ERROR: {msg}")
         return (False, msg)
     origin_url = origin_res.stdout.strip()
+    _trusted_origins = {
+        "https://github.com/auzzie98/harness",
+        "https://github.com/auzzie98/harness.git",
+        "git@github.com:auzzie98/harness.git",
+    }
+    is_local_origin = Path(origin_url).is_dir() or origin_url.startswith("file://")
+    if origin_url.lower().startswith("http://"):
+        msg = f"Refusing insecure plain HTTP update origin: {origin_url}"
+        hs.notice(f"ERROR: {msg}")
+        return (False, msg)
+    if not is_local_origin and origin_url.rstrip("/") not in _trusted_origins:
+        hs.notice(f"WARNING: Untrusted update origin: {origin_url}")
+        if not auto_confirm and not _confirm("Fetch and update from this non-official origin? [y/N]: ", default=False):
+            msg = "Update cancelled (untrusted origin)."
+            print(msg)
+            return (False, msg)
 
     hs.section("Update Harness")
     hs.field("Install", repo_dir)

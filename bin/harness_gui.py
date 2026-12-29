@@ -25,7 +25,7 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 try:
-    from PySide6.QtCore import QEvent, QPoint, QProcess, Qt, QThread, Signal
+    from PySide6.QtCore import QEvent, QPoint, QProcess, QProcessEnvironment, Qt, QThread, Signal
     from PySide6.QtGui import QIcon, QKeyEvent, QPixmap
     from PySide6.QtWidgets import (
         QApplication,
@@ -853,14 +853,23 @@ def _harness_argv(extra_args: list[str]) -> list[str]:
     return [sys.executable, str(SCRIPT_DIR / "harness_cli.py"), *extra_args]
 
 
+def _child_qprocess_env(extra: Optional[dict[str, str]] = None) -> QProcessEnvironment:
+    qenv = QProcessEnvironment()
+    for k, v in hs.augmented_env(hw.child_env(extra)).items():
+        qenv.insert(k, v)
+    return qenv
+
+
 def spawn_in_terminal(args: list[str], cwd: Optional[Path] = None) -> tuple[bool, str]:
     cmd = _harness_argv(args)
     work_dir = str(cwd or WORKSPACE)
+    env = hs.augmented_env(hw.child_env())
     if hs.IS_WINDOWS:
         try:
             subprocess.Popen(
                 ["cmd.exe", "/k", *cmd],
                 cwd=work_dir,
+                env=env,
                 creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0),
             )
             return True, "Launched in Windows Console"
@@ -879,12 +888,12 @@ def spawn_in_terminal(args: list[str], cwd: Optional[Path] = None) -> tuple[bool
         ("alacritty", ["-e", "bash", "-lc", shell_wrap]),
         ("xterm", ["-e", "bash", "-lc", shell_wrap]),
     ]:
-        exe = shutil.which(term)
+        exe = shutil.which(term, path=env.get("PATH"))
         if exe:
             candidates.append([exe, *flag])
     for term_cmd in candidates:
         try:
-            subprocess.Popen(term_cmd, cwd=work_dir, start_new_session=True)
+            subprocess.Popen(term_cmd, cwd=work_dir, env=env, start_new_session=True)
             return True, f"Launched in {Path(term_cmd[0]).name}"
         except OSError:
             continue
@@ -1273,6 +1282,15 @@ class StackManagerDialog(QDialog):
             if missing:
                 raise ValueError("Uncheck missing agent(s): " + ", ".join(missing))
             checked_api = [s for s in self._checked(2) if s in values["active_agents"]]
+            if checked_api:
+                missing_route = [
+                    s for s in checked_api
+                    if not (self._saved_routes.get(s, "").startswith("api:") or hc.get_active_api_profile())
+                ]
+                if missing_route:
+                    raise ValueError(
+                        "Save at least one API profile in Settings before marking agents as Cloud API."
+                    )
             if checked_api and not values.get("api_agents"):
                 raise ValueError(
                     "Save at least one API profile in Settings before marking agents as Cloud API."
@@ -1454,7 +1472,7 @@ class HarnessMainWindow(QMainWindow):
 
         self.tabs.addTab(self._build_launch_tab(), "Launch")
         self.tabs.addTab(self._build_agents_tab(), "Agents")
-        self.tabs.addTab(self._build_models_tab(), "Models & Diagnostics")
+        self.tabs.addTab(self._build_models_tab(), "Models && Diagnostics")
         self.tabs.addTab(self._build_local_api_tab(), "Local API")
         self.tabs.addTab(self._build_settings_tab(), "Settings")
         self.tabs.currentChanged.connect(self._on_main_tab_changed)
@@ -1714,7 +1732,10 @@ class HarnessMainWindow(QMainWindow):
             combo.addItem(f"API: {p.get('name', pid)} ({p.get('model', '')})", f"api:{pid}")
         route = selected_route or "local"
         idx = combo.findData(route)
-        if idx < 0 and route.startswith("api:"):
+        if idx < 0 and route == "api:unconfigured":
+            combo.addItem("Cloud API (no profile saved)", route)
+            idx = combo.findData(route)
+        elif idx < 0 and route.startswith("api:"):
             missing_id = route.split(":", 1)[1]
             combo.addItem(f"API: {missing_id} [missing]", route)
             idx = combo.findData(route)
@@ -1917,6 +1938,7 @@ class HarnessMainWindow(QMainWindow):
             return
         _, name_to_slug = _agent_slug_maps(self.agents)
         self._cs_loaded_key = stack_id
+        self._cs_loaded_spec = dict(spec)
         self._cs_editing_id = stack_id
         self._cs_id_edited = True
         self.cs_label.blockSignals(True)
@@ -1938,7 +1960,7 @@ class HarnessMainWindow(QMainWindow):
             for k, v in raw_models.items()
         }
         active_profile = hc.get_active_api_profile()
-        fallback_api_route = f"api:{active_profile['id']}" if active_profile else "local"
+        fallback_api_route = f"api:{active_profile['id']}" if active_profile else "api:unconfigured"
 
         for idx, slug in enumerate(active):
             if agent_models:
@@ -2001,12 +2023,40 @@ class HarnessMainWindow(QMainWindow):
             for r in self._cs_rows
         }
         api_agents = [a for a, route in agent_models.items() if route != "local"]
+        unresolved = [a for a, route in agent_models.items() if route == "api:unconfigured"]
+        if unresolved:
+            QMessageBox.warning(
+                self,
+                "Missing API Profile",
+                "These agents are marked Cloud API, but no API profile is saved:\n"
+                + ", ".join(unresolved)
+                + "\n\nSave an API profile in Settings or switch them to Local model before saving.",
+            )
+            return False
         local_count = sum(1 for route in agent_models.values() if route == "local")
-        local_slots = min(hc.MAX_LOCAL_SLOTS, max(1, local_count))
+        prev_spec = getattr(self, "_cs_loaded_spec", None) or {}
+        if prev_spec.get("id") != stack_id:
+            prev_spec = {}
+        old_auto_desc = f"{len(prev_spec.get('active_agents') or ())} agent(s), default {prev_spec.get('default_agent', '')}"
+        prev_desc = str(prev_spec.get("short_desc") or "").strip()
+        short_desc = (
+            prev_desc
+            if prev_desc and prev_desc != old_auto_desc
+            else f"{len(active_agents)} agent(s), default {default_agent}"
+        )
+        prev_local_count = sum(
+            1 for a in (prev_spec.get("active_agents") or ())
+            if (prev_spec.get("agent_models") or {}).get(a, "local") == "local"
+            and a not in (prev_spec.get("api_agents") or ())
+        )
+        if prev_spec and local_count == prev_local_count and isinstance(prev_spec.get("local_slots"), int):
+            local_slots = max(1, min(hc.MAX_LOCAL_SLOTS, prev_spec["local_slots"]))
+        else:
+            local_slots = min(hc.MAX_LOCAL_SLOTS, max(1, local_count))
         stack_dict = {
             "id": stack_id,
             "label": label,
-            "short_desc": f"{len(active_agents)} agent(s), default {default_agent}",
+            "short_desc": short_desc,
             "default_agent": default_agent,
             "active_agents": active_agents,
             "agent_models": agent_models,
@@ -2021,6 +2071,7 @@ class HarnessMainWindow(QMainWindow):
             return False
 
         self._cs_loaded_key = None
+        self._cs_loaded_spec = None
         self._cs_snapshot = None
         self._populate_stack_combos(spec["id"], self.set_stack.currentData() or "team")
         self.status.showMessage(f"Saved custom stack '{spec['label']}' ({spec['id']}).", 4000)
@@ -2196,6 +2247,11 @@ class HarnessMainWindow(QMainWindow):
             if ag["hard_rules"]:
                 joined = ", ".join(f"{a}:{r}" for a, r in ag["hard_rules"])
                 hard_errors.append(f"{ag['id']}: blocked dangerous grant ({joined})")
+            if ag["id"] not in hc.STOCK_AGENT_SLUGS and hasattr(hc, "_permission_blockers"):
+                for problem in hc._permission_blockers(ag["path"]):
+                    msg = f"{ag['id']}: {problem}"
+                    if msg not in hard_errors:
+                        hard_errors.append(msg)
             for w in md_warnings:
                 warnings.append(f"{ag['id']}: {w}")
             for tool in ag["missing_env_denies"]:
@@ -3073,6 +3129,7 @@ class HarnessMainWindow(QMainWindow):
             args.append("--yes")
         self.api_status.setText(f"Starting — {model_id}")
         self._set_api_running(True)
+        self.api_proc.setProcessEnvironment(_child_qprocess_env())
         self.api_proc.start(sys.executable, ["-u", str(SCRIPT_DIR / "harness_cli.py"), *args])
         self.api_proc.write((json.dumps(self.api_key.text()) + "\n").encode())
 
@@ -3109,9 +3166,7 @@ class HarnessMainWindow(QMainWindow):
         self.console.clear()
         self.console.appendPlainText(f"$ harness {' '.join(args)}\n")
         proc = QProcess(self)
-        env = proc.processEnvironment()
-        env.insert("NO_COLOR", "1")
-        proc.setProcessEnvironment(env)
+        proc.setProcessEnvironment(_child_qprocess_env({"NO_COLOR": "1"}))
         proc.setProcessChannelMode(QProcess.MergedChannels)
         proc.readyReadStandardOutput.connect(
             lambda: self.console.appendPlainText(bytes(proc.readAllStandardOutput()).decode("utf-8", errors="replace").rstrip("\n"))

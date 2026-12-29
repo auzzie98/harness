@@ -50,8 +50,8 @@ REDACT_PATTERNS = [
     # Quoted key-value credentials (supports short values and JSON "key": "val")
     (
         re.compile(
-            r"(?i)\b(CLOUD_CODER_API_KEY|api[_-]?key|access[_-]?token|refresh[_-]?token|"
-            r"auth[_-]?token|client[_-]?secret|token|secret|password|passwd|key)"
+            r"(?i)\b(CLOUD_CODER_API_KEY|x-api-key|api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|"
+            r"auth[_-]?token|session[_-]?token|client[_-]?secret|credential|cred|token|secret|password|passwd|pwd|pass|key)"
             r"(['\"]?\s*[=:]\s*)(['\"])([^'\"\r\n]+)\3"
         ),
         r"\1\2\3[REDACTED]\3",
@@ -59,18 +59,26 @@ REDACT_PATTERNS = [
     # Unquoted key-value credentials (supports short values)
     (
         re.compile(
-            r"(?i)\b(CLOUD_CODER_API_KEY|api[_-]?key|access[_-]?token|refresh[_-]?token|"
-            r"auth[_-]?token|client[_-]?secret|token|secret|password|passwd|key)"
+            r"(?i)\b(CLOUD_CODER_API_KEY|x-api-key|api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|"
+            r"auth[_-]?token|session[_-]?token|client[_-]?secret|credential|cred|token|secret|password|passwd|pwd|pass|key)"
             r"(['\"]?\s*[=:]\s*)(?!['\"])([^\s'\"`,;\]\}\r\n]+)"
         ),
         r"\1\2[REDACTED]",
     ),
-    # JWTs (2- or 3-segment base64url starting with eyJ)
-    (re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]{8,})?\b"), "[REDACTED]"),
+    # Space-separated short token/secret values (e.g. titles like "token abc123def")
+    (
+        re.compile(
+            r"(?i)\b(token|api[_-]?key|apikey|secret|password|passwd|pwd)\s+"
+            r"([A-Za-z0-9._~+/=-]*\d[A-Za-z0-9._~+/=-]{3,})"
+        ),
+        r"\1 [REDACTED]",
+    ),
+    # JWTs (2- or 3-segment base64url starting with eyJ, including short/empty signature segments)
+    (re.compile(r"\beyJ[A-Za-z0-9_-]{2,}\.[A-Za-z0-9_-]{2,}(?:\.[A-Za-z0-9_-]*)?"), "[REDACTED]"),
     # AWS-style access key IDs
     (re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"), "[REDACTED]"),
-    # Known token prefixes
-    (re.compile(r"\b(?:sk-|gh[pousr]_|github_pat_|hf_)[A-Za-z0-9_-]{16,}\b"), "[REDACTED]"),
+    # Known token prefixes (including shorter tokens in titles)
+    (re.compile(r"\b(?:sk-|pk-|rk-|gh[pousr]_|github_pat_|hf_|xox[baprs]-|AIza|glpat-|npm_)[A-Za-z0-9_-]{6,}\b"), "[REDACTED]"),
     # Tilde home paths
     (re.compile(r"(?<![A-Za-z0-9_./~-])~/[^\s'\"`,;<>\]\)\}\r\n]+"), "~/[REDACTED]"),
 ]

@@ -11,6 +11,7 @@ import json
 import os
 import platform
 import re
+import secrets
 import signal
 import socket
 import stat
@@ -142,13 +143,17 @@ _GPU_BW_TABLE: list[tuple[str, float]] = [
 # Child tools get only what they need; host secrets are never inherited.
 _CHILD_ENV_NAMES = frozenset("""
 PATH HOME USER LOGNAME SHELL LANG LANGUAGE TZ TMPDIR TEMP TMP TERM COLORTERM TERM_PROGRAM NO_COLOR FORCE_COLOR
-DISPLAY WAYLAND_DISPLAY XAUTHORITY DBUS_SESSION_BUS_ADDRESS LD_LIBRARY_PATH HSA_OVERRIDE_GFX_VERSION
+DISPLAY WAYLAND_DISPLAY XAUTHORITY DBUS_SESSION_BUS_ADDRESS DESKTOP_SESSION SESSION_MANAGER
+LD_LIBRARY_PATH HSA_OVERRIDE_GFX_VERSION
 NVIDIA_VISIBLE_DEVICES LLAMA_SERVER_BIN LLAMA_BENCH_BIN LLAMA_THREADS HARNESS_LLAMA_MCP_CONFIG
 HTTP_PROXY HTTPS_PROXY NO_PROXY ALL_PROXY SSL_CERT_FILE SSL_CERT_DIR NODE_EXTRA_CA_CERTS
 LOCALAPPDATA APPDATA SYSTEMROOT SYSTEMDRIVE WINDIR COMSPEC PATHEXT USERPROFILE USERNAME HOMEDRIVE HOMEPATH
 PROGRAMFILES PROGRAMFILES(X86) PROGRAMDATA PSMODULEPATH
 """.split())
-_CHILD_ENV_PREFIXES = ("LC_", "XDG_", "CUDA_", "ROCR_", "HIP_", "VK_", "GGML_")
+_CHILD_ENV_PREFIXES = (
+    "LC_", "XDG_", "CUDA_", "ROCR_", "HIP_", "VK_", "GGML_",
+    "QT_", "GTK_", "GDK_", "GNOME_", "KDE_", "FONTCONFIG_",
+)
 
 
 def child_env(extra: Optional[dict[str, str]] = None) -> dict[str, str]:
@@ -161,15 +166,124 @@ def child_env(extra: Optional[dict[str, str]] = None) -> dict[str, str]:
     return env
 
 
-def spawn_server(cmd: list[str], **kwargs) -> subprocess.Popen:
-    """Popen a server in its own process group so wrappers and children die with it."""
+def _listening_inodes_for_port(port: int) -> set[str]:
+    """Return socket inodes currently listening on TCP `port` (Linux /proc)."""
+    inodes: set[str] = set()
+    hex_port = f"{int(port):04X}"
+    for table in ("/proc/net/tcp", "/proc/net/tcp6"):
+        try:
+            with open(table, encoding="utf-8", errors="replace") as fh:
+                next(fh, None)
+                for line in fh:
+                    parts = line.split()
+                    if len(parts) < 10 or parts[3] != "0A":  # TCP_LISTEN
+                        continue
+                    local_addr = parts[1]
+                    if local_addr.endswith(f":{hex_port}"):
+                        inodes.add(f"socket:[{parts[9]}]")
+        except OSError:
+            continue
+    return inodes
+
+
+def _find_orphan_server_pids(
+    token: str = "",
+    port: Optional[int] = None,
+    exclude_pids: Optional[set[int]] = None,
+) -> list[int]:
+    """Find surviving detached llama-server children belonging to our UID."""
+    if IS_WINDOWS or not Path("/proc").is_dir():
+        return []
+    my_uid = os.getuid()
+    my_pid = os.getpid()
+    skip = set(exclude_pids or ())
+    skip.add(my_pid)
+    token_bytes = f"HARNESS_SERVER_TOKEN={token}".encode("utf-8") if token else b""
+    port_str = str(int(port)) if port else ""
+    listen_inodes = _listening_inodes_for_port(int(port)) if port else set()
+    found: list[int] = []
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return []
+    for entry in entries:
+        if not entry.isdigit():
+            continue
+        pid = int(entry)
+        if pid <= 1 or pid in skip:
+            continue
+        proc_dir = Path("/proc") / entry
+        try:
+            if proc_dir.stat().st_uid != my_uid:
+                continue
+        except OSError:
+            continue
+        matched = False
+        if token_bytes:
+            try:
+                raw_env = (proc_dir / "environ").read_bytes()
+                if token_bytes in raw_env.split(b"\x00"):
+                    matched = True
+            except OSError:
+                pass
+        if not matched and port_str:
+            try:
+                args = [
+                    a.decode("utf-8", errors="replace")
+                    for a in (proc_dir / "cmdline").read_bytes().split(b"\x00")
+                    if a
+                ]
+            except OSError:
+                args = []
+            is_llama = any("llama" in Path(a).name.lower() for a in args[:3])
+            if is_llama:
+                for i, arg in enumerate(args):
+                    if arg == f"--port={port_str}" or (
+                        arg == "--port" and i + 1 < len(args) and args[i + 1] == port_str
+                    ):
+                        matched = True
+                        break
+                if not matched and listen_inodes:
+                    fd_dir = proc_dir / "fd"
+                    try:
+                        for fd_name in os.listdir(fd_dir):
+                            try:
+                                if os.readlink(fd_dir / fd_name) in listen_inodes:
+                                    matched = True
+                                    break
+                            except OSError:
+                                continue
+                    except OSError:
+                        pass
+        if matched:
+            found.append(pid)
+    return found
+
+
+def spawn_server(
+    cmd: list[str],
+    *,
+    port: Optional[int] = None,
+    model_path: Optional[Path | str] = None,
+    **kwargs,
+) -> subprocess.Popen:
+    """Popen a server in its own process group with an orphan-tracking token."""
+    token = secrets.token_hex(16)
+    base_env = kwargs.get("env")
+    env = dict(child_env() if base_env is None else base_env)
+    env["HARNESS_SERVER_TOKEN"] = token
+    kwargs["env"] = env
     if not IS_WINDOWS:
         kwargs["start_new_session"] = True
-    return subprocess.Popen(cmd, **kwargs)
+    proc = subprocess.Popen(cmd, **kwargs)
+    setattr(proc, "_harness_token", token)
+    setattr(proc, "_harness_port", int(port) if port else None)
+    setattr(proc, "_harness_model", str(model_path) if model_path else None)
+    return proc
 
 
 def stop_process_tree(proc: Optional[subprocess.Popen], timeout: float = 15.0) -> None:
-    """Terminate, then kill, a spawn_server() process and its group, and reap it."""
+    """Terminate, then kill, a spawn_server() process, its group, and detached orphans."""
     if proc is None:
         return
 
@@ -178,6 +292,51 @@ def stop_process_tree(proc: Optional[subprocess.Popen], timeout: float = 15.0) -
         if not IS_WINDOWS and isinstance(pid, int) and pid > 1:
             try:
                 os.killpg(pid, sig)
+            except OSError:
+                pass
+
+    def _kill_orphans() -> None:
+        if IS_WINDOWS:
+            return
+        token = str(getattr(proc, "_harness_token", "") or "")
+        port = getattr(proc, "_harness_port", None)
+        if not token and not port:
+            return
+        my_pgid = os.getpgrp()
+        exclude = {int(proc.pid)} if isinstance(getattr(proc, "pid", None), int) else set()
+        orphan_pids = _find_orphan_server_pids(token=token, port=port, exclude_pids=exclude)
+        if not orphan_pids:
+            return
+        for opid in orphan_pids:
+            try:
+                opgid = os.getpgid(opid)
+                if opgid > 1 and opgid != my_pgid:
+                    os.killpg(opgid, signal.SIGTERM)
+                else:
+                    os.kill(opid, signal.SIGTERM)
+            except OSError:
+                pass
+        deadline = time.monotonic() + 3.0
+        remaining = list(orphan_pids)
+        while remaining and time.monotonic() < deadline:
+            still = []
+            for opid in remaining:
+                try:
+                    os.kill(opid, 0)
+                    still.append(opid)
+                except OSError:
+                    pass
+            if not still:
+                return
+            remaining = still
+            time.sleep(0.1)
+        for opid in remaining:
+            try:
+                opgid = os.getpgid(opid)
+                if opgid > 1 and opgid != my_pgid:
+                    os.killpg(opgid, signal.SIGKILL)
+                else:
+                    os.kill(opid, signal.SIGKILL)
             except OSError:
                 pass
 
@@ -203,6 +362,7 @@ def stop_process_tree(proc: Optional[subprocess.Popen], timeout: float = 15.0) -
                 proc.wait(timeout=5)
         except (OSError, subprocess.SubprocessError):
             pass
+        _kill_orphans()
 
 
 def open_private_log(path: Path):
@@ -1359,6 +1519,8 @@ def _bench_via_llama_server(
         with log_path.open("w", encoding="utf-8", errors="replace") as log_fh:
             proc = spawn_server(
                 cmd,
+                port=port,
+                model_path=model_path,
                 stdout=log_fh,
                 stderr=subprocess.STDOUT,
                 env=merged_env,

@@ -2168,12 +2168,26 @@ def find_llama_runtime() -> Optional[tuple[list[str], dict[str, str], str]]:
 
     server_candidates = [
         home / ".llama-app" / server_exe,
+        home / ".llama-app" / "bin" / server_exe,
         home / ".local" / "bin" / server_exe,
     ]
+    llama_app_dir = home / ".llama-app"
+    if llama_app_dir.is_dir():
+        try:
+            server_candidates.extend(sorted(llama_app_dir.glob(f"*/{server_exe}")))
+        except OSError:
+            pass
     if IS_WINDOWS:
         local_app_data = os.environ.get("LOCALAPPDATA")
         if local_app_data:
-            server_candidates.append(Path(local_app_data) / "llama.app" / server_exe)
+            win_llama_app = Path(local_app_data) / "llama.app"
+            server_candidates.append(win_llama_app / server_exe)
+            server_candidates.append(win_llama_app / "bin" / server_exe)
+            if win_llama_app.is_dir():
+                try:
+                    server_candidates.extend(sorted(win_llama_app.glob(f"*/{server_exe}")))
+                except OSError:
+                    pass
     for c in server_candidates:
         if _is_executable_file(c):
             return ([str(c)], {}, str(c))
@@ -2767,7 +2781,14 @@ def download_model(model: dict, models_dir: Path) -> bool:
         field("Target", dest)
         field("Size", _format_bytes(total_bytes))
         if not digest:
-            notice("WARNING: No published SHA256. Only file size and GGUF header can be verified.")
+            if os.environ.get("HARNESS_ALLOW_UNVERIFIED_MODEL") != "1":
+                raise ValueError(
+                    "Refusing unverified download: no published SHA256 digest in Hugging Face metadata. "
+                    "Set HARNESS_ALLOW_UNVERIFIED_MODEL=1 to allow unverified downloads."
+                )
+            notice("WARNING: No published SHA256. Only file size and GGUF structure can be verified.")
+            if not _ask_yes_no("Proceed with UNVERIFIED model download?", default_yes=False):
+                return False
         profile = hhw.load_hardware_profile()
         if profile and not hhw.evaluate_model({**model, "size_gib": total_bytes / 1024**3}, profile)["fits"]:
             _explain_memory(profile)
@@ -2852,11 +2873,13 @@ def download_model(model: dict, models_dir: Path) -> bool:
                 for chunk in iter(lambda: src.read(DOWNLOAD_CHUNK_BYTES), b""):
                     sha.update(chunk)
                 valid = sha.hexdigest() == digest
+        if valid and hhw.read_gguf_metadata(part) is None:
+            valid = False
         check_paths()
         if not valid:
             part.unlink()
             meta.unlink()
-            raise ValueError("GGUF header or SHA256 mismatch. Removed corrupt download.")
+            raise ValueError("GGUF metadata or SHA256 mismatch. Removed corrupt download.")
         meta.unlink()
         os.replace(part, dest)
         print(f"  {status_badge(True)} {model['label']} ({_format_bytes(final_size)}) -> {dest}")
@@ -3200,7 +3223,7 @@ def _setup_desktop_app() -> bool:
                 return False
             print("  Downloading visual Desktop App components...")
             result = subprocess.run(
-                [uv, "run", "--no-project", "--with", "PySide6-Essentials>=6.8,<6.11", "python", *probe],
+                [uv, "run", "--no-project", "--no-config", "--with", "PySide6-Essentials==6.12.1", "python", *probe],
                 env=env, capture_output=True, text=True, errors="replace",
             )
     except OSError as exc:
