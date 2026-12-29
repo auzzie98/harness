@@ -624,9 +624,10 @@ def _is_broad_allow_rule(rule: dict) -> bool:
         return False
     action = str(rule.get("action") or "")
     resource = str(rule.get("resource") or "")
-    if action == "*" or "*" in action:
+    broad_res = hc._is_broad_wildcard(resource) if hasattr(hc, "_is_broad_wildcard") else (resource.strip() == "*")
+    if action == "*" or "*" in action or "?" in action:
         return action not in EDITABLE_TOOLS
-    if action in ("subagent", "external_directory") and "*" in resource:
+    if action in ("subagent", "external_directory") and ("*" in resource or "?" in resource or broad_res):
         return True
     if action not in EDITABLE_TOOLS and action != "skill" and action != "subagent":
         return True
@@ -634,8 +635,9 @@ def _is_broad_allow_rule(rule: dict) -> bool:
 
 
 def _is_hard_dangerous_rule(action: str, resource: str, effect: str) -> bool:
+    broad_res = hc._is_broad_wildcard(resource) if hasattr(hc, "_is_broad_wildcard") else (resource.strip() == "*")
     return effect == "allow" and (
-        (action == "*" and resource == "*") or (action == "subagent" and resource == "*")
+        (action == "*" and broad_res) or (action == "subagent" and broad_res)
     )
 
 

@@ -65,11 +65,17 @@ REDACT_PATTERNS = [
         ),
         r"\1\2[REDACTED]",
     ),
-    # Space-separated short token/secret values (e.g. titles like "token abc123def")
+    # Space-separated short token/secret values (e.g. "token tiny", "token abc123def"),
+    # while leaving common English phrases like "token limit" or "token usage" untouched.
     (
         re.compile(
             r"(?i)\b(token|api[_-]?key|apikey|secret|password|passwd|pwd)\s+"
-            r"([A-Za-z0-9._~+/=-]*\d[A-Za-z0-9._~+/=-]{3,})"
+            r"(?!(?:limit|limits|budget|count|counts|usage|window|size|length|cost|rate|"
+            r"bucket|buckets|refresh|expiry|expiration|error|errors|invalid|missing|"
+            r"expired|header|headers|type|types|format|prefix|scope|scopes|store|"
+            r"cache|check|checks|redaction|pattern|patterns|leak|leaks|leaked|"
+            r"per|for|from|with|and|the|that|this|into|onto|over|under|to|in|on|of|at|by|as|is|are|was|were|be|not|no|or|if)\b)"
+            r"([A-Za-z0-9._~+/=-]{3,})"
         ),
         r"\1 [REDACTED]",
     ),

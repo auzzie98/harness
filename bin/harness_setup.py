@@ -2011,13 +2011,21 @@ def model_supports_tools(model: dict, models_dir: Optional[Path] = None) -> bool
     return model.get("tools") is True
 
 
-def get_hf_url(model: dict, repo: Optional[str] = None, filename: Optional[str] = None) -> Optional[str]:
+def get_hf_url(
+    model: dict,
+    repo: Optional[str] = None,
+    filename: Optional[str] = None,
+    revision: Optional[str] = None,
+) -> Optional[str]:
     use_repo = repo or model.get("hf_repo")
     use_file = filename or model.get("hf_file")
+    use_rev = str(revision or model.get("hf_revision") or "main").strip()
     if not use_repo or not _valid_repo(use_repo) or not _main_gguf(use_file):
         return None
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", use_rev):
+        return None
     encoded_file = urllib.parse.quote(str(use_file), safe="/")
-    return f"https://huggingface.co/{use_repo}/resolve/main/{encoded_file}"
+    return f"https://huggingface.co/{use_repo}/resolve/{use_rev}/{encoded_file}"
 
 
 def _main_gguf(filename: str) -> bool:
@@ -2040,11 +2048,14 @@ def _hf_open(url: str, token: str, headers: dict, timeout: int):
     return _urlopen(req, timeout=timeout)
 
 
-def _hf_metadata(repo: str, filename: str, token: str) -> tuple[int, str]:
+def _hf_metadata(repo: str, filename: str, token: str, revision: str = "main") -> tuple[int, str]:
     if not _valid_repo(repo) or not _main_gguf(filename):
         raise ValueError("Expected a single main GGUF filename and owner/repository")
+    use_rev = str(revision or "main").strip()
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", use_rev):
+        raise ValueError("Invalid Hugging Face revision")
     folder = filename.rpartition("/")[0]
-    url = f"https://huggingface.co/api/models/{repo}/tree/main"
+    url = f"https://huggingface.co/api/models/{repo}/tree/{use_rev}"
     if folder:
         url += "/" + urllib.parse.quote(folder)
     with _hf_open(url, token, {"Accept": "application/json"}, 15) as resp:
@@ -2775,9 +2786,18 @@ def download_model(model: dict, models_dir: Path) -> bool:
         if not _interactive_stdin():
             notice("WARNING: Download requires interactive confirmation.")
             return False
-        total_bytes, digest = _hf_metadata(repo, filename, token)
+        revision = str(model.get("hf_revision") or "main").strip()
+        total_bytes, hf_digest = _hf_metadata(repo, filename, token, revision=revision)
+        pinned_sha = str(model.get("sha256") or "").strip().removeprefix("sha256:").lower()
+        if pinned_sha and not re.fullmatch(r"[0-9a-f]{64}", pinned_sha):
+            raise ValueError("Invalid pinned sha256 in model catalog entry")
+        if pinned_sha and hf_digest and hf_digest != pinned_sha:
+            raise ValueError(
+                f"SHA256 mismatch against pinned catalog hash (expected {pinned_sha[:12]}..., HF reports {hf_digest[:12]}...)"
+            )
+        digest = pinned_sha or hf_digest
         section(f"Download {model['label']} from Hugging Face")
-        field("Source", f"{repo} / {filename}")
+        field("Source", f"{repo}@{revision} / {filename}")
         field("Target", dest)
         field("Size", _format_bytes(total_bytes))
         if not digest:

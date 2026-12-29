@@ -154,6 +154,20 @@ def _show_gtk3(img_path: Path):
     return (win_x, win_y, win_w, win_h)
 
 
+def _splash_env() -> dict[str, str]:
+    allowed = {
+        "PATH", "HOME", "USER", "LOGNAME", "LANG", "TMPDIR", "TEMP", "TMP",
+        "DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "DBUS_SESSION_BUS_ADDRESS",
+        "LOCALAPPDATA", "APPDATA", "SYSTEMROOT", "WINDIR", "COMSPEC",
+        "PSMODULEPATH", "USERPROFILE",
+    }
+    prefixes = ("LC_", "XDG_", "QT_", "GTK_", "GDK_", "FONTCONFIG_")
+    return {
+        k: v for k, v in os.environ.items()
+        if k.upper() in allowed or k.upper().startswith(prefixes)
+    }
+
+
 def _show_windows_winforms(img_path: Path) -> bool:
     if os.name != "nt":
         return False
@@ -189,7 +203,7 @@ def _show_windows_winforms(img_path: Path) -> bool:
         "$img.Dispose()"
     )
     try:
-        res = subprocess.run([ps, "-NoProfile", "-STA", "-Command", script], check=False)
+        res = subprocess.run([ps, "-NoProfile", "-STA", "-Command", script], env=_splash_env(), check=False)
         return res.returncode == 0
     except OSError:
         return False
@@ -199,21 +213,11 @@ def _show_uv_pyside6(img_path: Path) -> bool:
     uv = shutil.which("uv") or str(Path.home() / ".local" / "bin" / "uv")
     if not Path(uv).is_file():
         return False
-    allowed = {
-        "PATH", "HOME", "USER", "LOGNAME", "LANG", "TMPDIR", "TEMP", "TMP",
-        "DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "DBUS_SESSION_BUS_ADDRESS",
-        "LOCALAPPDATA", "APPDATA", "SYSTEMROOT", "USERPROFILE",
-    }
-    prefixes = ("LC_", "XDG_", "QT_", "GTK_", "GDK_", "FONTCONFIG_")
-    env = {
-        k: v for k, v in os.environ.items()
-        if k.upper() in allowed or k.upper().startswith(prefixes)
-    }
     try:
         res = subprocess.run(
             [uv, "run", "--no-project", "--no-config", "--with", "PySide6-Essentials==6.12.1",
              "python", str(Path(__file__).resolve()), str(img_path)],
-            env=env,
+            env=_splash_env(),
             check=False,
         )
         return res.returncode == 0

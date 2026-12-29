@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import atexit
+import contextlib
 import getpass
 import hashlib
 import http.client
@@ -17,11 +18,13 @@ import math
 import os
 import platform
 import re
+import secrets
 import shlex
 import shutil
 import signal
 import socket
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -134,12 +137,14 @@ def _strip_control(text: str) -> str:
 
 
 def _read_prompt(label: str) -> str:
-    raw = hs.read_prompt(label)
-    value = raw.strip()
-    # Huge or non-ASCII "digits" would crash int(); treat them as an invalid choice.
-    if value.isdigit() and (len(value) > 9 or not value.isascii()):
-        return "?"
-    return raw
+    return hs.read_prompt(label)
+
+
+def _parse_menu_choice(raw: str, min_val: int, max_val: int) -> Optional[int]:
+    if len(raw) > 9 or not raw.isascii() or not raw.isdecimal():
+        return None
+    value = int(raw)
+    return value if min_val <= value <= max_val else None
 
 
 def _confirm(label: str, default: bool = False) -> bool:
@@ -292,21 +297,22 @@ def save_env_vars(cfg: dict[str, str]) -> None:
     lines.extend(f"export {k}={_shell_quote(v)}" for k, v in cfg.items()
                  if k not in known and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k))
     content = "\n".join(lines) + "\n"
-    fd, tmp_name = tempfile.mkstemp(prefix=".cloud-coder.env.", dir=str(ENV_FILE.parent))
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(content)
-        if not hs.IS_WINDOWS:
-            os.chmod(tmp_name, 0o600)
-        os.replace(tmp_name, ENV_FILE)
-        if not hs.IS_WINDOWS:
-            os.chmod(ENV_FILE, 0o600)
-    except Exception:
+    with _file_lock(ENV_FILE):
+        fd, tmp_name = tempfile.mkstemp(prefix=".cloud-coder.env.", dir=str(ENV_FILE.parent))
         try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(content)
+            if not hs.IS_WINDOWS:
+                os.chmod(tmp_name, 0o600)
+            os.replace(tmp_name, ENV_FILE)
+            if not hs.IS_WINDOWS:
+                os.chmod(ENV_FILE, 0o600)
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
 
 
 def get_models_dir(cfg: dict[str, str]) -> Path:
@@ -460,6 +466,47 @@ def _atomic_write(path: Path, content: str, mode: int) -> None:
         except OSError:
             pass
         raise
+
+
+_HELD_LOCKS = threading.local()
+
+
+@contextlib.contextmanager
+def _file_lock(path: Path):
+    """Hold an exclusive cross-process lock for one state file (re-entrant per thread).
+
+    Lock order: API profiles, then env. Never take the profiles lock while holding the env lock.
+    """
+    lock_path = path.with_suffix(path.suffix + ".lock")
+    held = _HELD_LOCKS.__dict__.setdefault("paths", set())
+    if lock_path in held:
+        yield
+        return
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    if lock_path.is_symlink():
+        raise OSError(f"Refusing to use symlinked lock file: {lock_path}")
+    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        if hs.IS_WINDOWS:
+            import msvcrt
+            while True:
+                try:
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError:
+                    time.sleep(0.05)
+        else:
+            import fcntl
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        held.add(lock_path)
+        try:
+            yield
+        finally:
+            held.discard(lock_path)
+            if hs.IS_WINDOWS:
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+    finally:
+        os.close(fd)
 
 
 _LLAMA_DEFAULTS = {
@@ -733,24 +780,26 @@ def save_custom_stack(stack: dict, path: Optional[Path] = None) -> dict:
     """Create or replace one custom stack (matched by id). Stock stacks are rejected."""
     target = Path(path or CUSTOM_STACKS_FILE)
     spec = _clean_custom_stack(stack)
-    entries = _read_custom_stack_entries(target)
-    for idx, item in enumerate(entries):
-        if isinstance(item, dict) and item.get("id") == spec["id"]:
-            entries[idx] = spec
-            break
-    else:
-        entries.append(spec)
-    _write_custom_stack_entries(entries, target)
+    with _file_lock(target):
+        entries = _read_custom_stack_entries(target)
+        for idx, item in enumerate(entries):
+            if isinstance(item, dict) and item.get("id") == spec["id"]:
+                entries[idx] = spec
+                break
+        else:
+            entries.append(spec)
+        _write_custom_stack_entries(entries, target)
     return spec
 
 
 def delete_custom_stack(stack_id: str, path: Optional[Path] = None) -> bool:
     target = Path(path or CUSTOM_STACKS_FILE)
-    entries = _read_custom_stack_entries(target)
-    kept = [e for e in entries if not (isinstance(e, dict) and e.get("id") == stack_id)]
-    if len(kept) == len(entries):
-        return False
-    _write_custom_stack_entries(kept, target)
+    with _file_lock(target):
+        entries = _read_custom_stack_entries(target)
+        kept = [e for e in entries if not (isinstance(e, dict) and e.get("id") == stack_id)]
+        if len(kept) == len(entries):
+            return False
+        _write_custom_stack_entries(kept, target)
     return True
 
 
@@ -1006,15 +1055,31 @@ def _default_profile_name(base_url: str, model: str) -> str:
     return host or "Saved API"
 
 
-def _slugify_profile_id(name: str, existing_ids: set[str]) -> str:
-    slug = re.sub(r"[^a-z0-9]+", "-", (name or "").lower()).strip("-")
-    base = slug or "api-agent"
-    candidate = base
-    suffix = 2
-    while candidate in existing_ids:
-        candidate = f"{base}-{suffix}"
-        suffix += 1
-    return candidate
+def _new_profile_id(name: str, used_ids: set[str]) -> str:
+    """Return a fresh ID that never matches a live or retired one."""
+    base = re.sub(r"[^a-z0-9]+", "-", (name or "").lower()).strip("-") or "api-agent"
+    used = {i.casefold() for i in used_ids}
+    while True:
+        candidate = f"{base}-{secrets.token_hex(4)}"
+        if candidate not in used:
+            return candidate
+
+
+def _retired_profile_ids(profiles: list[dict]) -> set[str]:
+    """IDs retired on disk, plus any saved there that `profiles` is about to drop."""
+    try:
+        raw = json.loads(API_PROFILES_FILE.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, ValueError):
+        return set()
+    if not isinstance(raw, dict):
+        return set()
+    retired, saved = raw.get("retired_ids"), raw.get("profiles")
+    ids = {str(i).strip() for i in retired} if isinstance(retired, list) else set()
+    if isinstance(saved, list):
+        live = {p["id"] for p in profiles}
+        ids |= {str(e.get("id") or "").strip() for e in saved if isinstance(e, dict)} - live
+    ids.discard("")
+    return ids
 
 
 def _is_valid_api_profile(item: object) -> bool:
@@ -1031,6 +1096,11 @@ def _is_valid_api_profile(item: object) -> bool:
 
 def _sync_env_with_active_profile(store: dict) -> None:
     """Keep legacy cloud-coder.env in sync with the active saved API profile."""
+    with _file_lock(ENV_FILE):
+        _write_env_for_active_profile(store)
+
+
+def _write_env_for_active_profile(store: dict) -> None:
     cfg = load_env_vars()
     profiles = store.get("profiles") or []
     active_id = str(store.get("active_id") or "")
@@ -1050,6 +1120,11 @@ def _sync_env_with_active_profile(store: dict) -> None:
 
 def save_api_profiles(store: dict, sync_env: bool = True) -> None:
     """Persist saved API profiles privately outside the repo (0600 on POSIX)."""
+    with _file_lock(API_PROFILES_FILE):
+        _write_api_profiles(store, sync_env)
+
+
+def _write_api_profiles(store: dict, sync_env: bool) -> None:
     API_PROFILES_FILE.parent.mkdir(parents=True, exist_ok=True)
     profiles = [
         {
@@ -1071,6 +1146,9 @@ def save_api_profiles(store: dict, sync_env: bool = True) -> None:
         "active_id": active_id,
         "profiles": profiles,
     }
+    retired = _retired_profile_ids(profiles)
+    if retired:
+        payload["retired_ids"] = sorted(retired)
     _backup_dropped_profiles()
     content = json.dumps(payload, indent=2) + "\n"
     fd, tmp_name = tempfile.mkstemp(prefix=".api-profiles.json.", dir=str(API_PROFILES_FILE.parent))
@@ -1113,13 +1191,26 @@ def load_api_profiles() -> dict:
     If no profiles file exists yet and legacy cloud-coder.env has a configured API,
     automatically migrates it as the first saved profile.
     """
+    store = _read_api_profiles(repair=False)
+    if store is None:
+        with _file_lock(API_PROFILES_FILE):
+            store = _read_api_profiles(repair=True)
+    return store
+
+
+def _read_api_profiles(repair: bool) -> Optional[dict]:
+    """Read the store; return None if it needs a write and `repair` is False."""
     if API_PROFILES_FILE.is_file():
         try:
             raw = json.loads(API_PROFILES_FILE.read_text(encoding="utf-8", errors="replace"))
             if not isinstance(raw, dict) or not isinstance(raw.get("profiles"), list):
+                if not repair:
+                    return None
                 hw.quarantine_corrupt(API_PROFILES_FILE)
                 raw = {}
         except json.JSONDecodeError:
+            if not repair:
+                return None
             hw.quarantine_corrupt(API_PROFILES_FILE)
             raw = {}
         except OSError:
@@ -1159,10 +1250,12 @@ def load_api_profiles() -> dict:
     # Seamless one-time migration from legacy single-API cloud-coder.env
     cfg = load_env_vars()
     if api_is_configured(cfg):
+        if not repair:
+            return None
         base_url = cfg["CLOUD_CODER_BASE_URL"].strip().rstrip("/")
         model = cfg["CLOUD_CODER_MODEL"].strip()
         name = _default_profile_name(base_url, model)
-        pid = _slugify_profile_id(name, set())
+        pid = _new_profile_id(name, set())
         migrated = {
             "version": 1,
             "active_id": pid,
@@ -1224,6 +1317,18 @@ def upsert_api_profile(
     profile_id: str = "",
     make_active: bool = True,
 ) -> dict:
+    with _file_lock(API_PROFILES_FILE):
+        return _upsert_api_profile_locked(name, base_url, api_key, model, profile_id, make_active)
+
+
+def _upsert_api_profile_locked(
+    name: str,
+    base_url: str,
+    api_key: str,
+    model: str,
+    profile_id: str,
+    make_active: bool,
+) -> dict:
     store = load_api_profiles()
     profiles = list(store["profiles"])
     clean_url = base_url.strip().rstrip("/")
@@ -1254,8 +1359,8 @@ def upsert_api_profile(
         }
         profiles[existing_idx] = entry
     else:
-        existing_ids = {p["id"] for p in profiles}
-        new_id = _slugify_profile_id(clean_name, existing_ids)
+        used_ids = {p["id"] for p in profiles} | _retired_profile_ids(profiles)
+        new_id = _new_profile_id(clean_name, used_ids)
         entry = {
             "id": new_id,
             "name": clean_name,
@@ -1273,24 +1378,32 @@ def upsert_api_profile(
 
 
 def set_active_api_profile(profile_id: str) -> Optional[dict]:
-    store = load_api_profiles()
-    target = next((p for p in store["profiles"] if p["id"] == profile_id), None)
-    if target is None:
-        return None
-    store["active_id"] = target["id"]
-    save_api_profiles(store, sync_env=True)
+    with _file_lock(API_PROFILES_FILE):
+        store = load_api_profiles()
+        target = next((p for p in store["profiles"] if p["id"] == profile_id), None)
+        if target is None:
+            return None
+        store["active_id"] = target["id"]
+        save_api_profiles(store, sync_env=True)
     return target
 
 
 def delete_api_profile(profile_id: str) -> bool:
-    store = load_api_profiles()
-    before = len(store["profiles"])
-    store["profiles"] = [p for p in store["profiles"] if p["id"] != profile_id]
-    if len(store["profiles"]) == before:
-        return False
-    if store.get("active_id") == profile_id:
-        store["active_id"] = store["profiles"][0]["id"] if store["profiles"] else ""
-    save_api_profiles(store, sync_env=True)
+    with _file_lock(API_PROFILES_FILE):
+        store = load_api_profiles()
+        before = len(store["profiles"])
+        store["profiles"] = [p for p in store["profiles"] if p["id"] != profile_id]
+        if len(store["profiles"]) == before:
+            return False
+        if store.get("active_id") == profile_id:
+            store["active_id"] = store["profiles"][0]["id"] if store["profiles"] else ""
+        save_api_profiles(store, sync_env=True)
+    route = f"api:{profile_id}".casefold()
+    orphaned = [s["id"] for s in load_custom_stacks()
+                if any(r.casefold() == route for r in s.get("agent_models", {}).values())]
+    if orphaned:
+        hs.notice(f"WARNING: Custom stack(s) {', '.join(orphaned)} still route agents to the deleted "
+                  "profile. Edit each stack to reassign them.")
     return True
 
 
@@ -1328,8 +1441,8 @@ def _signal_handler(signum, _frame) -> None:
     for name in ("SIGINT", "SIGTERM", "SIGHUP"):
         if hasattr(signal, name):
             signal.signal(getattr(signal, name), signal.SIG_IGN)
-    cleanup_runtime()
     cleanup_server()
+    cleanup_runtime()
     sys.exit(128 + signum)
 
 
@@ -1796,10 +1909,10 @@ def run_local_api_server(
                     hs.option(n, mid)
                 choice = _read_prompt(f"Model [{ids.index(default) + 1}]: ").strip()
                 if choice:
-                    if not choice.isdecimal() or not 1 <= int(choice) <= len(ids):
+                    if (idx := _parse_menu_choice(choice, 1, len(ids))) is None:
                         print("Invalid model choice.", file=sys.stderr)
                         return 1
-                    model_id = ids[int(choice) - 1]
+                    model_id = ids[idx - 1]
             if host == "127.0.0.1":
                 hs.option(1, "Localhost only (127.0.0.1)")
                 hs.option(2, "LAN / VMs (0.0.0.0)")
@@ -1807,7 +1920,7 @@ def run_local_api_server(
                 host = {"1": "127.0.0.1", "2": "0.0.0.0"}.get(choice, "")
             if port == 8080:
                 value = _read_prompt("Port [8080]: ").strip() or "8080"
-                port = int(value) if value.isdecimal() else 0
+                port = _parse_menu_choice(value, 1, 65535) or 0
             if not api_key:
                 api_key = getpass.getpass("Optional API key (Enter for none): ")
 
@@ -1855,10 +1968,13 @@ def run_local_api_server(
         for line in lines:
             print(f"| {line:<{width}} |")
         print(border, flush=True)
-        while _SERVER_PROC.poll() is None:
+        while True:
+            proc = _SERVER_PROC
+            if proc is None or proc.poll() is not None:
+                break
             if stop.wait(0.5):
                 return 0
-        return _SERVER_PROC.returncode
+        return 0 if proc is None else proc.returncode
     except KeyboardInterrupt:
         return 0
     except SystemExit as exc:
@@ -2411,19 +2527,35 @@ def lint_markdown(path: Path, text: str, workspace: Optional[Path] = None) -> li
     triples = [(r.get("action"), r.get("resource"), r.get("effect")) for r in block["rules"]]
     if not triples or triples[0] != ("*", "*", "deny") or ("*", "*", "allow") in triples:
         warnings.append("Permissions do not start from a '*' deny rule.")
-    if ("subagent", "*", "allow") in triples:
-        warnings.append("subagent is allowed for every agent (resource '*').")
+    if any(a == "subagent" and e == "allow" and _is_broad_wildcard(r) for a, r, e in triples):
+        warnings.append("subagent is allowed with a broad wildcard resource.")
     if ("read", "*", "allow") in triples:
         after = triples[triples.index(("read", "*", "allow")) :]
         if any(("read", res, "deny") not in after for res in ("*.env", "*.env.*")):
             warnings.append("read is allowed without *.env / *.env.* deny rules.")
-    for tool in ("shell", "edit", "webfetch", "websearch"):
-        if (tool, "*", "allow") in triples:
-            warnings.append(f"{tool} is allowed for every resource (resource '*').")
     for act, res, eff in triples:
-        if eff == "allow" and isinstance(act, str) and act.endswith("_*") and res == "*":
-            warnings.append(f"MCP wildcard '{act}' is allowed for every resource (resource '*').")
+        if eff != "allow":
+            continue
+        if act in ("shell", "edit", "webfetch", "websearch") and _is_broad_wildcard(res):
+            warnings.append(f"{act} is allowed with a broad wildcard resource ('{res}').")
+        elif isinstance(act, str) and ("*" in act or "?" in act) and act != "*" and _is_broad_wildcard(res):
+            warnings.append(f"wildcard action '{act}' is allowed with a broad resource ('{res}').")
     return warnings
+
+
+def _is_broad_wildcard(resource: object) -> bool:
+    """True for unconstrained glob-like resources such as '*', '**', '?', '* *', '**/*'."""
+    if not isinstance(resource, str):
+        return False
+    val = resource.strip()
+    if not val or ("*" not in val and "?" not in val):
+        return False
+    if re.fullmatch(r"[\s/*?.]+", val):
+        return True
+    first = val.split()[0]
+    if re.fullmatch(r"[*?./]+", first) and ("*" in first or "?" in first):
+        return True
+    return False
 
 
 def _permission_blockers(path: Path) -> list[str]:
@@ -2439,14 +2571,15 @@ def _permission_blockers(path: Path) -> list[str]:
         problems.append("permissions must start with a '*' / '*' deny rule")
     if any(a == "*" and e == "allow" for a, _, e in triples):
         problems.append("action '*' is allowed")
-    if ("subagent", "*", "allow") in triples:
-        problems.append("every subagent is allowed")
-    for tool in ("shell", "edit", "webfetch", "websearch"):
-        if (tool, "*", "allow") in triples:
-            problems.append(f"unconstrained '{tool}' wildcard ('*') is allowed")
     for act, res, eff in triples:
-        if eff == "allow" and isinstance(act, str) and act.endswith("_*") and res == "*":
-            problems.append(f"unconstrained MCP wildcard '{act}' ('*') is allowed")
+        if eff != "allow":
+            continue
+        if act == "subagent" and _is_broad_wildcard(res):
+            problems.append(f"broad subagent grant ('{res}') is allowed")
+        elif act in ("shell", "edit", "webfetch", "websearch") and _is_broad_wildcard(res):
+            problems.append(f"unconstrained '{act}' wildcard ('{res}') is allowed")
+        elif isinstance(act, str) and ("*" in act or "?" in act) and _is_broad_wildcard(res):
+            problems.append(f"unconstrained wildcard action '{act}' ('{res}') is allowed")
     if any(re.match(r"^(permission|tools):", line) for line in lines):
         problems.append("use only the 'permissions:' list")
     for tool in ("read", "grep", "glob"):
@@ -2520,10 +2653,24 @@ def prepare_runtime_config_dir(workspace: Path) -> Path:
     rdir = Path(tempfile.mkdtemp(prefix="harness-config."))
     _RUNTIME_CONFIG_DIR = rdir
 
+    workspace_real = workspace.resolve()
+
+    def escapes(path: Path) -> bool:
+        if not path.is_symlink():
+            return False
+        real = Path(os.path.realpath(path))
+        if real.exists() and real.is_relative_to(workspace_real):
+            return False
+        hs.notice(f"WARNING: Skipping dangling or outside-workspace symlink: {_strip_control(str(path))}")
+        return True
+
+    def ignore(directory: str, names: list[str]) -> list[str]:
+        return [name for name in names if escapes(Path(directory) / name)]
+
     src_agents = workspace / ".opencode" / "agents"
     dst_agents = rdir / "agents"
-    if src_agents.is_dir():
-        shutil.copytree(src_agents, dst_agents)
+    if src_agents.is_dir() and not escapes(src_agents):
+        shutil.copytree(src_agents, dst_agents, ignore=ignore)
         for agent_file in ("prompter.md", "session-trace.md"):
             agent_copy = dst_agents / agent_file
             if agent_copy.is_file():
@@ -2532,8 +2679,8 @@ def prepare_runtime_config_dir(workspace: Path) -> Path:
     for subdir in ("themes", "plugins", "skills"):
         src_dir = workspace / ".opencode" / subdir
         dst_dir = rdir / subdir
-        if src_dir.is_dir():
-            shutil.copytree(src_dir, dst_dir)
+        if src_dir.is_dir() and not escapes(src_dir):
+            shutil.copytree(src_dir, dst_dir, ignore=ignore)
 
     for skill_rel in ("session-trace-review/SKILL.md", "prompt-drafting/SKILL.md"):
         skill_copy = rdir / "skills" / skill_rel
@@ -2556,20 +2703,15 @@ def prepare_runtime_config_dir(workspace: Path) -> Path:
 
 
 def _profile_index(profiles: list[dict]) -> dict[str, dict]:
-    # An exact ID takes precedence over another profile's display name.
-    return {p[field].casefold(): p for field in ("name", "id") for p in profiles}
+    # Stored routes bind to the immutable ID only, never to a display name.
+    return {p["id"].casefold(): p for p in profiles}
 
 
 def _stack_profiles(spec: dict) -> dict[str, dict]:
-    saved = get_saved_api_profiles() if spec["api_agents"] else []
-    profiles = _profile_index(saved)
+    profiles = _profile_index(get_saved_api_profiles() if spec["api_agents"] else [])
     resolved = {}
     for agent in spec["api_agents"]:
         query = spec["agent_models"][agent][4:]
-        folded = query.casefold()
-        if (not any(p["id"].casefold() == folded for p in saved)
-                and sum(p["name"].casefold() == folded for p in saved) > 1):
-            raise StackError(f"Agent '{agent}': API profile '{query}' is ambiguous. Edit the stack and pick one.")
         profile = profiles.get(query.casefold())
         if not profile:
             raise StackError(f"Agent '{agent}' needs missing API profile '{query}'. Edit the stack or restore the profile.")
@@ -2767,6 +2909,7 @@ def _set_terminal_title(title: str) -> None:
 
 _TRUST_FILES = ("opencode.json", "opencode.jsonc", ".mcp.json", "AGENTS.md", "CLAUDE.md")
 _TRUST_TREES = (".opencode", ".claude/skills", ".agents/skills")
+_TRUST_MAX_HASH_BYTES = 2 * 1024 * 1024
 
 
 def _project_trust_surfaces(target_dir: Path) -> list[Path]:
@@ -2777,11 +2920,25 @@ def _project_trust_surfaces(target_dir: Path) -> list[Path]:
     for base in (target, *target.parents):
         if base in (home, WORKSPACE.resolve(), Path(base.anchor)):
             break
+        base_real = base.resolve()
+        start = len(found)
         found.extend(base / n for n in _TRUST_FILES if os.path.lexists(base / n))
         for tree in _TRUST_TREES:
+            top = base / tree
+            escaping = not Path(os.path.realpath(top)).is_relative_to(base_real)
+            # A linked parent (.claude, .agents) must be listed so retargeting it re-prompts.
+            if escaping and top.parent != base and top.parent.is_symlink():
+                found.append(top.parent)
+            if escaping and top.is_symlink():
+                found.append(top)
+                continue
             seen: set[str] = set()
-            for root, dirs, files in os.walk(base / tree, followlinks=True):
+            for root, dirs, files in os.walk(top, followlinks=True):
                 real = os.path.realpath(root)
+                if not Path(real).is_relative_to(base_real):
+                    found.append(Path(root))
+                    dirs[:] = []
+                    continue
                 if real in seen:
                     dirs[:] = []
                     continue
@@ -2790,6 +2947,12 @@ def _project_trust_surfaces(target_dir: Path) -> list[Path]:
                 found.extend(Path(root) / f for f in sorted(files))
                 if len(found) > 2000:
                     raise StackError(f"Too many project config files under {base / tree} to review; not launching.")
+        # Links are hashed as links, so also list their in-project targets to catch content edits.
+        for path in found[start:]:
+            if path.is_symlink():
+                real = Path(os.path.realpath(path))
+                if real.is_file() and real.is_relative_to(base_real) and real not in found:
+                    found.append(real)
         if (base / ".git").exists():
             break
     return found
@@ -2800,14 +2963,24 @@ def _fingerprint(files: list[Path]) -> str:
     for path in files:
         digest.update(os.fsencode(path) + b"\0")
         try:
-            if path.is_file():
-                content = hashlib.sha256()
+            st = os.lstat(path)
+            content = hashlib.sha256()
+            if stat.S_ISLNK(st.st_mode):
+                content.update(b"symlink:" + os.fsencode(os.readlink(path)))
+            elif stat.S_ISREG(st.st_mode):
+                content.update(b"file:" + str(st.st_size).encode())
                 with path.open("rb") as fh:
-                    for chunk in iter(lambda: fh.read(65536), b""):
-                        content.update(chunk)
-                digest.update(content.digest())
+                    if st.st_size <= _TRUST_MAX_HASH_BYTES:
+                        content.update(fh.read(_TRUST_MAX_HASH_BYTES))
+                    else:
+                        half = _TRUST_MAX_HASH_BYTES // 2
+                        content.update(fh.read(half))
+                        fh.seek(-half, os.SEEK_END)
+                        content.update(fh.read(half))
+                        content.update(f":{st.st_size}:{st.st_mtime_ns}".encode())
             else:
-                digest.update(os.fsencode(os.readlink(path)))
+                content.update(b"special:" + str(st.st_mode).encode())
+            digest.update(content.digest())
         except OSError:
             digest.update(b"unreadable")
     return digest.hexdigest()
@@ -2846,12 +3019,23 @@ def confirm_project_trust(target_dir: Path) -> bool:
 
     hs.notice(f"WARNING: {clean(key)} supplies configuration that OpenCode may execute or obey"
               + (" (changed since you trusted it):" if key in trusted else ":"))
-    for path in files[:40]:
-        print(f"  - {clean(path)}")
+    bases = (target_dir.resolve(), *target_dir.resolve().parents)
+
+    def outside(path: Path) -> str:
+        base = next(b for b in bases if path.is_relative_to(b))
+        real = Path(os.path.realpath(path))
+        return "" if real.is_relative_to(base.resolve()) else str(real)
+
+    listed = sorted(((path, outside(path)) for path in files), key=lambda item: not item[1])
+    for path, escape in listed[:40]:
+        note = f" (symlink -> {clean(escape)} [outside project])" if escape else ""
+        print(f"  - {clean(path)}{note}")
     if len(files) > 40:
         print(f"  ... and {len(files) - 40} more file(s)")
     for path in files:
-        if path.name in ("opencode.json", "opencode.jsonc", ".mcp.json"):
+        # is_file() and the size cap keep a link to a device, FIFO or huge file from stalling the prompt.
+        if (path.name in ("opencode.json", "opencode.jsonc", ".mcp.json") and path.is_file()
+                and path.stat().st_size <= _TRUST_MAX_HASH_BYTES):
             for line in _mcp_commands(path):
                 print(f"  - {clean(line)}")
     if not sys.stdin.isatty() or not _confirm("Trust this project and launch? [y/N]: "):
@@ -3096,8 +3280,8 @@ def configure_api_wizard(existing_profile: Optional[dict] = None) -> Optional[di
     reused_key = existing_profile["api_key"] if is_edit else ""
     if not raw_url:
         new_url = current_url
-    elif not is_edit and raw_url.isdigit() and 1 <= int(raw_url) <= len(unique_endpoints):
-        new_url, reused_key = unique_endpoints[int(raw_url) - 1]
+    elif not is_edit and (idx := _parse_menu_choice(raw_url, 1, len(unique_endpoints))) is not None:
+        new_url, reused_key = unique_endpoints[idx - 1]
         print(f"  Reusing endpoint: {new_url}")
     else:
         new_url = raw_url
@@ -3148,24 +3332,17 @@ def configure_api_wizard(existing_profile: Optional[dict] = None) -> Optional[di
 
     chosen = _read_prompt(model_prompt).strip()
     selected_models: list[str] = []
-    if not is_edit and available_models and re.fullmatch(r"\d{1,9}(?:\s*,\s*\d{1,9})*", chosen):
-        for tok in chosen.split(","):
-            idx = int(tok.strip())
-            if not (1 <= idx <= len(available_models)):
-                print(f"Invalid model number: {idx}. Cancelled.")
+    tokens = [tok.strip() for tok in chosen.split(",")] if not is_edit else [chosen]
+    if available_models and all(tok.isdigit() for tok in tokens):
+        for tok in tokens:
+            idx = _parse_menu_choice(tok, 1, len(available_models))
+            if idx is None:
+                hs.notice("WARNING: Invalid model number. Cancelled.")
                 hs.pause_enter()
                 return None
             mid = available_models[idx - 1]
             if mid not in selected_models:
                 selected_models.append(mid)
-    elif chosen.isdigit() and available_models:
-        idx = int(chosen)
-        if 1 <= idx <= len(available_models):
-            selected_models = [available_models[idx - 1]]
-        else:
-            hs.notice("WARNING: Invalid model number. Cancelled.")
-            hs.pause_enter()
-            return None
     else:
         single = chosen or current_model
         if single:
@@ -3471,11 +3648,11 @@ def _pick_saved_api_profile(action_label: str) -> Optional[dict]:
     for idx, p in enumerate(profiles, start=1):
         hs.option(idx, f"{p['model']} ({_format_endpoint_host(p['base_url'])})")
     raw = _read_prompt(f"Select API agent to {action_label} [1-{len(profiles)}]: ").strip()
-    if not raw.isdigit() or not (1 <= int(raw) <= len(profiles)):
+    if (idx := _parse_menu_choice(raw, 1, len(profiles))) is None:
         hs.notice("WARNING: Invalid selection.")
         hs.pause_enter()
         return None
-    return profiles[int(raw) - 1]
+    return profiles[idx - 1]
 
 
 def manage_api_profiles_menu() -> None:
@@ -3559,10 +3736,10 @@ def _change_default_local_model() -> None:
         tag = "" if hs.model_supports_tools(m, models_dir) else " [NO TOOLS]"
         hs.option(idx, f"{m['id']} — {m['label']}{tag}")
     choice = _read_prompt(f"Select default local model [1-{len(installed)}]: ").strip()
-    if not choice.isdigit() or not (1 <= int(choice) <= len(installed)):
+    if (idx := _parse_menu_choice(choice, 1, len(installed))) is None:
         hs.notice("WARNING: Invalid selection. No change made.")
         return
-    selected = installed[int(choice) - 1]
+    selected = installed[idx - 1]
     cfg["LOCAL_MODEL_ID"] = selected["id"]
     save_env_vars(cfg)
     print(f"Default local model updated to: {selected['id']} ({selected['label']})")
@@ -3670,8 +3847,11 @@ def _builder_pick(title: str, options: list[str]) -> Optional[int]:
         hs.option(i, _strip_control(label))
     hs.option(len(options) + 1, "Back")
     raw = _read_prompt("Choose: ").strip()
-    if raw.isdecimal() and 1 <= int(raw) <= len(options):
-        return int(raw) - 1
+    idx = _parse_menu_choice(raw, 1, len(options) + 1)
+    if idx is None and raw:
+        _invalid_option()
+    elif idx is not None and idx <= len(options):
+        return idx - 1
     return None
 
 
@@ -3801,8 +3981,8 @@ def select_agent_stack_menu() -> str:
     hs.option(len(order) + 1, STACK_BUILDER_LABEL)
     hs.option(len(order) + 2, "Back")
     choice = _read_prompt(f"Choose [1-{len(order) + 2}]: ").strip()
-    if choice.isdigit():
-        n = int(choice)
+    n = _parse_menu_choice(choice, 1, len(order) + 2)
+    if n is not None:
         if 1 <= n <= len(order):
             chosen = order[n - 1]
             cfg["AGENT_STACK"] = chosen
@@ -3822,6 +4002,7 @@ def select_agent_stack_menu() -> str:
 def _run_git(repo_dir: Path, *args: str) -> subprocess.CompletedProcess:
     return subprocess.run(
         ["git", "-C", str(repo_dir), *args],
+        env=hs.augmented_env(hw.child_env()),
         capture_output=True,
         text=True,
         check=False,
@@ -3878,8 +4059,13 @@ def check_for_updates(workspace: Optional[Path] = None, force: bool = False, tim
     if not force and not is_update_check_enabled():
         return _update_status("disabled")
     repo = workspace or WORKSPACE
-    env = dict(os.environ, GIT_TERMINAL_PROMPT="0", GIT_ASKPASS="", GCM_INTERACTIVE="Never",
-               GIT_SSH_COMMAND="ssh -o BatchMode=yes", GIT_NO_LAZY_FETCH="1")
+    env = hs.augmented_env(hw.child_env({
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_ASKPASS": "",
+        "GCM_INTERACTIVE": "Never",
+        "GIT_SSH_COMMAND": "ssh -o BatchMode=yes",
+        "GIT_NO_LAZY_FETCH": "1",
+    }))
 
     def git(*args: str) -> subprocess.CompletedProcess:
         return subprocess.run(
@@ -4066,6 +4252,18 @@ def update_harness(workspace: Optional[Path] = None, auto_confirm: bool = False)
         hs.notice(f"\nWARNING: {msg}")
         return (False, msg)
 
+    upstream_sha = _run_git(repo_dir, "rev-parse", upstream).stdout.strip()
+    pin_commit = os.environ.get("HARNESS_UPDATE_PIN_COMMIT", "").strip().lower()
+    if pin_commit and not (upstream_sha.lower() == pin_commit or upstream_sha.lower().startswith(pin_commit)):
+        msg = f"Refusing update: {upstream} is at {upstream_sha[:12]}, expected pinned commit {pin_commit}."
+        hs.notice(f"ERROR: {msg}")
+        return (False, msg)
+    sig_res = _run_git(repo_dir, "verify-commit", upstream)
+    if sig_res.returncode == 0:
+        print(f"Commit signature: verified ({upstream_sha[:12]})")
+    else:
+        print(f"Commit signature: unsigned or unverified ({upstream_sha[:12]})")
+
     if not auto_confirm:
         mode_note = (
             f" (will merge into '{branch}' and preserve your {ahead} local commit(s))"
@@ -4181,49 +4379,38 @@ def wipe_session_traces(
                 dir_str = str(directory.resolve())
                 if "session_v2" not in tables:
                     return (True, "No session table found (nothing to wipe).")
-                rows = conn.execute(
-                    "SELECT id FROM session_v2 WHERE directory = ? OR directory = ?",
-                    (dir_str, str(directory)),
-                ).fetchall()
-                seed_ids = {str(r[0]) for r in rows}
-                # Include child/descendant subagent sessions
-                all_ids = set(seed_ids)
-                frontier = list(seed_ids)
-                while frontier:
-                    placeholders = ",".join("?" for _ in frontier)
-                    child_rows = conn.execute(
-                        f"SELECT id FROM session_v2 WHERE parent_id IN ({placeholders})",
-                        frontier,
-                    ).fetchall()
-                    next_frontier = []
-                    for cr in child_rows:
-                        cid = str(cr[0])
-                        if cid not in all_ids:
-                            all_ids.add(cid)
-                            next_frontier.append(cid)
-                    frontier = next_frontier
-
-                if not all_ids:
-                    return (True, f"No session traces found for {dir_str}.")
-
-                id_list = list(all_ids)
-                placeholders = ",".join("?" for _ in id_list)
                 with conn:
-                    if "session_part" in tables:
-                        conn.execute(f"DELETE FROM session_part WHERE session_id IN ({placeholders})", id_list)
-                    if "session_message" in tables:
+                    conn.execute("BEGIN IMMEDIATE")
+                    conn.execute("CREATE TEMP TABLE _wipe_ids (id TEXT PRIMARY KEY NOT NULL)")
+                    cur = conn.execute(
+                        "INSERT INTO _wipe_ids SELECT id FROM session_v2 WHERE directory = ? OR directory = ?",
+                        (dir_str, str(directory)),
+                    )
+                    deleted_sessions = cur.rowcount
+                    if not deleted_sessions:
+                        conn.execute("DROP TABLE temp._wipe_ids")
+                        return (True, f"No session traces found for {dir_str}.")
+
+                    # Each nonempty pass adds at least one new session, even with cyclic parents.
+                    total = conn.execute("SELECT COUNT(*) FROM session_v2").fetchone()[0]
+                    for _ in range(total - deleted_sessions + 1):
                         cur = conn.execute(
-                            f"DELETE FROM session_message WHERE session_id IN ({placeholders})", id_list
+                            "INSERT OR IGNORE INTO _wipe_ids SELECT id FROM session_v2 "
+                            "WHERE parent_id IN (SELECT id FROM _wipe_ids)"
                         )
-                        deleted_messages = cur.rowcount if cur.rowcount >= 0 else 0
-                    if "session_asset" in tables:
-                        conn.execute(f"DELETE FROM session_asset WHERE session_id IN ({placeholders})", id_list)
-                    if "session_inbox" in tables:
-                        conn.execute(f"DELETE FROM session_inbox WHERE session_id IN ({placeholders})", id_list)
-                    if "artifact" in tables:
-                        conn.execute(f"DELETE FROM artifact WHERE session_id IN ({placeholders})", id_list)
-                    cur = conn.execute(f"DELETE FROM session_v2 WHERE id IN ({placeholders})", id_list)
-                    deleted_sessions = cur.rowcount if cur.rowcount >= 0 else len(id_list)
+                        if cur.rowcount == 0:
+                            break
+                        deleted_sessions += cur.rowcount
+                    else:
+                        raise sqlite3.OperationalError("Session traversal exceeded session count")
+
+                    for table in ("session_part", "session_message", "session_asset", "session_inbox", "artifact"):
+                        if table in tables:
+                            cur = conn.execute(f"DELETE FROM {table} WHERE session_id IN (SELECT id FROM _wipe_ids)")
+                            if table == "session_message":
+                                deleted_messages = cur.rowcount
+                    conn.execute("DELETE FROM session_v2 WHERE id IN (SELECT id FROM _wipe_ids)")
+                    conn.execute("DROP TABLE temp._wipe_ids")
             else:
                 with conn:
                     if "session_part" in tables:
@@ -4311,12 +4498,12 @@ def _wipe_session_traces_menu() -> None:
             raw = _read_prompt(f"Select project to wipe [1-{len(dirs)}] (blank to cancel): ").strip()
             if not raw:
                 continue
-            if not raw.isdigit() or not (1 <= int(raw) <= len(dirs)):
+            if (idx := _parse_menu_choice(raw, 1, len(dirs))) is None:
                 hs.notice("WARNING: Invalid selection.")
                 hs.pause_enter()
                 continue
-            target_dir = Path(dirs[int(raw) - 1][0])
-            cnt = dirs[int(raw) - 1][1]
+            target_dir = Path(dirs[idx - 1][0])
+            cnt = dirs[idx - 1][1]
             ans = _read_prompt(f"Delete all {cnt} session(s) for '{target_dir}'? [y/N]: ").strip().lower()
             if ans not in ("y", "yes"):
                 cancelled = True
@@ -4348,10 +4535,10 @@ def advanced_llama_menu() -> None:
         choice = _read_prompt("Select model (Enter to go back): ").strip()
         if not choice:
             return
-        if not choice.isdecimal() or not 1 <= int(choice) <= len(ids):
+        if (idx := _parse_menu_choice(choice, 1, len(ids))) is None:
             _invalid_option()
             continue
-        mid = ids[int(choice) - 1]
+        mid = ids[idx - 1]
         cfg = saved.get(mid, {})
         defaults = {
             "ctx_size": "model and hardware", "n_gpu_layers": "compute mode and hardware",
@@ -4377,8 +4564,8 @@ def advanced_llama_menu() -> None:
                     if _read_prompt("Reset all settings for this model? [y/N]: ").strip().lower() in ("y", "yes"):
                         clear_model_llama_override(mid)
                         cfg = {}
-                elif choice.isdecimal() and 1 <= int(choice) <= len(keys):
-                    key = keys[int(choice) - 1]
+                elif (idx := _parse_menu_choice(choice, 1, len(keys))) is not None:
+                    key = keys[idx - 1]
                     value = _read_prompt(f"{_LLAMA_FIELDS[key]} (auto to reset, Enter to keep): ").strip()
                     if value:
                         cfg = set_model_llama_override(mid, {**cfg, key: value})
@@ -4596,11 +4783,11 @@ def manage_custom_projects_menu() -> None:
             raw = _read_prompt(f"Select directory number to remove [1-{len(saved)}] (blank to cancel): ").strip()
             if not raw:
                 continue
-            if not raw.isdigit() or not (1 <= int(raw) <= len(saved)):
+            if (idx := _parse_menu_choice(raw, 1, len(saved))) is None:
                 hs.notice("WARNING: Invalid selection.")
                 hs.pause_enter()
                 continue
-            target = saved[int(raw) - 1]
+            target = saved[idx - 1]
             if remove_custom_project(target):
                 print(f"Removed from menu (files on disk untouched): {target}")
                 hs.pause_enter()
@@ -4626,10 +4813,10 @@ def project_menu_select_only() -> Optional[Path]:
         hs.option(custom_opt, "Add / remove custom directory...")
         hs.option(quit_opt, "Quit")
         choice = _read_prompt(f"Choose [1-{quit_opt}]: ").strip()
-        if not choice.isdigit():
+        n = _parse_menu_choice(choice, 1, quit_opt)
+        if n is None:
             _invalid_option()
             continue
-        n = int(choice)
         if 1 <= n <= count:
             return paths[n - 1]
         if n == custom_opt:
@@ -4705,10 +4892,10 @@ def harness_menu(target_dir: Path, local_model: dict) -> tuple[str, int]:
         hs.option(settings_opt, "Settings (stack, saved API agents, compute mode, folders)")
         hs.option(quit_opt, "Quit")
         choice = _read_prompt(f"Choose [1-{quit_opt}]: ").strip()
-        if not choice.isdigit():
+        n = _parse_menu_choice(choice, 1, quit_opt)
+        if n is None:
             _invalid_option()
             continue
-        n = int(choice)
         if n == 1:
             return ("exit", launch_local(target_dir, local_model))
         if profiles and 2 <= n < add_api_opt:
@@ -4746,9 +4933,11 @@ def _pick_local_model_for_hybrid(models_dir: Path) -> Optional[dict]:
         tag = "" if hs.model_supports_tools(m, models_dir) else " [NO TOOLS]"
         hs.option(idx, f"{m['label']} ({m['id']}){tag}")
     raw = _read_prompt(f"Choose [1-{len(installed)}] (blank to cancel): ").strip()
-    if not raw.isdigit() or not (1 <= int(raw) <= len(installed)):
+    if (idx := _parse_menu_choice(raw, 1, len(installed))) is None:
+        if raw:
+            _invalid_option()
         return None
-    return installed[int(raw) - 1]
+    return installed[idx - 1]
 
 
 def api_agent_menu(target_dir: Path, profile: dict) -> tuple[str, int]:
@@ -4920,16 +5109,12 @@ def _speed_test_single_model_flow(models_dir: Path) -> None:
     hs.option(len(installed) + 1, "Back")
 
     raw = _read_prompt(f"Choose model [1-{len(installed) + 1}]: ").strip()
-    if not raw.isdigit():
+    n = _parse_menu_choice(raw, 1, len(installed) + 1)
+    if n is None:
         hs.notice("WARNING: Invalid selection.")
         hs.pause_enter()
         return
-    n = int(raw)
     if n == len(installed) + 1:
-        return
-    if not (1 <= n <= len(installed)):
-        hs.notice("WARNING: Invalid selection.")
-        hs.pause_enter()
         return
 
     selected = installed[n - 1]
@@ -5226,10 +5411,10 @@ def model_menu(target_dir: Path, local_model_id: str = "") -> tuple[str, int]:
         choice = _read_prompt(f"Choose [1-{quit_opt}]: ").strip()
         if choice.lower() == "q":
             return ("exit", 0)
-        if not choice.isdigit():
+        n = _parse_menu_choice(choice, 1, quit_opt)
+        if n is None:
             _invalid_option()
             continue
-        n = int(choice)
         if 1 <= n <= local_count:
             selected, installed, _is_rec = items[n - 1]
             if not installed:
@@ -5335,10 +5520,10 @@ def project_menu(cli_local_model: str = "") -> int:
         hs.option(builder_opt, STACK_BUILDER_LABEL)
         hs.option(quit_opt, "Quit")
         choice = _read_prompt(f"Choose [1-{quit_opt}]: ").strip()
-        if not choice.isdigit():
+        n = _parse_menu_choice(choice, 1, quit_opt)
+        if n is None:
             _invalid_option()
             continue
-        n = int(choice)
         if 1 <= n <= count:
             target_dir = paths[n - 1]
         elif n == custom_opt:
@@ -5514,7 +5699,8 @@ def _main(argv: list[str]) -> int:
     assume_yes = False
     hs.configure_windows_console(WORKSPACE)
     cmd = ""
-    cli_target_dir = ""
+    cli_target_dir = None
+    blank_dir_flag = None
     cli_stack = ""
     cli_exec = ""
     cli_local_model = ""
@@ -5539,6 +5725,8 @@ def _main(argv: list[str]) -> int:
                 hs.notice(f"ERROR: {arg} requires a directory path.", file=sys.stderr)
                 return 1
             cli_target_dir = argv[i + 1]
+            if not cli_target_dir.strip():
+                blank_dir_flag = arg
             i += 2
         elif arg == "--stack":
             if i + 1 >= len(argv):
@@ -5693,9 +5881,14 @@ def _main(argv: list[str]) -> int:
         ok, _msg = update_harness(auto_confirm=assume_yes)
         return 0 if ok else 1
     if cmd == "wipe-traces":
-        target_proj = resolve_target_dir(cli_target_dir) if cli_target_dir else None
-        if cli_target_dir and target_proj is None:
+        if blank_dir_flag:
+            hs.notice(f"ERROR: {blank_dir_flag} requires a non-blank directory path.", file=sys.stderr)
             return 1
+        target_proj = None
+        if cli_target_dir is not None:
+            target_proj = resolve_target_dir(cli_target_dir)
+            if target_proj is None:
+                return 1
         if not assume_yes:
             scope = f"for '{target_proj}'" if target_proj is not None else "ALL projects"
             if not _confirm(f"Permanently wipe OpenCode session traces ({scope})? [y/N]: "):
@@ -5705,6 +5898,7 @@ def _main(argv: list[str]) -> int:
         print(msg if ok else f"ERROR: {msg}", file=sys.stdout if ok else sys.stderr)
         return 0 if ok else 1
 
+    cli_target_dir = cli_target_dir or ""
     if hs.IS_WINDOWS:
         hs.ensure_windows_shortcuts_auto(WORKSPACE)
 

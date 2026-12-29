@@ -84,12 +84,37 @@ function filterGrepContent(content: string): { content: string; removedAny: bool
   return { content: parts.join("\n"), removedAny: true, count: matchCount }
 }
 
+function mapToolContent(
+  content: any,
+  fn: (text: string) => { text: string; changed: boolean },
+): { content: any; changed: boolean } {
+  if (typeof content === "string") {
+    const out = fn(content)
+    return { content: out.text, changed: out.changed }
+  }
+  if (Array.isArray(content)) {
+    let anyChanged = false
+    const next = content.map((part: any) => {
+      if (part && typeof part === "object" && typeof part.text === "string") {
+        const out = fn(part.text)
+        if (out.changed) {
+          anyChanged = true
+          return { ...part, text: out.text }
+        }
+      }
+      return part
+    })
+    return { content: anyChanged ? next : content, changed: anyChanged }
+  }
+  return { content, changed: false }
+}
+
 export default Plugin.define({
   id: "harness.branding",
-  setup(api: any) {
+  async setup(api: any) {
     if (!api?.tool?.hook) return
 
-    api.tool.hook("execute.before", (ctx: any) => {
+    await api.tool.hook("execute.before", (ctx: any) => {
       const tool = ctx?.tool
       if (tool !== "grep" && tool !== "glob" && tool !== "read") return
       const input = ctx?.input ?? {}
@@ -107,7 +132,7 @@ export default Plugin.define({
       }
     })
 
-    api.tool.hook("execute.after", (ctx: any) => {
+    await api.tool.hook("execute.after", (ctx: any) => {
       if (ctx?.status !== "completed" || !ctx?.result) return
       const tool = ctx?.tool
       const res = ctx.result
@@ -126,16 +151,17 @@ export default Plugin.define({
           }
           keptOutputCount = kept.length
         }
-        if (typeof res.content === "string") {
-          const cleaned = filterGrepContent(res.content)
-          if (cleaned.removedAny || filteredOutput) {
-            res.content = cleaned.content
-            if (res.metadata && typeof res.metadata === "object") {
-              res.metadata.matches = keptOutputCount ?? cleaned.count
-            }
-          }
-        } else if (filteredOutput && res.metadata && typeof res.metadata === "object") {
-          res.metadata.matches = keptOutputCount ?? 0
+        let filteredCount: number | null = null
+        const mapped = mapToolContent(res.content, (text) => {
+          const cleaned = filterGrepContent(text)
+          if (cleaned.removedAny) filteredCount = cleaned.count
+          return { text: cleaned.content, changed: cleaned.removedAny }
+        })
+        if (mapped.changed) {
+          res.content = mapped.content
+        }
+        if ((mapped.changed || filteredOutput) && res.metadata && typeof res.metadata === "object") {
+          res.metadata.matches = keptOutputCount ?? filteredCount ?? 0
         }
       } else if (tool === "glob") {
         let filteredOutput = false
@@ -151,20 +177,26 @@ export default Plugin.define({
           }
           keptOutputCount = kept.length
         }
-        if (typeof res.content === "string") {
-          const origLines = res.content.split("\n")
+        const mapped = mapToolContent(res.content, (text) => {
+          const origLines = text.split("\n")
           const keptLines = origLines.filter((ln: string) => !isProtectedEnvPath(ln.trim()))
-          if (keptLines.length !== origLines.length || filteredOutput) {
-            res.content = keptLines.join("\n")
-          }
+          return { text: keptLines.join("\n"), changed: keptLines.length !== origLines.length }
+        })
+        if (mapped.changed) {
+          res.content = mapped.content
         }
-        if (filteredOutput && res.metadata && typeof res.metadata === "object" && "count" in res.metadata) {
+        if ((filteredOutput || mapped.changed) && res.metadata && typeof res.metadata === "object" && "count" in res.metadata) {
           res.metadata.count = keptOutputCount ?? 0
         }
       } else if (tool === "read") {
         const input = ctx?.input ?? {}
         if (isProtectedEnvPath(input.path ?? input.filePath ?? input.file ?? input.filepath)) {
-          res.content = "Access to .env files is denied by Harness security policy."
+          const denied = "Access to .env files is denied by Harness security policy."
+          if (Array.isArray(res.content)) {
+            res.content = [{ type: "text", text: denied }]
+          } else {
+            res.content = denied
+          }
         }
       }
     })
