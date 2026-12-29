@@ -19,6 +19,12 @@ def main():
     args = parser.parse_args()
     env = os.environ.copy()
     env.pop("CLOUD_CODER_API_KEY", None)
+    extra_bins = [str(Path.home() / ".local" / "bin")]
+    if os.name == "nt":
+        local_app = os.environ.get("LOCALAPPDATA")
+        if local_app:
+            extra_bins.insert(0, str(Path(local_app) / "Harness" / "bin"))
+    env["PATH"] = os.pathsep.join([*extra_bins, env.get("PATH", "")])
 
     def run(*command):
         subprocess.run(command, env=env, check=True)

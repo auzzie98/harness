@@ -105,12 +105,12 @@ Credentials are stored privately **outside the repo** in `~/.config/opencode/api
 | `harness local` | Launch 100% local mode (parallel slots, API disabled) |
 | `harness api [--api-profile <name>] [--api-model <id>]` | Launch hybrid mode (saved API agent for Developer + local team) |
 | `harness cloud [--api-profile <name>] [--api-model <id>]` | Launch 100% API mode (all agents on a saved API profile, no local server) |
-| `harness setup` | Run/re-run hardware test, environment installer, shortcuts, and model wizard |
+| `harness setup` | Run/re-run hardware test, standard tool installer (`OpenCode v2`, `llama.cpp`, `uv`/`uvx`, `pandoc`, `typst`), shortcuts, and model wizard |
 | `harness models` | Browse and download any of the 40 local models from Hugging Face |
 | `harness test` | Open **Tests & Benchmarks** menu (hardware test + speed test downloaded models) |
 | `harness bench` | Run hardware tester (`--local-model <id>` to speed-test a downloaded model) |
-| `harness doctor` | Print OS, Python, OpenCode, llama.cpp, llama-bench, uvx, hardware profile, and model status |
-| `harness settings` | Manage BYO-API credentials, compute mode (`auto`/`gpu`/`combined`/`cpu`), default local model, and folders |
+| `harness doctor` | Print OS, Python, OpenCode, llama.cpp, llama-bench, uv/uvx, pandoc, typst, hardware profile, and model status |
+| `harness settings` | Manage BYO-API credentials, compute mode (`auto`/`gpu`/`combined`/`cpu`), interface (`cli` / standalone Qt `frontend`), default local model, and folders |
 
 Common flags:
 - `--dir <path>` / `--project <path>`: launch directly in a target project directory

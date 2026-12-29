@@ -14,6 +14,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 import textwrap
@@ -1821,6 +1822,35 @@ def find_uvx() -> Optional[Path]:
     return None
 
 
+def _managed_bin_dir() -> Path:
+    if IS_WINDOWS:
+        local_app = os.environ.get("LOCALAPPDATA")
+        base = Path(local_app) if local_app else (Path.home() / "AppData" / "Local")
+        return base / "Harness" / "bin"
+    return Path.home() / ".local" / "bin"
+
+
+def _find_doc_tool(name: str) -> Optional[Path]:
+    exe = f"{name}.exe" if IS_WINDOWS else name
+    path_str = augmented_env().get("PATH", "")
+    found = shutil.which(name, path=path_str)
+    if found:
+        return Path(found)
+    for directory in (_managed_bin_dir(), Path.home() / ".local" / "bin"):
+        candidate = directory / exe
+        if _is_executable_file(candidate):
+            return candidate
+    return None
+
+
+def find_pandoc() -> Optional[Path]:
+    return _find_doc_tool("pandoc")
+
+
+def find_typst() -> Optional[Path]:
+    return _find_doc_tool("typst")
+
+
 def detect_threads() -> int:
     env_threads = os.environ.get("LLAMA_THREADS", "").strip()
     if env_threads.isdigit() and int(env_threads) > 0:
@@ -2012,14 +2042,124 @@ def install_uv() -> bool:
     if IS_WINDOWS:
         ok = _run_install_cmd(
             ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", "irm https://astral.sh/uv/install.ps1 | iex"],
-            "uv / uvx (optional MCP web tools)",
+            "uv / uvx (MCP web tools, python-docx & desktop GUI)",
         )
         return ok and find_uvx() is not None
     if not shutil.which("curl"):
         notice("ERROR: 'curl' is required to install uv. Install curl and retry.", file=sys.stderr)
         return False
-    ok = _run_install_cmd(["sh", "-c", "curl -LsSf https://astral.sh/uv/install.sh | sh"], "uv / uvx (optional MCP web tools)")
+    ok = _run_install_cmd(["sh", "-c", "curl -LsSf https://astral.sh/uv/install.sh | sh"], "uv / uvx (MCP web tools, python-docx & desktop GUI)")
     return ok and find_uvx() is not None
+
+
+def _install_github_release_binary(
+    repo: str,
+    binary_name: str,
+    asset_matcher: Callable[[str], bool],
+    label: str,
+) -> bool:
+    """Download a prebuilt binary archive from GitHub Releases into the managed bin dir."""
+    exe_name = f"{binary_name}.exe" if IS_WINDOWS else binary_name
+    api_url = f"https://api.github.com/repos/{repo}/releases/latest"
+    print(f"\nInstalling {label}...")
+    try:
+        req = urllib.request.Request(api_url, headers={"User-Agent": USER_AGENT, "Accept": "application/vnd.github+json"})
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            release = json.loads(resp.read().decode("utf-8"))
+    except Exception as exc:
+        notice(f"ERROR: Could not query {repo} releases ({exc}).", file=sys.stderr)
+        return False
+
+    download_url = ""
+    asset_name = ""
+    for asset in release.get("assets", []):
+        name = str(asset.get("name", ""))
+        if asset_matcher(name):
+            download_url = str(asset.get("browser_download_url", ""))
+            asset_name = name
+            break
+    if not download_url:
+        notice(f"ERROR: No matching {label} release asset found for this OS/architecture.", file=sys.stderr)
+        return False
+
+    bin_dir = _managed_bin_dir()
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    dest = bin_dir / exe_name
+
+    with tempfile.TemporaryDirectory(prefix=f"harness-{binary_name}-") as tmp_dir:
+        archive_path = Path(tmp_dir) / asset_name
+        try:
+            dl_req = urllib.request.Request(download_url, headers={"User-Agent": USER_AGENT})
+            with urllib.request.urlopen(dl_req, timeout=120) as resp, open(archive_path, "wb") as out:
+                shutil.copyfileobj(resp, out)
+        except Exception as exc:
+            notice(f"ERROR: Failed downloading {asset_name} ({exc}).", file=sys.stderr)
+            return False
+
+        extracted_bytes: Optional[bytes] = None
+        try:
+            if asset_name.endswith(".zip"):
+                with zipfile.ZipFile(archive_path) as zf:
+                    for info in zf.infolist():
+                        if not info.is_dir() and Path(info.filename).name.lower() == exe_name.lower():
+                            extracted_bytes = zf.read(info)
+                            break
+            else:
+                with tarfile.open(archive_path, "r:*") as tf:
+                    for member in tf.getmembers():
+                        if member.isfile() and Path(member.name).name.lower() == exe_name.lower():
+                            fobj = tf.extractfile(member)
+                            if fobj is not None:
+                                extracted_bytes = fobj.read()
+                            break
+        except Exception as exc:
+            notice(f"ERROR: Failed extracting {asset_name} ({exc}).", file=sys.stderr)
+            return False
+
+        if not extracted_bytes:
+            notice(f"ERROR: Could not locate '{exe_name}' inside {asset_name}.", file=sys.stderr)
+            return False
+
+        tmp_dest = bin_dir / f".{exe_name}.tmp-{os.getpid()}"
+        tmp_dest.write_bytes(extracted_bytes)
+        if not IS_WINDOWS:
+            os.chmod(tmp_dest, 0o755)
+        os.replace(tmp_dest, dest)
+
+    print(f"  Installed {label} -> {dest}")
+    return True
+
+
+def install_pandoc() -> bool:
+    arch = platform.machine().lower()
+    is_arm = arch in ("arm64", "aarch64")
+    if IS_WINDOWS:
+        matcher = lambda n: n.endswith("-windows-x86_64.zip")
+    elif IS_MACOS:
+        suffix = "-arm64-macOS.zip" if is_arm else "-x86_64-macOS.zip"
+        matcher = lambda n: n.endswith(suffix)
+    else:
+        suffix = "-linux-arm64.tar.gz" if is_arm else "-linux-amd64.tar.gz"
+        matcher = lambda n: n.endswith(suffix)
+    return _install_github_release_binary("jgm/pandoc", "pandoc", matcher, "Pandoc (Word & PDF documents)") and (
+        find_pandoc() is not None
+    )
+
+
+def install_typst() -> bool:
+    arch = platform.machine().lower()
+    is_arm = arch in ("arm64", "aarch64")
+    if IS_WINDOWS:
+        matcher = lambda n: n == "typst-x86_64-pc-windows-msvc.zip"
+    elif IS_MACOS:
+        target = "typst-aarch64-apple-darwin.tar.xz" if is_arm else "typst-x86_64-apple-darwin.tar.xz"
+        matcher = lambda n: n == target
+    else:
+        target = "typst-aarch64-unknown-linux-musl.tar.xz" if is_arm else "typst-x86_64-unknown-linux-musl.tar.xz"
+        matcher = lambda n: n == target
+    return _install_github_release_binary("typst/typst", "typst", matcher, "Typst (PDF documents)") and (
+        find_typst() is not None
+    )
 
 
 def shortcut_exists(workspace: Path) -> bool:
@@ -2342,9 +2482,8 @@ def print_doctor(workspace: Path, models_dir: Path) -> None:
     llama_rt = find_llama_runtime()
     llama_bench = find_llama_bench()
     uvx = find_uvx()
-    path_str = augmented_env().get("PATH", "")
-    pandoc = shutil.which("pandoc", path=path_str)
-    typst = shutil.which("typst", path=path_str)
+    pandoc = find_pandoc()
+    typst = find_typst()
     installed = get_installed_models(models_dir)
     downloadable = [m for m in LOCAL_MODELS if is_model_downloadable(m)]
     hw_profile = hhw.load_hardware_profile()
@@ -2357,9 +2496,9 @@ def print_doctor(workspace: Path, models_dir: Path) -> None:
     field("OpenCode", status_badge(bool(opencode), opencode))
     field("llama.cpp", status_badge(bool(llama_rt), llama_rt[2] if llama_rt else ""))
     field("llama-bench", status_badge(bool(llama_bench), llama_bench[2] if llama_bench else "", "live tok/s benchmark"))
-    field("uv / uvx", status_badge(bool(uvx), uvx, "web research MCP"))
-    field("pandoc", status_badge(bool(pandoc), pandoc, "Word document generation"))
-    field("typst", status_badge(bool(typst), typst, "PDF generation"))
+    field("uv / uvx", status_badge(bool(uvx), uvx))
+    field("pandoc", status_badge(bool(pandoc), pandoc))
+    field("typst", status_badge(bool(typst), typst))
     if IS_WINDOWS:
         d_ok = (_windows_desktop_dir() / "Harness.lnk").exists()
         p_dir = _windows_start_menu_programs_dir()
@@ -2573,7 +2712,7 @@ def run_setup_wizard(
     section("First-run setup")
     print("Gets your local environment ready (no agents needed):")
     option(1, "Hardware test (CPU / GPU / Combined speed & fit)")
-    option(2, "OpenCode v2, llama.cpp, optional uv/uvx")
+    option(2, "OpenCode v2, llama.cpp, uv/uvx, pandoc & typst")
     option(3, "OS shortcuts & Harness icon")
     option(4, "Download recommended local model(s) from Hugging Face")
     print("")
@@ -2609,35 +2748,41 @@ def run_setup_wizard(
     has_opencode = find_opencode() is not None
     has_llama = find_llama_runtime() is not None
     has_uvx = find_uvx() is not None
+    has_pandoc = find_pandoc() is not None
+    has_typst = find_typst() is not None
     installed_new_llama = False
 
     section("Step 2/4 — Environment Check")
     field("OpenCode v2", status_badge(has_opencode))
     field("llama.cpp", status_badge(has_llama))
-    field("uv / uvx", status_badge(has_uvx, optional="web research MCP"))
+    field("uv / uvx", status_badge(has_uvx))
+    field("pandoc", status_badge(has_pandoc))
+    field("typst", status_badge(has_typst))
 
-    missing_core = (not has_opencode) or (not has_llama)
-    if missing_core or (not has_uvx) or force:
-        if missing_core:
-            if _ask_yes_no("\nInstall missing required tools now?", default_yes=True):
+    missing_any = not (has_opencode and has_llama and has_uvx and has_pandoc and has_typst)
+    if missing_any or force:
+        if missing_any:
+            if _ask_yes_no("\nInstall missing standard Harness tools now?", default_yes=True):
                 if not has_opencode:
                     install_opencode()
                 if not has_llama:
                     if install_llama_cpp():
                         installed_new_llama = True
-                if not has_uvx and _ask_yes_no("Also install optional uv/uvx for web research MCP tools?", default_yes=True):
+                if not has_uvx:
                     install_uv()
-        elif not has_uvx:
-            if _ask_yes_no("\nInstall optional uv/uvx for web research MCP tools?", default_yes=False):
-                install_uv()
+                if not has_pandoc:
+                    install_pandoc()
+                if not has_typst:
+                    install_typst()
         elif force:
-            print("\nCore tools are already installed.")
+            print("\nAll standard tools are already installed.")
             if _ask_yes_no("Re-run tool installers anyway?", default_yes=False):
                 install_opencode()
                 if install_llama_cpp():
                     installed_new_llama = True
-                if not has_uvx:
-                    install_uv()
+                install_uv()
+                install_pandoc()
+                install_typst()
 
     if installed_new_llama:
         print("\nRefreshing hardware profile with newly installed llama.cpp...")
