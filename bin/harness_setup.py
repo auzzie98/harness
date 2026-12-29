@@ -1400,7 +1400,19 @@ def divider(width: int) -> None:
     print(paint("  " + rule * min(width, _width() - 2), "2"))
 
 
-def print_banner() -> None:
+def clear_screen() -> None:
+    if not sys.stdout.isatty():
+        return
+    if IS_WINDOWS:
+        os.system("cls")
+    else:
+        sys.stdout.write("\033[3J\033[2J\033[H")
+        sys.stdout.flush()
+
+
+def print_banner(clear: bool = True) -> None:
+    if clear:
+        clear_screen()
     name = "HARNESS"
     subtitle = "Agentic terminal platform (beta)"
     width = len(name) + len(subtitle) + 5
@@ -1429,6 +1441,14 @@ def read_prompt(label: str) -> str:
     marker = "›" if _unicode() else ">"
     spacing = "\n  " if label.startswith("\n") else "  "
     return input(spacing + paint(marker + " " + display(label).strip(), "1;36") + " ")
+
+
+def pause_enter() -> None:
+    if sys.stdout.isatty() and sys.stdin.isatty():
+        try:
+            read_prompt("Press Enter to continue...")
+        except EOFError:
+            pass
 
 
 def option(number: int, label: str) -> None:
@@ -2838,6 +2858,7 @@ def run_model_installer_menu(
     tier_to_num = {v: k for k, v in tab_to_tier.items()}
 
     while True:
+        clear_screen()
         badges: dict[str, str] = {}
         recs: list[tuple[dict, dict, str]] = []
         if profile is not None:
@@ -2869,7 +2890,7 @@ def run_model_installer_menu(
             )
             heading = f"All Downloadable Models ({len(downloadable)})"
 
-        print_banner()
+        print_banner(clear=False)
         section(f"Model Installer — {heading}")
         if profile is not None:
             field("Hardware", hardware_summary(profile))
@@ -3008,11 +3029,13 @@ def run_model_installer_menu(
                     selected.append(m)
             if not valid or not selected:
                 notice(f"WARNING: Invalid model number. Enter 1-{len(shown)}, comma-separated numbers, filter, or 's'.")
+                pause_enter()
                 continue
         else:
             search_query = raw
             continue
 
+        attempted = False
         for m in selected:
             if not model_supports_tools(m):
                 notice(
@@ -3029,13 +3052,16 @@ def run_model_installer_menu(
                 )
                 if not _ask_yes_no("Download anyway?", default_yes=False):
                     continue
+            attempted = True
             ok = download_model(m, models_dir)
             if ok:
                 last_installed = m["id"]
                 if on_model_installed is not None:
                     on_model_installed(m["id"])
 
-        if last_installed:
+        if attempted and not last_installed:
+            pause_enter()
+        elif attempted:
             if not _ask_yes_no("\nDownload another model?", default_yes=False):
                 break
 

@@ -242,6 +242,7 @@ def get_interface(cfg: dict[str, str]) -> str:
 
 
 def _change_interface() -> None:
+    hs.clear_screen()
     cfg = load_env_vars()
     hs.section("Interface Mode")
     hs.field("Current", get_interface(cfg))
@@ -1369,6 +1370,8 @@ def run_local_api_server(
     model_id="", host="127.0.0.1", port=8080, api_key="", interactive=False, *,
     gui_stdin=False, ctx_size: Optional[int] = None, compute: Optional[str] = None,
 ) -> int:
+    if interactive:
+        hs.clear_screen()
     if ctx_size is not None and not 1 <= ctx_size <= 2147483647:
         print("--ctx-size must be a positive 32-bit integer.", file=sys.stderr)
         return 1
@@ -2355,6 +2358,7 @@ def ensure_ready_for_launch(allow_interactive: bool = True, require_local_model:
         return False
 
     hs.run_setup_wizard(WORKSPACE, models_dir, on_model_installed=_persist_default_local_model, force=False)
+    hs.pause_enter()
     cfg = load_env_vars()
     models_dir = get_models_dir(cfg)
     if not require_local_model and hs.find_opencode() is not None:
@@ -2469,6 +2473,7 @@ def probe_api_models(base_url: str, api_key: str) -> tuple[bool, list[str], str]
 
 def configure_api_wizard(existing_profile: Optional[dict] = None) -> Optional[dict]:
     """Guided setup to add or edit a saved OpenAI-compatible API agent profile."""
+    hs.clear_screen()
     is_edit = existing_profile is not None
     existing_profiles = get_saved_api_profiles()
     title = (
@@ -2510,6 +2515,7 @@ def configure_api_wizard(existing_profile: Optional[dict] = None) -> Optional[di
 
     if not is_valid_http_url(new_url):
         hs.notice("WARNING: Invalid URL. Must start with http:// or https:// and contain no spaces or quotes.")
+        hs.pause_enter()
         return None
 
     key_hint = " (leave blank to reuse saved key)" if _api_key_is_valid(reused_key) else ""
@@ -2519,6 +2525,7 @@ def configure_api_wizard(existing_profile: Optional[dict] = None) -> Optional[di
             new_key = reused_key
         else:
             print("API key cannot be empty. Cancelled.")
+            hs.pause_enter()
             return None
 
     available_models: list[str] = []
@@ -2554,6 +2561,7 @@ def configure_api_wizard(existing_profile: Optional[dict] = None) -> Optional[di
             idx = int(tok.strip())
             if not (1 <= idx <= len(available_models)):
                 print(f"Invalid model number: {idx}. Cancelled.")
+                hs.pause_enter()
                 return None
             mid = available_models[idx - 1]
             if mid not in selected_models:
@@ -2564,6 +2572,7 @@ def configure_api_wizard(existing_profile: Optional[dict] = None) -> Optional[di
             selected_models = [available_models[idx - 1]]
         else:
             hs.notice("WARNING: Invalid model number. Cancelled.")
+            hs.pause_enter()
             return None
     else:
         single = chosen or current_model
@@ -2572,6 +2581,7 @@ def configure_api_wizard(existing_profile: Optional[dict] = None) -> Optional[di
 
     if not selected_models:
         print("Model ID cannot be empty. Cancelled.")
+        hs.pause_enter()
         return None
 
     if is_edit:
@@ -2590,6 +2600,7 @@ def configure_api_wizard(existing_profile: Optional[dict] = None) -> Optional[di
         hs.field("Base URL", saved["base_url"])
         hs.field("Model", saved["model"])
         hs.field("API Key", "SET (hidden)")
+        hs.pause_enter()
         return saved
 
     last_saved: Optional[dict] = None
@@ -2613,6 +2624,7 @@ def configure_api_wizard(existing_profile: Optional[dict] = None) -> Optional[di
             print(f"  - {_default_profile_name(new_url, mid)} ({mid})")
         hs.field("Base URL", new_url.rstrip("/"))
         hs.field("API Key", "SET (hidden)")
+    hs.pause_enter()
     return last_saved
 
 
@@ -2796,7 +2808,13 @@ def launch_cloud_only(
     return _run_opencode(target_dir, cfg_json, profile["api_key"], execution, 0)
 
 
+def _invalid_option() -> None:
+    hs.notice("WARNING: Invalid option.")
+    hs.pause_enter()
+
+
 def _test_api_profile(profile: dict) -> None:
+    hs.clear_screen()
     print(f"Checking {profile['base_url'].rstrip('/')}/models for '{profile['name']}' ...")
     ok, found, msg = probe_api_models(profile["base_url"], profile["api_key"])
     print(f"Result: {msg}")
@@ -2804,26 +2822,31 @@ def _test_api_profile(profile: dict) -> None:
         print("Sample models:")
         for mid in found[:10]:
             print(f"  - {mid}")
+    hs.pause_enter()
 
 
 def _pick_saved_api_profile(action_label: str) -> Optional[dict]:
     profiles = get_saved_api_profiles()
     if not profiles:
         print("No saved API agents yet.")
+        hs.pause_enter()
         return None
     if len(profiles) == 1:
         return profiles[0]
+    hs.clear_screen()
     for idx, p in enumerate(profiles, start=1):
         hs.option(idx, f"{p['model']} ({_format_endpoint_host(p['base_url'])})")
     raw = hs.read_prompt(f"Select API agent to {action_label} [1-{len(profiles)}]: ").strip()
     if not raw.isdigit() or not (1 <= int(raw) <= len(profiles)):
         hs.notice("WARNING: Invalid selection.")
+        hs.pause_enter()
         return None
     return profiles[int(raw) - 1]
 
 
 def manage_api_profiles_menu() -> None:
     while True:
+        hs.clear_screen()
         store = load_api_profiles()
         profiles = store["profiles"]
         active_id = store["active_id"]
@@ -2864,6 +2887,7 @@ def manage_api_profiles_menu() -> None:
             if target is not None:
                 set_active_api_profile(target["id"])
                 print(f"Default API agent set to: {target['model']}")
+                hs.pause_enter()
         elif choice == "5":
             target = _pick_saved_api_profile("delete")
             if target is not None:
@@ -2871,21 +2895,25 @@ def manage_api_profiles_menu() -> None:
                 if ans in ("y", "yes"):
                     delete_api_profile(target["id"])
                     print(f"Deleted '{target['model']}'.")
+                    hs.pause_enter()
         elif choice == "6":
             if not profiles:
                 print("No saved API agents to clear.")
+                hs.pause_enter()
                 continue
             ans = hs.read_prompt(f"Delete ALL {len(profiles)} saved API agent(s)? [y/N]: ").strip().lower()
             if ans in ("y", "yes"):
                 save_api_profiles({"version": 1, "active_id": "", "profiles": []}, sync_env=True)
                 print("Cleared all saved API agents.")
+                hs.pause_enter()
         elif choice == "7":
             return
         else:
-            hs.notice("WARNING: Invalid option.")
+            _invalid_option()
 
 
 def _change_default_local_model() -> None:
+    hs.clear_screen()
     cfg = load_env_vars()
     models_dir = get_models_dir(cfg)
     installed = hs.get_installed_models(models_dir)
@@ -2938,6 +2966,7 @@ def _change_models_dir() -> None:
 
 
 def _change_compute_mode() -> None:
+    hs.clear_screen()
     cfg = load_env_vars()
     current = get_compute_mode(cfg)
     hs.section("Compute mode")
@@ -2957,6 +2986,7 @@ def _change_compute_mode() -> None:
 
 
 def _rerun_hardware_test() -> None:
+    hs.clear_screen()
     cfg = load_env_vars()
     models_dir = get_models_dir(cfg)
     profile = ensure_hardware_profile(models_dir, force=True)
@@ -2964,6 +2994,7 @@ def _rerun_hardware_test() -> None:
 
 
 def select_execution_mode_menu() -> None:
+    hs.clear_screen()
     cfg = load_env_vars()
     hs.section("Select Execution Mode")
     hs.field("Current mode", execution_status(cfg))
@@ -2974,10 +3005,14 @@ def select_execution_mode_menu() -> None:
     if choice in ("1", "2"):
         cfg["EXECUTION_MODE"] = tuple(EXECUTION_MODES)[int(choice) - 1]
         save_env_vars(cfg)
+    elif choice != "3":
+        hs.notice("WARNING: Invalid selection. No change made.")
+        hs.pause_enter()
 
 
 def select_agent_stack_menu() -> str:
     """Interactive selector for the active Harness agent stack (persisted to settings)."""
+    hs.clear_screen()
     cfg = load_env_vars()
     current = get_agent_stack(cfg)
     hs.section("Select Agent Stack")
@@ -2999,10 +3034,12 @@ def select_agent_stack_menu() -> str:
             cfg["AGENT_STACK"] = chosen
             save_env_vars(cfg)
             print(f"Agent stack updated to: {format_agent_stack(chosen)}")
+            hs.pause_enter()
             return chosen
         if n == len(order) + 1:
             return current
     hs.notice("WARNING: Invalid selection. No change made.")
+    hs.pause_enter()
     return current
 
 
@@ -3316,12 +3353,15 @@ def wipe_session_traces(
 
 
 def _wipe_session_traces_menu() -> None:
+    cancelled = False
     while True:
+        hs.clear_screen()
         stats = get_session_trace_stats()
         hs.section("Wipe Session Traces")
         hs.field("Database", stats["path"])
         if not stats["exists"]:
             print("No OpenCode database found yet (0 traces).")
+            hs.pause_enter()
             return
         hs.field("Stored", f"{stats['sessions']} session(s), {stats['messages']} message(s) ({stats['size_mb']:.2f} MB)")
         hs.notice("NOTE: Only session traces are deleted. Accounts and settings stay intact.")
@@ -3329,24 +3369,31 @@ def _wipe_session_traces_menu() -> None:
         hs.option(1, "Wipe ALL session traces")
         hs.option(2, "Wipe session traces for a specific project directory")
         hs.option(3, "Back")
+        if cancelled:
+            print("Cancelled.")
+            cancelled = False
         choice = hs.read_prompt("Choose [1-3]: ").strip()
         if choice == "1":
             if stats["sessions"] == 0 and stats["messages"] == 0:
                 print("Session traces are already empty.")
+                hs.pause_enter()
                 continue
             ans = hs.read_prompt(
                 f"Permanently delete ALL {stats['sessions']} session(s) and {stats['messages']} message(s)? [y/N]: "
             ).strip().lower()
             if ans not in ("y", "yes"):
-                print("Cancelled.")
+                cancelled = True
                 continue
             ok, msg = wipe_session_traces()
             print(msg if ok else f"ERROR: {msg}")
+            hs.pause_enter()
         elif choice == "2":
             dirs = stats["directories"]
             if not dirs:
                 print("No project session traces found.")
+                hs.pause_enter()
                 continue
+            hs.clear_screen()
             hs.section("Projects with recorded traces")
             for idx, (dpath, cnt) in enumerate(dirs, start=1):
                 hs.option(idx, f"{dpath}  ({cnt} session(s))")
@@ -3355,23 +3402,26 @@ def _wipe_session_traces_menu() -> None:
                 continue
             if not raw.isdigit() or not (1 <= int(raw) <= len(dirs)):
                 hs.notice("WARNING: Invalid selection.")
+                hs.pause_enter()
                 continue
             target_dir = Path(dirs[int(raw) - 1][0])
             cnt = dirs[int(raw) - 1][1]
             ans = hs.read_prompt(f"Delete all {cnt} session(s) for '{target_dir}'? [y/N]: ").strip().lower()
             if ans not in ("y", "yes"):
-                print("Cancelled.")
+                cancelled = True
                 continue
             ok, msg = wipe_session_traces(directory=target_dir)
             print(msg if ok else f"ERROR: {msg}")
+            hs.pause_enter()
         elif choice == "3":
             return
         else:
-            hs.notice("WARNING: Invalid option.")
+            _invalid_option()
 
 
 def settings_menu() -> None:
     while True:
+        hs.clear_screen()
         cfg = load_env_vars()
         store = load_api_profiles()
         profiles = store["profiles"]
@@ -3426,30 +3476,34 @@ def settings_menu() -> None:
             configure_api_wizard()
         elif choice == "4":
             _change_default_local_model()
+            hs.pause_enter()
         elif choice == "5":
             _change_compute_mode()
+            hs.pause_enter()
         elif choice == "6":
             _rerun_hardware_test()
+            hs.pause_enter()
         elif choice == "7":
             _change_projects_dir()
+            hs.pause_enter()
         elif choice == "8":
             _change_models_dir()
+            hs.pause_enter()
         elif choice == "9":
             _wipe_session_traces_menu()
         elif choice == "10":
+            hs.clear_screen()
             update_harness()
-            try:
-                hs.read_prompt("Press Enter to continue...")
-            except EOFError:
-                pass
+            hs.pause_enter()
         elif choice == "11":
             _change_interface()
+            hs.pause_enter()
         elif choice == "12":
             select_execution_mode_menu()
         elif choice == "13":
             return
         else:
-            hs.notice("WARNING: Invalid option.")
+            _invalid_option()
 
 
 def print_banner() -> None:
@@ -3511,12 +3565,16 @@ def prompt_custom_project() -> Optional[Path]:
     raw = hs.read_prompt("Enter project directory path (blank to cancel): ").strip()
     if not raw:
         return None
-    return resolve_target_dir(raw)
+    chosen = resolve_target_dir(raw)
+    if chosen is None:
+        hs.pause_enter()
+    return chosen
 
 
 def manage_custom_projects_menu() -> None:
     """Add or remove saved custom project directories (persisted until deleted)."""
     while True:
+        hs.clear_screen()
         saved = load_custom_projects()
         hs.section("Custom Project Directories")
         if saved:
@@ -3537,27 +3595,32 @@ def manage_custom_projects_menu() -> None:
                     print(f"Saved custom directory: {chosen}")
                 else:
                     print(f"Directory is already saved: {chosen}")
+                hs.pause_enter()
         elif choice == "2":
             if not saved:
                 print("No saved custom directories to remove.")
+                hs.pause_enter()
                 continue
             raw = hs.read_prompt(f"Select directory number to remove [1-{len(saved)}] (blank to cancel): ").strip()
             if not raw:
                 continue
             if not raw.isdigit() or not (1 <= int(raw) <= len(saved)):
                 hs.notice("WARNING: Invalid selection.")
+                hs.pause_enter()
                 continue
             target = saved[int(raw) - 1]
             if remove_custom_project(target):
                 print(f"Removed from menu (files on disk untouched): {target}")
+                hs.pause_enter()
         elif choice == "3":
             return
         else:
-            hs.notice("WARNING: Invalid option.")
+            _invalid_option()
 
 
 def project_menu_select_only() -> Optional[Path]:
     while True:
+        hs.clear_screen()
         labels, paths, root = discover_projects()
         count = len(paths)
         custom_opt = count + 1
@@ -3572,7 +3635,7 @@ def project_menu_select_only() -> Optional[Path]:
         hs.option(quit_opt, "Quit")
         choice = hs.read_prompt(f"Choose [1-{quit_opt}]: ").strip()
         if not choice.isdigit():
-            hs.notice("WARNING: Invalid option.")
+            _invalid_option()
             continue
         n = int(choice)
         if 1 <= n <= count:
@@ -3582,12 +3645,13 @@ def project_menu_select_only() -> Optional[Path]:
         elif n == quit_opt:
             return None
         else:
-            hs.notice("WARNING: Invalid option.")
+            _invalid_option()
 
 
 def harness_menu(target_dir: Path, local_model: dict) -> tuple[str, int]:
     """Return (action, exit_code) where action is 'exit', 'back_model', or 'back_project'."""
     while True:
+        hs.clear_screen()
         cfg = load_env_vars()
         stack = get_agent_stack(cfg)
         spec = get_agent_stack_spec(stack)
@@ -3648,7 +3712,7 @@ def harness_menu(target_dir: Path, local_model: dict) -> tuple[str, int]:
         hs.option(quit_opt, "Quit")
         choice = hs.read_prompt(f"Choose [1-{quit_opt}]: ").strip()
         if not choice.isdigit():
-            hs.notice("WARNING: Invalid option.")
+            _invalid_option()
             continue
         n = int(choice)
         if n == 1:
@@ -3673,13 +3737,15 @@ def harness_menu(target_dir: Path, local_model: dict) -> tuple[str, int]:
         elif n == quit_opt:
             return ("exit", 0)
         else:
-            hs.notice("WARNING: Invalid option.")
+            _invalid_option()
 
 
 def _pick_local_model_for_hybrid(models_dir: Path) -> Optional[dict]:
+    hs.clear_screen()
     installed = hs.get_installed_models(models_dir)
     if not installed:
         print("No local models installed yet.")
+        hs.pause_enter()
         return None
     hs.section("Choose local model for the local coordinator/team")
     for idx, m in enumerate(installed, start=1):
@@ -3694,6 +3760,7 @@ def _pick_local_model_for_hybrid(models_dir: Path) -> Optional[dict]:
 def api_agent_menu(target_dir: Path, profile: dict) -> tuple[str, int]:
     """Launch menu for a pre-loaded saved API agent selected directly from model_menu."""
     while True:
+        hs.clear_screen()
         cfg = load_env_vars()
         stack = get_agent_stack(cfg)
         spec = get_agent_stack_spec(stack)
@@ -3756,7 +3823,7 @@ def api_agent_menu(target_dir: Path, profile: dict) -> tuple[str, int]:
             elif choice == "9":
                 return ("exit", 0)
             else:
-                hs.notice("WARNING: Invalid option.")
+                _invalid_option()
         else:
             hs.option(1, f"Full API harness ({spec['label']} on {profile['model']}, no local server)")
             hs.option(2, f"Switch agent stack [Solo / Dual / Full Team / custom] (current: {spec['label']})")
@@ -3785,7 +3852,7 @@ def api_agent_menu(target_dir: Path, profile: dict) -> tuple[str, int]:
             elif choice == "7":
                 return ("exit", 0)
             else:
-                hs.notice("WARNING: Invalid option.")
+                _invalid_option()
 
 
 def _visible_models_for_menu(
@@ -3819,6 +3886,7 @@ def _visible_models_for_menu(
 
 
 def _speed_test_single_model_flow(models_dir: Path) -> None:
+    hs.clear_screen()
     running = hw.detect_running_llama_server()
     if running is not None:
         served = ", ".join(running) if running else "unknown"
@@ -3826,6 +3894,7 @@ def _speed_test_single_model_flow(models_dir: Path) -> None:
             f"\nERROR: An existing llama-server is running on http://127.0.0.1:8080 ({served}).\n"
             "Stop it before running speed tests so GPU memory isn't contended or skewed."
         )
+        hs.pause_enter()
         return
 
     cfg = load_env_vars()
@@ -3834,6 +3903,7 @@ def _speed_test_single_model_flow(models_dir: Path) -> None:
     installed = hs.get_installed_models(models_dir)
     if not installed:
         print("\nNo local models are installed yet. Download one first via 'Install / Download models'.")
+        hs.pause_enter()
         return
 
     benches = hw_profile.get("model_benchmarks") or {}
@@ -3856,20 +3926,24 @@ def _speed_test_single_model_flow(models_dir: Path) -> None:
     raw = hs.read_prompt(f"Choose model [1-{len(installed) + 1}]: ").strip()
     if not raw.isdigit():
         hs.notice("WARNING: Invalid selection.")
+        hs.pause_enter()
         return
     n = int(raw)
     if n == len(installed) + 1:
         return
     if not (1 <= n <= len(installed)):
         hs.notice("WARNING: Invalid selection.")
+        hs.pause_enter()
         return
 
     selected = installed[n - 1]
     gguf_path = hs.resolve_model_gguf_for_bench(selected, models_dir)
     if gguf_path is None:
         hs.notice(f"ERROR: Could not locate a valid GGUF file for '{selected['label']}'.", file=sys.stderr)
+        hs.pause_enter()
         return
 
+    hs.clear_screen()
     hs.section(f"Test depth for {selected['label']}")
     hs.option(1, "Quick Compare — CPU vs Combined vs GPU (p=128, n=32)  [Recommended]")
     hs.option(2, "Thorough Compare — p=512, n=128 x2 (more accurate, slower)")
@@ -3885,7 +3959,7 @@ def _speed_test_single_model_flow(models_dir: Path) -> None:
     elif pchoice == "4":
         return
     else:
-        hs.notice("WARNING: Invalid option.")
+        _invalid_option()
         return
 
     result = hw.benchmark_model(
@@ -3901,9 +3975,11 @@ def _speed_test_single_model_flow(models_dir: Path) -> None:
     )
     if result is not None:
         hw.print_model_benchmark_report(selected, result)
+    hs.pause_enter()
 
 
 def _speed_test_all_models_flow(models_dir: Path) -> None:
+    hs.clear_screen()
     running = hw.detect_running_llama_server()
     if running is not None:
         served = ", ".join(running) if running else "unknown"
@@ -3911,6 +3987,7 @@ def _speed_test_all_models_flow(models_dir: Path) -> None:
             f"\nERROR: An existing llama-server is running on http://127.0.0.1:8080 ({served}).\n"
             "Stop it before running batch speed tests so GPU memory isn't contended or skewed."
         )
+        hs.pause_enter()
         return
 
     hw_profile = ensure_hardware_profile(models_dir, force=False)
@@ -3923,6 +4000,7 @@ def _speed_test_all_models_flow(models_dir: Path) -> None:
 
     if not benchable:
         print("\nNo downloadable/installed GGUF models found to speed-test.")
+        hs.pause_enter()
         return
 
     hs.section(f"Speed Test ALL Downloaded Models ({len(benchable)} model(s))")
@@ -3937,7 +4015,7 @@ def _speed_test_all_models_flow(models_dir: Path) -> None:
     elif choice == "3":
         return
     else:
-        hs.notice("WARNING: Invalid option.")
+        _invalid_option()
         return
 
     llama_bench_rt = hs.find_llama_bench()
@@ -3962,10 +4040,12 @@ def _speed_test_all_models_flow(models_dir: Path) -> None:
         print("\nBatch speed test interrupted. Completed results have been saved.")
 
     hw.print_benchmark_leaderboard(hw_profile, hs.LOCAL_MODELS)
+    hs.pause_enter()
 
 
 def tests_menu() -> None:
     while True:
+        print_banner()
         cfg = load_env_vars()
         models_dir = get_models_dir(cfg)
         compute_mode = get_compute_mode(cfg)
@@ -3985,7 +4065,6 @@ def tests_menu() -> None:
         if outdated_count:
             bench_summary += f" ({outdated_count} outdated — run option 3 to re-test)"
 
-        print_banner()
         hs.field("Hardware", hs.hardware_summary(hw_profile))
         hs.field("Downloaded", installed_count)
         hs.field("Speed-tested", bench_summary)
@@ -3998,46 +4077,34 @@ def tests_menu() -> None:
         hs.option(6, "Back")
         choice = hs.read_prompt("Choose [1-6]: ").strip()
         if choice == "1":
-            hw_profile = ensure_hardware_profile(models_dir, force=True)
-            hw.print_hardware_report(hw_profile, hs.LOCAL_MODELS, compute_override=compute_mode)
-            try:
-                hs.read_prompt("Press Enter to continue...")
-            except EOFError:
-                pass
+            _rerun_hardware_test()
+            hs.pause_enter()
         elif choice == "2":
             _speed_test_single_model_flow(models_dir)
-            try:
-                hs.read_prompt("Press Enter to continue...")
-            except EOFError:
-                pass
         elif choice == "3":
             _speed_test_all_models_flow(models_dir)
-            try:
-                hs.read_prompt("Press Enter to continue...")
-            except EOFError:
-                pass
         elif choice == "4":
+            hs.clear_screen()
             hw.print_benchmark_leaderboard(hw_profile, hs.LOCAL_MODELS)
             hw.print_hardware_report(hw_profile, hs.LOCAL_MODELS, compute_override=compute_mode)
-            try:
-                hs.read_prompt("Press Enter to continue...")
-            except EOFError:
-                pass
+            hs.pause_enter()
         elif choice == "5":
             ans = hs.read_prompt("Clear all saved per-model speed benchmarks? [y/N]: ").strip().lower()
             if ans in ("y", "yes"):
                 hw.clear_model_benchmarks(hw_profile)
                 print("Cleared saved model speed benchmarks.")
+                hs.pause_enter()
         elif choice == "6":
             return
         else:
-            hs.notice("WARNING: Invalid option.")
+            _invalid_option()
 
 
 def model_menu(target_dir: Path) -> tuple[str, int]:
     """Return (action, exit_code) where action is 'exit' or 'back_project'."""
     downloadable_count = sum(1 for m in hs.LOCAL_MODELS if hs.is_model_downloadable(m))
     while True:
+        print_banner()
         cfg = load_env_vars()
         stack = get_agent_stack(cfg)
         stack_spec = get_agent_stack_spec(stack)
@@ -4061,7 +4128,6 @@ def model_menu(target_dir: Path) -> tuple[str, int]:
         settings_opt = add_api_opt + 5
         quit_opt = add_api_opt + 6
 
-        print_banner()
         hs.field("Hardware", hs.hardware_summary(hw_profile))
         hs.field("Project", f"{target_dir.name} ({target_dir})")
         hs.field("Compute mode", compute_mode)
@@ -4122,7 +4188,7 @@ def model_menu(target_dir: Path) -> tuple[str, int]:
         hs.option(quit_opt, "Quit")
         choice = hs.read_prompt(f"Choose [1-{quit_opt}]: ").strip()
         if not choice.isdigit():
-            hs.notice("WARNING: Invalid option.")
+            _invalid_option()
             continue
         n = int(choice)
         if 1 <= n <= local_count:
@@ -4150,7 +4216,9 @@ def model_menu(target_dir: Path) -> tuple[str, int]:
                 ).strip().lower()
                 if ans not in ("", "y", "yes"):
                     continue
-                if not hs.download_model(selected, models_dir):
+                downloaded = hs.download_model(selected, models_dir)
+                hs.pause_enter()
+                if not downloaded:
                     continue
                 _persist_default_local_model(selected["id"])
             action, rc = harness_menu(target_dir, selected)
@@ -4182,6 +4250,7 @@ def model_menu(target_dir: Path) -> tuple[str, int]:
             tests_menu()
         elif n == setup_opt:
             hs.run_setup_wizard(WORKSPACE, models_dir, on_model_installed=_persist_default_local_model, force=True)
+            hs.pause_enter()
         elif n == back_opt:
             return ("back_project", 0)
         elif n == settings_opt:
@@ -4189,12 +4258,13 @@ def model_menu(target_dir: Path) -> tuple[str, int]:
         elif n == quit_opt:
             return ("exit", 0)
         else:
-            hs.notice("WARNING: Invalid option.")
+            _invalid_option()
 
 
 def project_menu(cli_local_model: str = "") -> int:
     downloadable_count = sum(1 for m in hs.LOCAL_MODELS if hs.is_model_downloadable(m))
     while True:
+        print_banner()
         cfg = load_env_vars()
         models_dir = get_models_dir(cfg)
         compute_mode = get_compute_mode(cfg)
@@ -4208,7 +4278,6 @@ def project_menu(cli_local_model: str = "") -> int:
         serve_opt = count + 5
         quit_opt = count + 6
 
-        print_banner()
         if hw_profile is not None:
             hs.field("Hardware", hs.hardware_summary(hw_profile))
         hs.section("Select a project")
@@ -4225,7 +4294,7 @@ def project_menu(cli_local_model: str = "") -> int:
         hs.option(quit_opt, "Quit")
         choice = hs.read_prompt(f"Choose [1-{quit_opt}]: ").strip()
         if not choice.isdigit():
-            hs.notice("WARNING: Invalid option.")
+            _invalid_option()
             continue
         n = int(choice)
         if 1 <= n <= count:
@@ -4250,12 +4319,12 @@ def project_menu(cli_local_model: str = "") -> int:
             continue
         elif n == serve_opt:
             if run_local_api_server(cli_local_model, interactive=True):
-                hs.read_prompt("\nPress Enter to continue...")
+                hs.pause_enter()
             continue
         elif n == quit_opt:
             return 0
         else:
-            hs.notice("WARNING: Invalid option.")
+            _invalid_option()
             continue
 
         if cli_local_model:
