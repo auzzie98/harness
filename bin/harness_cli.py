@@ -11,9 +11,11 @@ import atexit
 import getpass
 import http.client
 import json
+import math
 import os
 import platform
 import re
+import shlex
 import shutil
 import signal
 import socket
@@ -42,6 +44,7 @@ ENV_FILE = Path.home() / ".config" / "opencode" / "cloud-coder.env"
 API_PROFILES_FILE = Path.home() / ".config" / "opencode" / "api-profiles.json"
 CUSTOM_PROJECTS_FILE = Path.home() / ".config" / "opencode" / "custom-projects.json"
 CUSTOM_STACKS_FILE = Path.home() / ".config" / "opencode" / "custom-stacks.json"
+LLAMA_OVERRIDES_FILE = Path.home() / ".config" / "opencode" / "llama-overrides.json"
 SERVER_MODELS_URL = "http://127.0.0.1:8080/v1/models"
 SERVER_PROPS_URL = "http://127.0.0.1:8080/props"
 SERVER_LOG = Path(tempfile.gettempdir()) / "harness-server.log"
@@ -345,6 +348,126 @@ def _atomic_write(path: Path, content: str, mode: int) -> None:
         except OSError:
             pass
         raise
+
+
+_LLAMA_DEFAULTS = {
+    "batch_size": 512, "ubatch_size": 256, "flash_attn": "on",
+    "cache_type_k": "q8_0", "cache_type_v": "q8_0",
+}
+_LLAMA_FIELDS = {
+    "ctx_size": "Context size per slot",
+    "n_gpu_layers": "GPU layers (0 CPU, 999 full)",
+    "threads": "Threads (generation and batch)",
+    "batch_size": "Batch size",
+    "ubatch_size": "Microbatch size",
+    "flash_attn": "Flash attention (on/off)",
+    "cache_type_k": "Key cache (f16/q8_0/q4_0)",
+    "cache_type_v": "Value cache (f16/q8_0/q4_0)",
+    "temp": "Temperature (>= 0)",
+    "top_p": "Top P (> 0 to 1)",
+    "min_p": "Min P (0 to 1)",
+    "extra_args": "Extra server flags",
+}
+_LLAMA_FLAGS = {k: "--" + k.replace("_", "-") for k in _LLAMA_FIELDS if k != "extra_args"}
+_MANAGED_LLAMA_FLAGS = set(_LLAMA_FLAGS.values()) | {
+    "--threads-batch", "--fit", "--fit-target", "--gpu-layers",
+    "-ngl", "-fit", "-fitt", "-c", "-t", "-tb", "-b", "-ub", "-fa", "-ctk", "-ctv",
+}
+
+
+def _clean_llama_override(cfg: dict) -> dict:
+    if not isinstance(cfg, dict):
+        raise ValueError("Expected a llama.cpp settings object.")
+    cleaned = {}
+    for key, value in cfg.items():
+        if key not in _LLAMA_FIELDS:
+            raise ValueError(f"Unknown llama.cpp setting: {key}")
+        if isinstance(value, str):
+            value = value.strip()
+        if value is None or value in ("", "auto"):
+            continue
+        if key == "extra_args":
+            if not isinstance(value, str) or "\0" in value:
+                raise ValueError("Extra server flags must be text without null bytes.")
+            # Keep raw arguments from duplicating managed flags or mixing fit and offload.
+            for arg in shlex.split(value):
+                flag = arg.partition("=")[0].replace("_", "-")
+                if flag in _MANAGED_LLAMA_FLAGS:
+                    raise ValueError(f"Harness manages {flag}. Remove it from extra flags.")
+        elif key in ("flash_attn", "cache_type_k", "cache_type_v"):
+            choices = ("on", "off") if key == "flash_attn" else ("f16", "q8_0", "q4_0")
+            if value not in choices:
+                raise ValueError(f"{key} must be one of {', '.join(choices)}.")
+        elif key in ("temp", "top_p", "min_p"):
+            try:
+                if isinstance(value, bool):
+                    raise ValueError
+                value = float(value)
+                if not math.isfinite(value) or value < 0:
+                    raise ValueError
+                if (key != "temp" and value > 1) or (key == "top_p" and value == 0):
+                    raise ValueError
+            except (TypeError, ValueError, OverflowError):
+                raise ValueError(f"Invalid value for {_LLAMA_FIELDS[key]}.") from None
+        else:
+            minimum = 0 if key == "n_gpu_layers" else 1
+            if isinstance(value, str) and value.isdecimal():
+                value = int(value)
+            if type(value) is not int or value < minimum:
+                raise ValueError(f"{key} must be an integer >= {minimum}.")
+        cleaned[key] = value
+    return cleaned
+
+
+def _read_llama_overrides() -> dict:
+    try:
+        data = json.loads(LLAMA_OVERRIDES_FILE.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    if not isinstance(data, dict):
+        raise ValueError(f"Expected a model ID mapping in {LLAMA_OVERRIDES_FILE}.")
+    return data
+
+
+def load_llama_overrides() -> dict[str, dict]:
+    try:
+        data = _read_llama_overrides()
+    except (OSError, ValueError) as exc:
+        hs.notice(f"WARNING: Cannot read llama.cpp overrides: {exc}")
+        return {}
+    result = {}
+    for mid, cfg in data.items():
+        try:
+            cleaned = _clean_llama_override(cfg)
+        except ValueError as exc:
+            hs.notice(f"WARNING: Ignoring llama.cpp overrides for {mid}: {exc}")
+            continue
+        if cleaned:
+            result[mid] = cleaned
+    return result
+
+
+def save_llama_overrides(data: dict[str, dict]) -> None:
+    _atomic_write(LLAMA_OVERRIDES_FILE, json.dumps(data, indent=2) + "\n", 0o600)
+
+
+def get_model_llama_override(model_id: str) -> dict:
+    return load_llama_overrides().get(model_id, {}).copy()
+
+
+def set_model_llama_override(model_id: str, cfg: dict) -> dict:
+    cleaned = _clean_llama_override(cfg)
+    data = _read_llama_overrides()
+    if cleaned:
+        data[model_id] = cleaned
+    else:
+        data.pop(model_id, None)
+    save_llama_overrides(data)
+    return cleaned
+
+
+def clear_model_llama_override(model_id: str) -> None:
+    set_model_llama_override(model_id, {})
 
 
 def _clean_custom_stack(item: object) -> dict:
@@ -1496,6 +1619,9 @@ def ensure_local_server(
     base = f"http://127.0.0.1:{port}"
     log_path = SERVER_LOG if not api_bind else SERVER_LOG.with_name(f"harness-api-{port}.log")
     model_id = model["id"]
+    ov = get_model_llama_override(model_id)
+    if ctx_size is None:
+        ctx_size = ov.get("ctx_size")
     override = (compute_override or "auto").strip().lower()
 
     resolved_gguf = hs.resolve_model_gguf_for_bench(model, models_dir)
@@ -1530,13 +1656,14 @@ def ensure_local_server(
             print(f"Reusing already-running local model server ({model_id}) on http://127.0.0.1:8080{detail}")
             if (
                 override != "auto"
+                or ov
                 or launch_config is not None
                 or (r_slots is not None and int(r_slots) != eff_slots)
                 or (r_ctx is not None and int(r_ctx) != ctx_per_slot)
             ):
                 hs.notice(
                     "WARNING: Existing llama-server is being reused as-is; it may NOT reflect your current "
-                    "compute mode, tuned benchmark config, slots, or context size. Stop it to apply changes."
+                    "compute mode, per-model settings, tuned config, slots, or context size. Stop it to apply changes."
                 )
             if r_ctx is not None and int(r_ctx) > 0:
                 ctx_per_slot = int(r_ctx)
@@ -1562,7 +1689,7 @@ def ensure_local_server(
         and hs.has_launcher_installed(model)
         and eff_slots <= 2  # stock launcher scripts only cover 1 or 2 slots
     )
-    use_launcher = should_use_custom_launcher(
+    use_launcher = not ov and should_use_custom_launcher(
         model,
         override,
         launch_config,
@@ -1571,6 +1698,8 @@ def ensure_local_server(
     )
     if has_custom_launcher and not use_launcher:
         reason = f"COMPUTE_MODE={override}" if override != "auto" else "saved tuned benchmark"
+        if ov:
+            reason = "per-model settings"
         print(f"Bypassing custom launcher script to apply {reason} directly via llama-server.")
     elif has_custom_launcher and use_launcher and (override != "auto" or launch_config is not None):
         hs.notice(
@@ -1599,7 +1728,7 @@ def ensure_local_server(
             sys.exit(1)
         cmd_prefix, extra_env, rt_label = runtime
         supports_fit = hw._probe_llama_server_supports_fit(cmd_prefix, extra_env)
-        threads = hs.detect_threads()
+        threads = ov.get("threads") or hs.detect_threads()
         cmd = list(cmd_prefix) + [
             "--model",
             str(mpath),
@@ -1615,24 +1744,22 @@ def ensure_local_server(
             str(threads),
             "--threads-batch",
             str(threads),
-            "--batch-size",
-            "512",
-            "--ubatch-size",
-            "256",
             "--parallel",
             str(eff_slots),
             "--kv-unified",
             "--slot-prompt-similarity",
             "0.5",
-            "--flash-attn",
-            "on",
-            "--cache-type-k",
-            "q8_0",
-            "--cache-type-v",
-            "q8_0",
             "--jinja",
         ]
-        if strict_compute:
+        for key, default in _LLAMA_DEFAULTS.items():
+            cmd.extend([_LLAMA_FLAGS[key], str(ov.get(key, default))])
+        if "n_gpu_layers" in ov:
+            ngl = ov["n_gpu_layers"]
+            mode = "CPU" if ngl == 0 else "GPU" if ngl >= 999 else "Combined"
+            launch_config = None
+            compute_flags = ["--n-gpu-layers", str(ngl)]
+            compute_note = None
+        elif strict_compute:
             # Explicit serve modes must not be replaced by tuned or automatic offload.
             mode = {"gpu": "GPU", "cpu": "CPU", "combined": "Combined"}[override]
             if override == "combined":
@@ -1660,11 +1787,27 @@ def ensure_local_server(
         mcp_cfg = Path(os.path.expanduser(mcp_cfg_raw)) if mcp_cfg_raw else (Path.home() / "AI" / "mcp" / "servers.json")
         if not api_bind and mcp_cfg.is_file():
             cmd.extend(["--mcp-servers-config", str(mcp_cfg)])
-        cmd.extend(model.get("extra_flags") or [])
+        for key in ("temp", "top_p", "min_p"):
+            if key in ov:
+                cmd.extend([_LLAMA_FLAGS[key], str(ov[key])])
+        # Skip catalog defaults already supplied by Harness or the user's extra flags.
+        extra_args = shlex.split(ov.get("extra_args", ""))
+        supplied = {arg.partition("=")[0] for arg in cmd + extra_args if arg.startswith("--")}
+        supplied.update({"--fit", "--fit-target", "--n-gpu-layers"})
+        flags = iter(model.get("extra_flags") or [])
+        for arg in flags:
+            if arg.partition("=")[0] in supplied:
+                if "=" not in arg:
+                    next(flags, None)
+            else:
+                cmd.append(arg)
         env = hs.augmented_env()
         env.update(extra_env)
         if api_key:
             cmd.extend(["--api-key", api_key])
+        if ov:
+            cmd.extend(extra_args)
+            print(f"Applying custom llama.cpp settings for {model_id}: {', '.join(ov)}")
         print(
             f"Starting local model server ({model['label']}, mode {mode}, "
             f"ctx {ctx_total}, slots {eff_slots}) via {rt_label} ..."
@@ -1700,7 +1843,8 @@ def ensure_local_server(
                 return ctx_per_slot, usable_slots
             if _SERVER_PROC.poll() is not None:
                 tail = _tail_log(log_path, 30)
-                if not strict_compute and oom_retries < 2 and not use_launcher and _is_oom_server_log(tail):
+                if (not strict_compute and "n_gpu_layers" not in ov and oom_retries < 2
+                        and not use_launcher and _is_oom_server_log(tail)):
                     step = _build_oom_reduced_offload_or_ctx_cmd(cmd, eff_slots, supports_fit)
                     if step is not None and (ctx_size is None or step[1] is None):
                         fallback_cmd, new_ctx_per_slot, reason = step
@@ -3419,6 +3563,65 @@ def _wipe_session_traces_menu() -> None:
             _invalid_option()
 
 
+def advanced_llama_menu() -> None:
+    hs.clear_screen()
+    models = local_api_models(get_models_dir(load_env_vars()))
+    if not models:
+        print("No local models installed. Use 'harness models' to download one.")
+        hs.pause_enter()
+        return
+    ids = list(models)
+    keys = list(_LLAMA_FIELDS)
+    while True:
+        hs.clear_screen()
+        hs.section("Advanced llama.cpp server config (per-model)")
+        saved = load_llama_overrides()
+        for i, mid in enumerate(ids, 1):
+            hs.option(i, mid + (" [custom]" if mid in saved else ""))
+        choice = hs.read_prompt("Select model (Enter to go back): ").strip()
+        if not choice:
+            return
+        if not choice.isdecimal() or not 1 <= int(choice) <= len(ids):
+            _invalid_option()
+            continue
+        mid = ids[int(choice) - 1]
+        cfg = saved.get(mid, {})
+        defaults = {
+            "ctx_size": "model and hardware", "n_gpu_layers": "compute mode and hardware",
+            "threads": hs.detect_threads(), **_LLAMA_DEFAULTS,
+            "extra_args": "none",
+        }
+        flags = models[mid].get("extra_flags") or []
+        for key in ("temp", "top_p", "min_p"):
+            flag = _LLAMA_FLAGS[key]
+            defaults[key] = flags[flags.index(flag) + 1] if flag in flags else "server default"
+        while True:
+            hs.clear_screen()
+            hs.section(f"llama.cpp settings — {mid}")
+            print("Changes apply on the next server start.")
+            for i, key in enumerate(keys, 1):
+                hs.option(i, f"{_LLAMA_FIELDS[key]}: {cfg.get(key, 'Auto')}  [Auto: {defaults[key]}]")
+            hs.option(len(keys) + 1, "Reset this model to Auto defaults")
+            choice = hs.read_prompt("Edit setting (Enter to go back): ").strip()
+            if not choice:
+                break
+            try:
+                if choice == str(len(keys) + 1):
+                    if hs.read_prompt("Reset all settings for this model? [y/N]: ").strip().lower() in ("y", "yes"):
+                        clear_model_llama_override(mid)
+                        cfg = {}
+                elif choice.isdecimal() and 1 <= int(choice) <= len(keys):
+                    key = keys[int(choice) - 1]
+                    value = hs.read_prompt(f"{_LLAMA_FIELDS[key]} (auto to reset, Enter to keep): ").strip()
+                    if value:
+                        cfg = set_model_llama_override(mid, {**cfg, key: value})
+                else:
+                    _invalid_option()
+            except (OSError, ValueError) as exc:
+                hs.notice(f"Could not save settings: {exc}")
+                hs.pause_enter()
+
+
 def settings_menu() -> None:
     while True:
         hs.clear_screen()
@@ -3466,8 +3669,9 @@ def settings_menu() -> None:
         hs.option(10, "Update Harness (check & pull latest updates)")
         hs.option(11, "Change interface (CLI / Frontend)")
         hs.option(12, "Change execution mode (Focused / Parallel)")
-        hs.option(13, "Back")
-        choice = hs.read_prompt("Choose [1-13]: ").strip()
+        hs.option(13, "Advanced llama.cpp server config (per-model)")
+        hs.option(14, "Back")
+        choice = hs.read_prompt("Choose [1-14]: ").strip()
         if choice == "1":
             select_agent_stack_menu()
         elif choice == "2":
@@ -3501,6 +3705,8 @@ def settings_menu() -> None:
         elif choice == "12":
             select_execution_mode_menu()
         elif choice == "13":
+            advanced_llama_menu()
+        elif choice == "14":
             return
         else:
             _invalid_option()

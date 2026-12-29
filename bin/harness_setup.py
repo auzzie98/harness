@@ -1406,7 +1406,7 @@ def clear_screen() -> None:
     if IS_WINDOWS:
         os.system("cls")
     else:
-        sys.stdout.write("\033[3J\033[2J\033[H")
+        sys.stdout.write("\033[2J\033[3J\033[H")
         sys.stdout.flush()
 
 
@@ -2250,7 +2250,7 @@ def _install_opencode_windows() -> bool:
     machine = platform.machine().lower()
     arch_tokens = ("arm64", "aarch64") if "arm" in machine or "aarch64" in machine else ("x64", "amd64", "x86_64")
     api_url = "https://api.github.com/repos/anomalyco/opencode/releases/latest"
-    section("Installing OpenCode v2 (Windows standalone CLI)")
+    section("Installing OpenCode v2 (AI coding engine)")
     try:
         req = urllib.request.Request(api_url, headers={"User-Agent": USER_AGENT, "Accept": "application/vnd.github+json"})
         with _urlopen(req, timeout=20) as resp:
@@ -2290,11 +2290,11 @@ def _install_opencode_windows() -> bool:
             print(f"Installed OpenCode to {dest_dir / 'opencode.exe'}")
             return True
     except Exception as exc:
-        notice(f"NOTE: Direct GitHub release download failed ({exc}). Trying npm fallback...", file=sys.stderr)
+        notice(f"NOTE: Direct download failed ({exc}). Trying npm installer instead...", file=sys.stderr)
 
     npm_bin = shutil.which("npm", path=augmented_env().get("PATH", ""))
     if npm_bin:
-        return _run_install_cmd([npm_bin, "install", "-g", "@opencode/cli"], "OpenCode v2 (via npm)")
+        return _run_install_cmd([npm_bin, "install", "-g", "@opencode/cli"], "OpenCode v2 (AI coding engine via npm)")
 
     notice(
         "ERROR: Could not automatically install OpenCode on Windows.\n"
@@ -2311,7 +2311,7 @@ def install_opencode() -> bool:
     if not shutil.which("curl"):
         notice("ERROR: 'curl' is required to install OpenCode. Install curl and retry.", file=sys.stderr)
         return False
-    ok = _run_install_cmd(["bash", "-c", "curl -fsSL https://opencode.ai/v2/install | bash"], "OpenCode v2")
+    ok = _run_install_cmd(["bash", "-c", "curl -fsSL https://opencode.ai/v2/install | bash"], "OpenCode v2 (AI coding engine)")
     return ok and find_opencode() is not None
 
 
@@ -2319,13 +2319,13 @@ def install_llama_cpp() -> bool:
     if IS_WINDOWS:
         ok = _run_install_cmd(
             ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", "irm https://llama.app/install.ps1 | iex"],
-            "llama.cpp",
+            "llama.cpp (runs local AI models)",
         )
         return ok and find_llama_runtime() is not None
     if not shutil.which("curl"):
         notice("ERROR: 'curl' is required to install llama.cpp. Install curl and retry.", file=sys.stderr)
         return False
-    ok = _run_install_cmd(["sh", "-c", "curl -LsSf https://llama.app/install.sh | sh"], "llama.cpp")
+    ok = _run_install_cmd(["sh", "-c", "curl -LsSf https://llama.app/install.sh | sh"], "llama.cpp (runs local AI models)")
     return ok and find_llama_runtime() is not None
 
 
@@ -2333,13 +2333,13 @@ def install_uv() -> bool:
     if IS_WINDOWS:
         ok = _run_install_cmd(
             ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", "irm https://astral.sh/uv/install.ps1 | iex"],
-            "uv / uvx (MCP web tools, python-docx & desktop GUI)",
+            "uv / uvx (web tools, Word docs & Desktop App helper)",
         )
         return ok and find_uvx() is not None
     if not shutil.which("curl"):
         notice("ERROR: 'curl' is required to install uv. Install curl and retry.", file=sys.stderr)
         return False
-    ok = _run_install_cmd(["sh", "-c", "curl -LsSf https://astral.sh/uv/install.sh | sh"], "uv / uvx (MCP web tools, python-docx & desktop GUI)")
+    ok = _run_install_cmd(["sh", "-c", "curl -LsSf https://astral.sh/uv/install.sh | sh"], "uv / uvx (web tools, Word docs & Desktop App helper)")
     return ok and find_uvx() is not None
 
 
@@ -2501,8 +2501,8 @@ def install_os_shortcuts(workspace: Path) -> bool:
             if icon_path.is_file():
                 lines.append(f"Icon={icon_path}")
             desktop_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
-            print(f"Installed CLI symlink: {link_path}")
-            print(f"Installed desktop entry: {desktop_file}")
+            print(f"Added 'harness' terminal command: {link_path}")
+            print(f"Added Harness to Applications menu: {desktop_file}")
             return True
         except OSError as exc:
             notice(f"ERROR: Could not create Linux shortcuts: {exc}", file=sys.stderr)
@@ -2613,7 +2613,7 @@ def download_model(model: dict, models_dir: Path) -> bool:
     hf_token = (os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN") or "").strip()
     source = resolve_hf_source(model, hf_token=hf_token, skip_direct=False)
     if source is None:
-        notice(f"ERROR: Could not resolve a Hugging Face GGUF source for '{model['id']}'.", file=sys.stderr)
+        notice(f"ERROR: Could not find a downloadable model file on Hugging Face for '{model['id']}'.", file=sys.stderr)
         return False
 
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -2657,13 +2657,13 @@ def download_model(model: dict, models_dir: Path) -> bool:
             resp = _open_stream(url, offset)
         except urllib.error.HTTPError as exc:
             if exc.code == 416 and offset > 0:
-                print("Partial file offset invalid (HTTP 416); restarting download cleanly...")
+                print("Previous partial download could not be resumed; restarting cleanly...")
                 offset = 0
                 if part.exists():
                     part.unlink()
                 resp = _open_stream(url, 0)
             elif exc.code == 404:
-                print("Direct filename returned 404; searching Hugging Face repos for matching GGUF...")
+                print("Direct download link not found; searching Hugging Face for a matching model file...")
                 fallback = resolve_hf_source(model, hf_token=hf_token, skip_direct=True)
                 if fallback is None:
                     raise
@@ -2749,7 +2749,7 @@ def download_model(model: dict, models_dir: Path) -> bool:
         print(f"  {status_badge(True)} {model['label']} ({_format_bytes(final_size)}) -> {dest}")
         print(
             f"Tip: Run 'harness bench --local-model {model['id']}' "
-            "(or Tests & Benchmarks) to tune GPU/RAM offload for your hardware."
+            "(or Tests & Benchmarks) to optimize speed for your computer."
         )
         return True
 
@@ -2791,7 +2791,7 @@ def print_doctor(workspace: Path, models_dir: Path) -> None:
     field("CPU Threads", f"{detect_threads()} (default for llama.cpp)")
     field("OpenCode", status_badge(bool(opencode), opencode))
     field("llama.cpp", status_badge(bool(llama_rt), llama_rt[2] if llama_rt else ""))
-    field("llama-bench", status_badge(bool(llama_bench), llama_bench[2] if llama_bench else "", "live tok/s benchmark"))
+    field("llama-bench", status_badge(bool(llama_bench), llama_bench[2] if llama_bench else "", "speed benchmark"))
     field("uv / uvx", status_badge(bool(uvx), uvx))
     field("pandoc", status_badge(bool(pandoc), pandoc))
     field("typst", status_badge(bool(typst), typst))
@@ -2891,10 +2891,10 @@ def run_model_installer_menu(
             heading = f"All Downloadable Models ({len(downloadable)})"
 
         print_banner(clear=False)
-        section(f"Model Installer — {heading}")
+        section(f"Download Offline AI Models — {heading}")
         if profile is not None:
             field("Hardware", hardware_summary(profile))
-        field("Models directory", models_dir)
+        field("Save folder", models_dir)
         avail = _width()
         if avail >= 112:
             print("\n  [a] All  [r] Recommended  |  [t1] Tiny 1-2B  [t2] Small 3-4B  [t3] Med 7-8B  [t4] Mid 9-16B  [t5] Large 20-35B\n")
@@ -2997,7 +2997,7 @@ def run_model_installer_menu(
                 speed_val = r["speed_full"] if use_full_speed else r["speed_short"]
                 catalog.row(r["idx"], r["label"], r["size"], r["status"], r["mode"], speed_val, r["role"])
 
-        print("\n  Enter model numbers (2 or 1,3), a filter (a/r/t1-t5 or keyword),")
+        print("\n  Type a number to download (e.g. 2 or 1,3), a filter (a/r/t1-t5 or search word),")
         print("  or 's' to go back.")
         try:
             raw = read_prompt("Choice: ").strip().lower()
@@ -3039,8 +3039,8 @@ def run_model_installer_menu(
         for m in selected:
             if not model_supports_tools(m):
                 notice(
-                    f"\nWARNING: {m['label']} does not support OpenAI tool calling "
-                    "(subagent delegation and agent tools will not work)."
+                    f"\nWARNING: {m['label']} cannot use agent tools "
+                    "(file editing, web search, and helper agents will not work with this model)."
                 )
                 if not _ask_yes_no("Download anyway?", default_yes=False):
                     continue
@@ -3048,7 +3048,7 @@ def run_model_installer_menu(
             if ev is not None and not ev["fits"]:
                 notice(
                     f"\nWARNING: {m['label']} (~{float(m.get('size_gib') or 0):.1f} GiB) "
-                    "is projected to exceed your available RAM/VRAM."
+                    "may be too large for your computer's memory (RAM/GPU) and could run slowly or fail to load."
                 )
                 if not _ask_yes_no("Download anyway?", default_yes=False):
                     continue
@@ -3077,12 +3077,12 @@ def run_setup_wizard(
     """First-run installer wizard: hardware test + tools + shortcuts + GUI + model download."""
     print_banner()
     section("First-run setup")
-    print("Gets your local environment ready (no agents needed):")
-    option(1, "Hardware test (CPU / GPU / Combined speed & fit)")
-    option(2, "OpenCode v2, llama.cpp, uv/uvx, pandoc & typst")
-    option(3, "OS shortcuts & Harness icon")
-    option(4, "Desktop GUI (PySide6, optional)")
-    option(5, "Download recommended local model(s) from Hugging Face (optional)")
+    print("Let's get Harness ready on this computer (5 quick steps):")
+    option(1, "Hardware check (measures your computer's speed & memory)")
+    option(2, "Core tools (AI engine, local model runner & document export)")
+    option(3, "App icon & terminal shortcut")
+    option(4, "Visual Desktop App (optional windowed interface)")
+    option(5, "Download an offline AI model (optional)")
     print("")
 
     # Ensure default Harness Projects folder exists outside the repo
@@ -3094,7 +3094,7 @@ def run_setup_wizard(
         notice(f"WARNING: Could not create projects folder: {exc}", file=sys.stderr)
 
     # Step 1/5: Hardware test
-    section("Step 1/5 — Hardware Test")
+    section("Step 1/5 — Hardware Check")
     hw_profile = hhw.load_hardware_profile()
     llama_rt = find_llama_runtime()
     llama_bench_rt = find_llama_bench()
@@ -3110,7 +3110,7 @@ def run_setup_wizard(
             verbose=True,
         )
     else:
-        field("Saved profile", hardware_summary(hw_profile))
+        field("Saved hardware", hardware_summary(hw_profile))
 
     # Step 2/5: Environment prerequisites
     has_opencode = find_opencode() is not None
@@ -3120,17 +3120,17 @@ def run_setup_wizard(
     has_typst = find_typst() is not None
     installed_new_llama = False
 
-    section("Step 2/5 — Environment Check")
-    field("OpenCode v2", status_badge(has_opencode))
-    field("llama.cpp", status_badge(has_llama))
-    field("uv / uvx", status_badge(has_uvx))
-    field("pandoc", status_badge(has_pandoc))
-    field("typst", status_badge(has_typst))
+    section("Step 2/5 — Core Tools")
+    field("OpenCode v2", f"{status_badge(has_opencode)}  (AI coding engine)")
+    field("llama.cpp", f"{status_badge(has_llama)}  (runs local AI models)")
+    field("uv / uvx", f"{status_badge(has_uvx)}  (web tools & Desktop App helper)")
+    field("pandoc", f"{status_badge(has_pandoc)}  (Word & PDF document export)")
+    field("typst", f"{status_badge(has_typst)}  (PDF document export)")
 
     missing_any = not (has_opencode and has_llama and has_uvx and has_pandoc and has_typst)
     if missing_any or force:
         if missing_any:
-            if _ask_yes_no("\nInstall missing standard Harness tools now?", default_yes=True):
+            if _ask_yes_no("\nDownload and install the missing Harness tools listed above now?", default_yes=True):
                 if not has_opencode:
                     install_opencode()
                 if not has_llama:
@@ -3143,8 +3143,8 @@ def run_setup_wizard(
                 if not has_typst:
                     install_typst()
         elif force:
-            print("\nAll standard tools are already installed.")
-            if _ask_yes_no("Re-run tool installers anyway?", default_yes=False):
+            print("\nAll required Harness tools are already installed.")
+            if _ask_yes_no("Re-download and reinstall these tools anyway?", default_yes=False):
                 install_opencode()
                 if install_llama_cpp():
                     installed_new_llama = True
@@ -3153,7 +3153,7 @@ def run_setup_wizard(
                 install_typst()
 
     if installed_new_llama:
-        print("\nRefreshing hardware profile with newly installed llama.cpp...")
+        print("\nUpdating hardware check with the newly installed local AI runner...")
         hw_profile = hhw.run_hardware_test(
             llama_server_rt=find_llama_runtime(),
             llama_bench_rt=find_llama_bench(),
@@ -3165,27 +3165,31 @@ def run_setup_wizard(
         )
 
     # Step 3/5: OS shortcut / PATH integration
-    section("Step 3/5 — OS Shortcuts")
+    section("Step 3/5 — App Icon & Terminal Shortcut")
     if IS_WINDOWS:
         if not shortcut_exists(workspace) or force:
             install_os_shortcuts(workspace)
         else:
-            print("  Desktop & Start Menu shortcuts already set up.")
+            print("  Desktop & Start Menu shortcuts are already set up.")
     elif IS_LINUX:
         if not shortcut_exists(workspace) or force:
-            if _ask_yes_no("Create 'harness' CLI symlink and desktop menu entry?", default_yes=True):
+            if _ask_yes_no(
+                "Add Harness to your Applications menu and let you type 'harness' in any terminal?",
+                default_yes=True,
+            ):
                 install_os_shortcuts(workspace)
         else:
-            print("  CLI symlink & desktop entry already set up.")
+            print("  Applications menu icon & 'harness' terminal command are already set up.")
     else:
-        print("  Skipped on this platform.")
+        print("  Not needed on this platform.")
 
     # Step 4/5: Optional Desktop GUI (PySide6)
-    section("Step 4/5 — Desktop GUI (Optional)")
+    section("Step 4/5 — Visual Desktop App (Optional)")
     env_cfg = _load_harness_env()
     if not env_cfg.get("INTERFACE") or force:
         install_gui = _ask_yes_no(
-            "Install the Harness Desktop GUI (PySide6) now? (Optional — you can also use the terminal CLI)",
+            "Install the visual Desktop App (windowed interface) now? "
+            "(Optional — skip to use the text menu in terminal)",
             default_yes=False,
         )
         if install_gui:
@@ -3200,12 +3204,12 @@ def run_setup_wizard(
             except OSError:
                 pyside_ok = False
             if pyside_ok:
-                print("  " + paint("[OK]", "32") + " PySide6 is already installed.")
+                print("  " + paint("[OK]", "32") + " Visual Desktop App components are already installed.")
             else:
                 aug_env = augmented_env()
                 uv_bin = shutil.which("uv", path=aug_env.get("PATH"))
                 if uv_bin:
-                    print("  Downloading and caching PySide6-Essentials via uv (first run may take a minute)...")
+                    print("  Downloading visual Desktop App components (first time may take a minute)...")
                     try:
                         res = subprocess.run(
                             [uv_bin, "run", "--with", "PySide6-Essentials", "python", "-c", "import PySide6"],
@@ -3213,50 +3217,55 @@ def run_setup_wizard(
                         )
                         if res.returncode == 0:
                             pyside_ok = True
-                            print("  " + paint("[OK]", "32") + " Harness Desktop GUI (PySide6) is ready.")
+                            print("  " + paint("[OK]", "32") + " Visual Desktop App is ready.")
                         else:
                             notice(
-                                f"WARNING: PySide6-Essentials pre-install exited with code {res.returncode}. "
+                                f"WARNING: Could not finish installing Desktop App components (exit code {res.returncode}). "
                                 "You can retry later from Settings."
                             )
                     except OSError as exc:
-                        notice(f"WARNING: Could not run uv to install PySide6-Essentials: {exc}")
+                        notice(f"WARNING: Could not run the 'uv' helper to install the Desktop App: {exc}")
                 else:
                     notice(
-                        "WARNING: 'uv' was not found on PATH; cannot pre-install PySide6-Essentials automatically."
+                        "WARNING: The 'uv' helper tool is not installed, so the Desktop App could not be set up automatically."
                     )
             if not pyside_ok:
-                notice("Desktop GUI unavailable. Keeping the Terminal CLI as the default interface.")
+                notice("WARNING: Visual Desktop App could not be set up. Using the terminal text menu as default.")
             use_gui_default = pyside_ok and _ask_yes_no(
-                "Set the Desktop GUI as your default interface when launching Harness?",
+                "Open the visual Desktop App by default when you launch Harness?",
                 default_yes=True,
             )
             chosen_iface = "frontend" if use_gui_default else "cli"
             _save_harness_env_key("INTERFACE", chosen_iface)
-            field("Default interface", "Desktop GUI (frontend)" if chosen_iface == "frontend" else "Terminal CLI (cli)")
+            field("Default mode", "Visual Desktop App" if chosen_iface == "frontend" else "Terminal text menu")
         else:
             _save_harness_env_key("INTERFACE", "cli")
-            print("  Using Terminal CLI (you can enable the Desktop GUI anytime in settings).")
+            print("  Using the terminal text menu (you can switch to the visual Desktop App anytime in Settings).")
     else:
-        field("Saved interface", env_cfg.get("INTERFACE", "cli"))
+        saved_iface = env_cfg.get("INTERFACE", "cli")
+        field("Saved mode", {"frontend": "Visual Desktop App", "cli": "Terminal text menu"}.get(saved_iface, saved_iface))
 
     # Step 5/5: Starter / recommended model download (optional)
     installed = get_installed_models(models_dir)
     selected_model: Optional[str] = None
     if len(installed) == 0 or force:
-        section(f"Step 5/5 — Local Models ({len(installed)} installed, optional)")
-        if _ask_yes_no("Download a local GGUF model now? (Skip to use any cloud/local API or install later)", default_yes=False):
+        section(f"Step 5/5 — Offline AI Models ({len(installed)} installed, optional)")
+        if _ask_yes_no(
+            "Download an offline AI model to run on this computer now? "
+            "(Optional — skip if you plan to connect an API key or download later)",
+            default_yes=False,
+        ):
             selected_model = run_model_installer_menu(
                 models_dir,
                 on_model_installed=on_model_installed,
                 hw_profile=hw_profile,
             )
         else:
-            print("  Skipped local model download. You can add an API profile or install models anytime from the menu.")
+            print("  Skipped model download. You can connect a cloud API key or download offline models anytime from the main menu.")
     else:
-        section(f"Step 5/5 — Local Models: {len(installed)} already installed.")
+        section(f"Step 5/5 — Offline AI Models: {len(installed)} already installed.")
 
-    print("\n  " + paint("[OK]", "32") + " Setup complete.")
-    print("Note: Harness runs 100% locally by default. To optionally use your own")
-    print("OpenAI-compatible cloud API for Developer, run 'harness settings'.")
+    print("\n  " + paint("[OK]", "32") + " Setup complete!")
+    print("Note: Harness runs 100% on your computer by default. If you ever want to")
+    print("connect a cloud AI API key instead, open Settings (or run 'harness settings').")
     return selected_model

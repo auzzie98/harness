@@ -834,6 +834,8 @@ class HarnessMainWindow(QMainWindow):
         self.cfg = hc.load_env_vars()
         self.agents: list[dict] = []
         self.skills: list[str] = []
+        self.hw_profile = None
+        self.llama_models: dict[str, dict] = {}
         self.active_proc: Optional[QProcess] = None
         self.switch_to_cli_requested = False
         self.shown_agent_id = ""
@@ -868,6 +870,9 @@ class HarnessMainWindow(QMainWindow):
         proj_row = QHBoxLayout()
         self.launch_project = QComboBox()
         self.launch_project.setEditable(True)
+        self.launch_project.setToolTip(
+            "Folder containing the project or codebase you want Harness to work in."
+        )
         self.launch_project.currentTextChanged.connect(self._update_launch_preview)
         btn_browse_proj = QPushButton("Browse...")
         btn_browse_proj.clicked.connect(self._browse_launch_project)
@@ -876,6 +881,9 @@ class HarnessMainWindow(QMainWindow):
         form.addRow("Project Directory:", proj_row)
 
         self.launch_stack = QComboBox()
+        self.launch_stack.setToolTip(
+            "Choose which team of AI roles works on your project (e.g., Solo assistant, Dual planner + coder, or Full Team)."
+        )
         self.launch_stack.currentIndexChanged.connect(self._on_launch_stack_changed)
         stack_row = QHBoxLayout()
         btn_stacks = QPushButton("Manage Stacks...")
@@ -896,17 +904,28 @@ class HarnessMainWindow(QMainWindow):
         form.addRow("Active Roles:", self.launch_stack_info)
 
         self.launch_mode = QComboBox()
-        self.launch_mode.addItem("Local (100% local llama.cpp)", "local")
-        self.launch_mode.addItem("Hybrid API (API worker/dev + local team)", "api")
-        self.launch_mode.addItem("Cloud API (all agents on saved API profile)", "cloud")
+        self.launch_mode.addItem("Local (runs 100% privately on your PC)", "local")
+        self.launch_mode.addItem("Hybrid API (cloud AI for heavy coding + local AI for the rest)", "api")
+        self.launch_mode.addItem("Cloud API (all agents use your saved cloud API profile)", "cloud")
+        self.launch_mode.setToolTip(
+            "Local: runs privately and free on your own PC.\n"
+            "Hybrid API: uses a cloud API for heavy coding while keeping other roles local.\n"
+            "Cloud API: sends all roles to your saved cloud API profile."
+        )
         self.launch_mode.currentIndexChanged.connect(self._on_launch_stack_changed)
         form.addRow("Run Mode:", self.launch_mode)
 
         self.launch_local_model = QComboBox()
+        self.launch_local_model.setToolTip(
+            "Local AI model to run on your PC (used in Local and Hybrid API modes)."
+        )
         self.launch_local_model.currentIndexChanged.connect(self._update_launch_preview)
         form.addRow("Local Model:", self.launch_local_model)
 
         self.launch_api_profile = QComboBox()
+        self.launch_api_profile.setToolTip(
+            "Saved cloud API provider and key to use (used in Hybrid API and Cloud API modes)."
+        )
         self.launch_api_profile.currentIndexChanged.connect(self._update_launch_preview)
         form.addRow("API Profile:", self.launch_api_profile)
 
@@ -927,7 +946,8 @@ class HarnessMainWindow(QMainWindow):
         btn_launch = QPushButton("Launch Harness in Terminal")
         btn_launch.setObjectName("primary")
         btn_launch.clicked.connect(self._launch_session)
-        btn_open_cli = QPushButton("Switch to CLI && Exit")
+        btn_open_cli = QPushButton("Switch to Terminal Menu && Exit")
+        btn_open_cli.setToolTip("Close this Desktop App and switch back to the text-based Terminal Menu.")
         btn_open_cli.clicked.connect(self._switch_to_cli)
         btn_refresh = QPushButton("Refresh")
         btn_refresh.clicked.connect(self.reload_all)
@@ -966,9 +986,9 @@ class HarnessMainWindow(QMainWindow):
         self.launch_execution.setCurrentIndex(self.launch_execution.findData(execution))
         self.launch_execution.setEnabled(not is_solo)
         self.launch_execution.setToolTip(
-            "Parallel execution is only available for multi-agent stacks (Dual / Full Team)."
+            "Solo uses one agent, so it always runs in Focused mode. Switch to a multi-agent stack (Dual or Full Team) for Parallel mode."
             if is_solo
-            else ""
+            else "Focused runs one AI role at a time for maximum memory; Parallel runs multiple roles simultaneously when your hardware has room."
         )
         cloud = run_mode == "cloud" or (run_mode == "api" and not spec["supports_hybrid"])
         slots = 0 if cloud else hc.requested_slots(sid, execution)
@@ -1530,20 +1550,35 @@ class HarnessMainWindow(QMainWindow):
         grid.addWidget(self.api_model, 0, 1, 1, 5)
 
         self.api_bind = QComboBox()
-        self.api_bind.addItem("Localhost only (127.0.0.1)", "127.0.0.1")
-        self.api_bind.addItem("LAN & VMs (0.0.0.0)", "0.0.0.0")
+        self.api_bind.addItem("This PC only (127.0.0.1)", "127.0.0.1")
+        self.api_bind.addItem("Local network & VMs (0.0.0.0)", "0.0.0.0")
+        self.api_bind.setToolTip(
+            "Choose whether only apps on this PC can reach the server, or other devices on your local network and VMs can connect too."
+        )
         self.api_port = QSpinBox()
         self.api_port.setRange(1024, 65535)
         self.api_port.setValue(8080)
+        self.api_port.setToolTip(
+            "Network port number for the local API server (default 8080). Change only if another app is already using this port."
+        )
         self.api_ctx = QSpinBox()
         self.api_ctx.setRange(1, 2147483647)
         self.api_ctx.setSingleStep(1024)
+        self.api_ctx.setToolTip(
+            "How much conversation and code the model can remember at once (in tokens). Higher values use more memory; the default is auto-sized for your hardware."
+        )
         self.api_compute = QComboBox()
         for label, mode in COMPUTE_MODES:
             self.api_compute.addItem(label, mode)
+        self.api_compute.setToolTip(
+            "Choose whether to run the model on your graphics card (GPU), system memory (CPU), or both. Auto (Optimal) is recommended."
+        )
         self.api_key = QLineEdit()
         self.api_key.setEchoMode(QLineEdit.Password)
-        self.api_key.setPlaceholderText("Optional — leave blank for no auth")
+        self.api_key.setPlaceholderText("Optional — leave blank for no password")
+        self.api_key.setToolTip(
+            "Optional password required by apps connecting to this API. Leave blank if you only use it privately on this PC."
+        )
         for col, (label, field) in enumerate((("Bind Address", self.api_bind), ("Port", self.api_port),
                                               ("Context Size", self.api_ctx))):
             grid.addWidget(QLabel(label), 1, col * 2)
@@ -1650,7 +1685,7 @@ class HarnessMainWindow(QMainWindow):
                 values["LAN"] = lan_url
         for label, (field, copy) in self.api_endpoints.items():
             field.setText(values.get(label, ""))
-            unavailable = "LAN IP unavailable" if lan_url else "Localhost only"
+            unavailable = "LAN IP unavailable" if lan_url else "This PC only"
             field.setPlaceholderText(unavailable if ready else "Offline")
             copy.setEnabled(bool(field.text()))
 
@@ -1730,6 +1765,12 @@ class HarnessMainWindow(QMainWindow):
     # ----- Tab 5: Settings -----
 
     def _build_settings_tab(self) -> QWidget:
+        self.settings_tabs = QTabWidget()
+        self.settings_tabs.addTab(self._build_general_settings_subtab(), "General")
+        self.settings_tabs.addTab(self._build_llama_settings_subtab(), "Advanced llama.cpp")
+        return self.settings_tabs
+
+    def _build_general_settings_subtab(self) -> QWidget:
         root = QWidget()
         layout = QVBoxLayout(root)
         layout.setSpacing(10)
@@ -1739,21 +1780,29 @@ class HarnessMainWindow(QMainWindow):
         form.setLabelAlignment(Qt.AlignRight)
 
         self.set_interface = QComboBox()
-        self.set_interface.addItem("CLI (terminal menu, default)", "cli")
-        self.set_interface.addItem("Frontend (this standalone desktop app)", "frontend")
+        self.set_interface.addItem("Terminal Menu (text, default)", "cli")
+        self.set_interface.addItem("Desktop App (windowed)", "frontend")
+        self.set_interface.setToolTip(
+            "Choose which interface opens when you launch Harness: the text-based Terminal Menu or this windowed Desktop App."
+        )
         form.addRow("Interface Mode:", self.set_interface)
 
         self.set_stack = QComboBox()
         for sid in ("team", "dual", "solo"):
             self.set_stack.addItem(hc.AGENT_STACKS[sid]["label"], sid)
+        self.set_stack.setToolTip("Default AI agent team pre-selected when launching Harness.")
         form.addRow("Default Agent Stack:", self.set_stack)
 
         self.set_local_model = QComboBox()
+        self.set_local_model.setToolTip("Default local AI model used in Local and Hybrid API modes.")
         form.addRow("Default Local Model:", self.set_local_model)
 
         self.set_compute = QComboBox()
         for label, mode in COMPUTE_MODES:
             self.set_compute.addItem(label, mode)
+        self.set_compute.setToolTip(
+            "Hardware preference for local models (GPU, CPU, or both). Auto (Optimal) is recommended."
+        )
         form.addRow("Compute Mode:", self.set_compute)
 
         proj_row = QHBoxLayout()
@@ -1772,7 +1821,6 @@ class HarnessMainWindow(QMainWindow):
         mod_row.addWidget(btn_m)
         form.addRow("Models Directory:", mod_row)
 
-
         layout.addWidget(box)
 
         api_box = QGroupBox("Saved API Profiles (private in ~/.config/opencode/api-profiles.json)")
@@ -1780,7 +1828,7 @@ class HarnessMainWindow(QMainWindow):
         self.api_summary_label = QLabel("")
         self.api_summary_label.setWordWrap(True)
         self.api_summary_label.setStyleSheet("font-family: monospace; color: #a9b4c7;")
-        btn_api_cli = QPushButton("Manage API Profiles in CLI Settings...")
+        btn_api_cli = QPushButton("Manage API Profiles in Terminal Settings...")
         btn_api_cli.clicked.connect(lambda: self._spawn_tool_terminal(["settings"]))
         api_layout.addWidget(self.api_summary_label)
         api_layout.addWidget(btn_api_cli, 0, Qt.AlignLeft)
@@ -1790,7 +1838,8 @@ class HarnessMainWindow(QMainWindow):
         btn_save = QPushButton("Save Settings")
         btn_save.setObjectName("primary")
         btn_save.clicked.connect(self._save_settings)
-        btn_cli = QPushButton("Switch to CLI && Exit")
+        btn_cli = QPushButton("Switch to Terminal Menu && Exit")
+        btn_cli.setToolTip("Close this Desktop App and switch back to the text-based Terminal Menu.")
         btn_cli.clicked.connect(self._switch_to_cli)
         btn_update = QPushButton("Update Harness")
         btn_update.clicked.connect(self._update_harness_gui)
@@ -1805,6 +1854,380 @@ class HarnessMainWindow(QMainWindow):
         layout.addLayout(btn_row)
         layout.addStretch(1)
         return root
+
+    def _build_llama_settings_subtab(self) -> QWidget:
+        root = QWidget()
+        layout = QVBoxLayout(root)
+        layout.setSpacing(10)
+
+        model_row = QHBoxLayout()
+        model_row.addWidget(QLabel("Model:"))
+        self.llama_model = QComboBox()
+        self.llama_model.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.llama_model.currentIndexChanged.connect(self._load_llama_override_fields)
+        model_row.addWidget(self.llama_model, 1)
+        layout.addLayout(model_row)
+
+        self.llama_auto_note = QLabel("")
+        self.llama_auto_note.setWordWrap(True)
+        self.llama_auto_note.setStyleSheet(
+            "padding: 6px 8px; background: #111318; border: 1px solid #2b303b; color: #a9b4c7;"
+        )
+        layout.addWidget(self.llama_auto_note)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+
+        form_box = QGroupBox("Per-Model llama-server Settings")
+        box_layout = QVBoxLayout(form_box)
+        box_layout.setSpacing(10)
+
+        cols = QHBoxLayout()
+        cols.setSpacing(18)
+
+        left_form = QFormLayout()
+        left_form.setLabelAlignment(Qt.AlignRight)
+
+        self.llama_ctx = QSpinBox()
+        self.llama_ctx.setRange(0, 262144)
+        self.llama_ctx.setSingleStep(1024)
+        self.llama_ctx.setSpecialValueText("Auto")
+        self.llama_ctx.setToolTip(
+            "How much text the model can keep in memory at once (in tokens); higher uses more RAM/VRAM — leave at Auto for the safest fit."
+        )
+        left_form.addRow("Context Size:", self.llama_ctx)
+
+        self.llama_ngl = QSpinBox()
+        self.llama_ngl.setRange(-1, 999)
+        self.llama_ngl.setSpecialValueText("Auto (--fit)")
+        self.llama_ngl.setToolTip(
+            "How many model layers to load onto your graphics card for speed (0 = CPU only); leave at Auto (--fit) for the best automatic balance."
+        )
+        left_form.addRow("GPU Layers:", self.llama_ngl)
+
+        self.llama_threads = QSpinBox()
+        self.llama_threads.setRange(0, 256)
+        self.llama_threads.setSpecialValueText("Auto")
+        self.llama_threads.setToolTip(
+            "Number of CPU threads used for text generation; leave at Auto to match your processor automatically."
+        )
+        left_form.addRow("CPU Threads:", self.llama_threads)
+
+        self.llama_batch = QSpinBox()
+        self.llama_batch.setRange(0, 8192)
+        self.llama_batch.setSingleStep(64)
+        self.llama_batch.setSpecialValueText("Auto")
+        self.llama_batch.setToolTip(
+            "How many prompt tokens are processed together at once; leave at Auto unless you are tuning speed vs. memory."
+        )
+        left_form.addRow("Batch Size:", self.llama_batch)
+
+        self.llama_ubatch = QSpinBox()
+        self.llama_ubatch.setRange(0, 4096)
+        self.llama_ubatch.setSingleStep(64)
+        self.llama_ubatch.setSpecialValueText("Auto")
+        self.llama_ubatch.setToolTip(
+            "Smaller internal chunk size inside each batch to control peak memory use; leave at Auto for the safest results."
+        )
+        left_form.addRow("Micro-Batch (ubatch):", self.llama_ubatch)
+
+        self.llama_flash_attn = QComboBox()
+        self.llama_flash_attn.addItem("Auto", "")
+        self.llama_flash_attn.addItem("on", "on")
+        self.llama_flash_attn.addItem("off", "off")
+        self.llama_flash_attn.setToolTip(
+            "Speeds up long conversations and reduces memory use on supported GPUs; leave at Auto to enable only when safe."
+        )
+        left_form.addRow("Flash Attention:", self.llama_flash_attn)
+
+        right_form = QFormLayout()
+        right_form.setLabelAlignment(Qt.AlignRight)
+
+        self.llama_cache_k = QComboBox()
+        for label, val in (("Auto", ""), ("f16", "f16"), ("q8_0", "q8_0"), ("q4_0", "q4_0")):
+            self.llama_cache_k.addItem(label, val)
+        self.llama_cache_k.setToolTip(
+            "Compresses the model's short-term memory (keys) to save VRAM at larger context sizes; leave at Auto for best quality."
+        )
+        right_form.addRow("KV Cache K:", self.llama_cache_k)
+
+        self.llama_cache_v = QComboBox()
+        for label, val in (("Auto", ""), ("f16", "f16"), ("q8_0", "q8_0"), ("q4_0", "q4_0")):
+            self.llama_cache_v.addItem(label, val)
+        self.llama_cache_v.setToolTip(
+            "Compresses the model's short-term memory (values) to save VRAM at larger context sizes; leave at Auto for best quality."
+        )
+        right_form.addRow("KV Cache V:", self.llama_cache_v)
+
+        self.llama_temp = QDoubleSpinBox()
+        self.llama_temp.setDecimals(2)
+        self.llama_temp.setRange(-0.01, 2.0)
+        self.llama_temp.setSingleStep(0.05)
+        self.llama_temp.setSpecialValueText("Auto")
+        self.llama_temp.setToolTip(
+            "Controls how creative vs. predictable replies are (lower = focused, higher = varied); leave at Auto to use each agent's setting."
+        )
+        right_form.addRow("Temperature:", self.llama_temp)
+
+        self.llama_top_p = QDoubleSpinBox()
+        self.llama_top_p.setDecimals(2)
+        self.llama_top_p.setRange(0.0, 1.0)
+        self.llama_top_p.setSingleStep(0.05)
+        self.llama_top_p.setSpecialValueText("Auto")
+        self.llama_top_p.setToolTip(
+            "Limits word choices to the most likely options (nucleus sampling); leave at Auto for balanced, natural output."
+        )
+        right_form.addRow("Top-P:", self.llama_top_p)
+
+        self.llama_min_p = QDoubleSpinBox()
+        self.llama_min_p.setDecimals(2)
+        self.llama_min_p.setRange(-0.01, 1.0)
+        self.llama_min_p.setSingleStep(0.01)
+        self.llama_min_p.setSpecialValueText("Auto")
+        self.llama_min_p.setToolTip(
+            "Filters out very unlikely words relative to the top choice to reduce off-topic output; leave at Auto for the model's default."
+        )
+        right_form.addRow("Min-P:", self.llama_min_p)
+
+        cols.addLayout(left_form, 1)
+        cols.addLayout(right_form, 1)
+        box_layout.addLayout(cols)
+
+        extra_form = QFormLayout()
+        extra_form.setLabelAlignment(Qt.AlignRight)
+        self.llama_extra_args = QLineEdit()
+        self.llama_extra_args.setPlaceholderText("--reasoning-budget 0 --repeat-penalty 1.1")
+        self.llama_extra_args.setToolTip(
+            "Optional raw command-line flags passed directly to llama-server for power users; leave blank unless you need a specific flag."
+        )
+        extra_form.addRow("Extra llama-server Flags:", self.llama_extra_args)
+        box_layout.addLayout(extra_form)
+
+        self._llama_form_widgets = (
+            self.llama_ctx,
+            self.llama_ngl,
+            self.llama_threads,
+            self.llama_batch,
+            self.llama_ubatch,
+            self.llama_flash_attn,
+            self.llama_cache_k,
+            self.llama_cache_v,
+            self.llama_temp,
+            self.llama_top_p,
+            self.llama_min_p,
+            self.llama_extra_args,
+        )
+
+        scroll.setWidget(form_box)
+        layout.addWidget(scroll, 1)
+
+        btn_row = QHBoxLayout()
+        self.btn_llama_save = QPushButton("Save Model Overrides")
+        self.btn_llama_save.setObjectName("primary")
+        self.btn_llama_save.clicked.connect(self._save_llama_overrides)
+        self.btn_llama_reset = QPushButton("Reset Model to Auto")
+        self.btn_llama_reset.setObjectName("danger")
+        self.btn_llama_reset.clicked.connect(self._reset_llama_overrides)
+        btn_row.addWidget(self.btn_llama_save)
+        btn_row.addWidget(self.btn_llama_reset)
+        btn_row.addStretch(1)
+        layout.addLayout(btn_row)
+        return root
+
+    def _reload_llama_models(self, select_id: Optional[str] = None) -> None:
+        models_dir = hc.get_models_dir(self.cfg)
+        self.llama_models = hc.local_api_models(models_dir)
+        load_overrides = getattr(hc, "load_llama_overrides", None)
+        overrides = load_overrides() if callable(load_overrides) else {}
+        if not isinstance(overrides, dict):
+            overrides = {}
+        selected = (
+            select_id
+            if select_id is not None
+            else (self.llama_model.currentData() or self.cfg.get("LOCAL_MODEL_ID", ""))
+        )
+
+        self.llama_model.blockSignals(True)
+        self.llama_model.clear()
+        if not self.llama_models:
+            self.llama_model.addItem("(no local models installed)", "")
+        else:
+            for mid, model in self.llama_models.items():
+                badge = " [Custom]" if overrides.get(mid) else ""
+                self.llama_model.addItem(
+                    f"{model['label']} — {mid} ({model['size_gib']:.2f} GiB){badge}", mid
+                )
+            idx = self.llama_model.findData(selected)
+            self.llama_model.setCurrentIndex(idx if idx >= 0 else 0)
+        self.llama_model.blockSignals(False)
+        self._load_llama_override_fields()
+
+    def _reset_llama_form_to_auto(self) -> None:
+        self.llama_ctx.setValue(0)
+        self.llama_ngl.setValue(-1)
+        self.llama_threads.setValue(0)
+        self.llama_batch.setValue(0)
+        self.llama_ubatch.setValue(0)
+        self.llama_flash_attn.setCurrentIndex(0)
+        self.llama_cache_k.setCurrentIndex(0)
+        self.llama_cache_v.setCurrentIndex(0)
+        self.llama_temp.setValue(-0.01)
+        self.llama_top_p.setValue(0.0)
+        self.llama_min_p.setValue(-0.01)
+        self.llama_extra_args.setText("")
+
+    def _load_llama_override_fields(self) -> None:
+        model_id = self.llama_model.currentData() or ""
+        model = self.llama_models.get(model_id)
+        has_model = bool(model)
+        self.btn_llama_save.setEnabled(has_model)
+        self.btn_llama_reset.setEnabled(has_model)
+        for widget in self._llama_form_widgets:
+            widget.setEnabled(has_model)
+
+        self._reset_llama_form_to_auto()
+        if not has_model:
+            self.llama_auto_note.setText(
+                "No local models installed. Download a GGUF model in Models & Diagnostics, then refresh."
+            )
+            return
+
+        auto_parts: list[str] = []
+        try:
+            mode = hc.get_compute_mode(self.cfg)
+            hw_prof = self.hw_profile or hw.load_hardware_profile()
+            if hw_prof is None:
+                hw_prof = hw.detect_hardware()
+                self.hw_profile = hw_prof
+            memory = hw.probe_live_memory(hw_prof)
+            path = hs.resolve_model_gguf_for_bench(model, hc.get_models_dir(self.cfg))
+            fit = hc.evaluate_server_model(model, hw_prof, mode, 1, path, memory)
+            _, ctx = hc.resolve_server_slots(model, 1, fit)
+            strategy = {
+                "GPU": "GPU offload (--fit on)",
+                "Combined": "Hybrid GPU+RAM (--fit on)",
+                "CPU": "CPU only (-ngl 0)",
+            }.get(fit.get("mode"), "Auto (--fit on)")
+            auto_parts.append(f"Auto optimal for {model_id}: {strategy} · {ctx} ctx")
+            if memory.get("vram_total_gib"):
+                auto_parts.append(f"{memory['vram_free_gib']:.1f} GiB VRAM free")
+            auto_parts.append(f"{memory['ram_avail_gib']:.1f} GiB RAM available")
+        except Exception:
+            auto_parts.append(f"Auto optimal defaults active for {model_id}")
+        self.llama_auto_note.setText(
+            " · ".join(auto_parts)
+            + "\nLeave any field at Auto / blank for Harness's safest default. Hover over any field to see what it does."
+        )
+
+        get_override = getattr(hc, "get_model_llama_override", None)
+        ov = get_override(model_id) if callable(get_override) else {}
+        if not isinstance(ov, dict):
+            return
+
+        def _set_int(spin: QSpinBox, key: str, default: int) -> None:
+            val = ov.get(key)
+            if val is None or val == "auto":
+                spin.setValue(default)
+                return
+            try:
+                spin.setValue(int(val))
+            except (TypeError, ValueError):
+                spin.setValue(default)
+
+        def _set_float(spin: QDoubleSpinBox, key: str, default: float) -> None:
+            val = ov.get(key)
+            if val is None or val == "auto":
+                spin.setValue(default)
+                return
+            try:
+                spin.setValue(float(val))
+            except (TypeError, ValueError):
+                spin.setValue(default)
+
+        _set_int(self.llama_ctx, "ctx_size", 0)
+        _set_int(self.llama_ngl, "n_gpu_layers", -1)
+        _set_int(self.llama_threads, "threads", 0)
+        _set_int(self.llama_batch, "batch_size", 0)
+        _set_int(self.llama_ubatch, "ubatch_size", 0)
+        for key, combo in (
+            ("flash_attn", self.llama_flash_attn),
+            ("cache_type_k", self.llama_cache_k),
+            ("cache_type_v", self.llama_cache_v),
+        ):
+            val = ov.get(key)
+            val_str = "" if val in (None, "", "auto") else str(val)
+            idx = combo.findData(val_str)
+            combo.setCurrentIndex(idx if idx >= 0 else 0)
+        _set_float(self.llama_temp, "temp", -0.01)
+        _set_float(self.llama_top_p, "top_p", 0.0)
+        _set_float(self.llama_min_p, "min_p", -0.01)
+        self.llama_extra_args.setText(str(ov.get("extra_args") or ""))
+
+    def _save_llama_overrides(self) -> None:
+        model_id = self.llama_model.currentData() or ""
+        if not model_id:
+            return
+        set_override = getattr(hc, "set_model_llama_override", None)
+        if not callable(set_override):
+            QMessageBox.warning(
+                self, "Unavailable", "Per-model llama.cpp override helpers are not available in harness_cli."
+            )
+            return
+        cfg: dict = {}
+        if self.llama_ctx.value() > 0:
+            cfg["ctx_size"] = self.llama_ctx.value()
+        if self.llama_ngl.value() >= 0:
+            cfg["n_gpu_layers"] = self.llama_ngl.value()
+        if self.llama_threads.value() > 0:
+            cfg["threads"] = self.llama_threads.value()
+        if self.llama_batch.value() > 0:
+            cfg["batch_size"] = self.llama_batch.value()
+        if self.llama_ubatch.value() > 0:
+            cfg["ubatch_size"] = self.llama_ubatch.value()
+        if self.llama_flash_attn.currentData():
+            cfg["flash_attn"] = self.llama_flash_attn.currentData()
+        if self.llama_cache_k.currentData():
+            cfg["cache_type_k"] = self.llama_cache_k.currentData()
+        if self.llama_cache_v.currentData():
+            cfg["cache_type_v"] = self.llama_cache_v.currentData()
+        if self.llama_temp.value() >= 0.0:
+            cfg["temp"] = round(self.llama_temp.value(), 2)
+        if self.llama_top_p.value() > 0.0:
+            cfg["top_p"] = round(self.llama_top_p.value(), 2)
+        if self.llama_min_p.value() >= 0.0:
+            cfg["min_p"] = round(self.llama_min_p.value(), 2)
+        extra = self.llama_extra_args.text().strip()
+        if extra:
+            cfg["extra_args"] = extra
+        try:
+            set_override(model_id, cfg)
+        except Exception as exc:
+            QMessageBox.critical(self, "Save Failed", str(exc))
+            return
+        self._reload_llama_models(select_id=model_id)
+        if cfg:
+            self.status.showMessage(f"Saved llama.cpp overrides for {model_id}.", 4000)
+        else:
+            self.status.showMessage(f"Saved {model_id} with all Auto defaults.", 4000)
+
+    def _reset_llama_overrides(self) -> None:
+        model_id = self.llama_model.currentData() or ""
+        if not model_id:
+            return
+        clear_override = getattr(hc, "clear_model_llama_override", None)
+        if not callable(clear_override):
+            QMessageBox.warning(
+                self, "Unavailable", "Per-model llama.cpp override helpers are not available in harness_cli."
+            )
+            return
+        try:
+            clear_override(model_id)
+        except Exception as exc:
+            QMessageBox.critical(self, "Reset Failed", str(exc))
+            return
+        self._reload_llama_models(select_id=model_id)
+        self.status.showMessage(f"Reset llama.cpp overrides for {model_id} to Auto.", 4000)
 
     def _browse_dir_into(self, field: QLineEdit) -> None:
         d = QFileDialog.getExistingDirectory(self, "Select Directory", field.text())
@@ -1978,6 +2401,7 @@ class HarnessMainWindow(QMainWindow):
         self.set_projects_dir.setText(str(hc.get_projects_dir(self.cfg)))
         self.set_models_dir.setText(str(models_dir))
 
+        self._reload_llama_models()
         self._reload_agents()
         self._update_launch_preview()
         self.status.showMessage(f"Loaded {len(self.agents)} agents, {len(self.skills)} skills, {len(installed)} installed models.", 3000)
