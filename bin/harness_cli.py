@@ -5043,6 +5043,7 @@ def main(argv: list[str]) -> int:
     cli_api_profile = ""
     cli_api_model = ""
     force_cli = False
+    skip_splash = False
 
     i = 0
     while i < len(argv):
@@ -5092,6 +5093,8 @@ def main(argv: list[str]) -> int:
             i += 2
         elif arg == "--cli":
             force_cli = True
+        elif arg == "--no-splash":
+            skip_splash = True
             i += 1
         elif arg == "--pause-on-error":
             _PAUSE_ON_ERROR = True
@@ -5222,8 +5225,14 @@ def main(argv: list[str]) -> int:
         if plain and not force_cli and get_interface(cfg) == "frontend":
             if run_frontend():
                 return 0
-        if not sys.stdin.isatty() and _relaunch_in_terminal(["--cli"] if force_cli else None):
-            return 0
+        if not sys.stdin.isatty():
+            if plain and not skip_splash and is_splash_enabled(cfg):
+                hs.show_launch_splash(require_tty=False)
+            relaunch_args = ["--no-splash"]
+            if force_cli:
+                relaunch_args.append("--cli")
+            if _relaunch_in_terminal(relaunch_args):
+                return 0
         if cli_stack:
             cfg["AGENT_STACK"] = cli_stack
         if cli_exec:
@@ -5233,7 +5242,7 @@ def main(argv: list[str]) -> int:
         if plain:
             hs.apply_terminal_theme()
             atexit.register(hs.restore_terminal_theme)
-        if plain and is_splash_enabled(cfg):
+        if plain and not skip_splash and is_splash_enabled(cfg):
             hs.show_launch_splash()
         start_background_update_check()
         if "agent_models" not in get_agent_stack_spec(get_agent_stack(cfg)):

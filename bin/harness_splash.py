@@ -195,9 +195,9 @@ def _show_uv_pyside6(img_path: Path) -> bool:
         return False
 
 
-def show_splash(color: bool = True, clear_fn=None) -> None:
+def show_splash(color: bool = True, clear_fn=None, require_tty: bool = True) -> None:
     """Show the native full-resolution artwork splash window until Enter or click."""
-    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+    if require_tty and not (sys.stdin.isatty() and sys.stdout.isatty()):
         return
     if not SPLASH_IMAGE.is_file() or not _has_display():
         return
