@@ -1,59 +1,89 @@
 # Harness (Beta)
 
-Local-first multi-agent coding team built on **OpenCode v2** and **llama.cpp**, packaged as a single cross-platform codebase for **Linux** and **Windows**.
+Local-first multi-agent coding team built on **OpenCode v2** and **llama.cpp**, in one codebase for **Linux** and **Windows**.
 
-Harness ships with **zero API keys and zero private endpoints**. It runs 100% locally out of the box, with optional support for plugging in your own OpenAI-compatible API (BYO-API) for the `developer` agent.
+Harness ships with **no API keys and no private endpoints**. Inference runs **100% locally by default**, and you can optionally plug in your own OpenAI-compatible API (BYO-API).
 
 ---
 
-## Quick Start
+## Quick Start / Install
+
+### Prerequisites
+
+- **Python 3.10+** (on Windows, `Harness.bat` offers to install Python 3.12 if it is missing)
+- **git** (to clone and to update Harness)
+- **curl** (Linux, used by the tool installers)
+- **Internet** for the initial tool setup and any model downloads
+- **RAM / disk:** depends on the model. Built-in models are about 0.8–20 GiB on disk and need at least that much free RAM + VRAM, plus room for context. As a rough guide, 8 GB RAM suits Tiny/Small models, 16 GB suits Medium/Mid, and Large models want 32 GB or a capable GPU. A GPU is optional. API-only use needs no local model.
 
 ### Linux
+
 ```bash
-./start-linux.sh
-```
-Or run directly from the CLI:
-```bash
-./bin/harness
+git clone https://github.com/auzzie98/harness.git
+cd harness
+./start-linux.sh      # or: ./bin/harness
 ```
 
 ### Windows
-Double-click **`Harness.bat`** (automatically detects Python 3 or offers to install Python 3.12 via `winget`, then launches Harness).
 
-Or from PowerShell:
 ```powershell
-.\bin\harness.ps1
+git clone https://github.com/auzzie98/harness.git
+cd harness
+.\Harness.bat
 ```
+
+You can also double-click **`Harness.bat`**. To use the PowerShell launcher, run it with a bypass flag, because the default execution policy blocks `.ps1` scripts:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File bin\harness.ps1
+```
+
+**Running commands:** this README writes commands as `harness <command>`. On Linux that works after setup creates the `~/.local/bin/harness` link (before that, use `./bin/harness <command>`). On Windows use `Harness.bat <command>`, for example `Harness.bat serve`, `Harness.bat bug`, or `Harness.bat update`.
 
 ---
 
-## First-Run Installer (Automatic)
+## First-Run Setup
 
-When you launch Harness on a fresh laptop with nothing installed, it runs a guided setup wizard **outside of the agents**:
+On a fresh machine Harness runs a 5-step wizard **outside of the agents**:
 
-1. **Hardware Test (Automatic)**
-   - Detects CPU, RAM, GPU/VRAM (integrated vs. discrete) and runs a fast micro-benchmark (plus live `llama-bench` comparison when a GGUF model and `llama-bench` are present)
-   - Determines whether each model should run on **GPU**, **Combined** (GPU + RAM split), or **CPU**
-   - Saves the profile to `~/.config/opencode/hardware.json` and projects speed ratings (`tok/s`) and model recommendations directly on the main menu
-2. **Environment Setup**
-   - Detects and installs **OpenCode v2** (agent runtime)
-   - Detects and installs **llama.cpp** (local model server with automatic GPU/CPU backend detection)
-   - Detects and optionally installs **uv / uvx** (for keyless web research MCP tools)
-3. **OS Shortcuts & Icon**
-   - Linux: installs `~/.local/bin/harness` symlink and desktop menu entry (`harness.desktop`)
-   - Windows: automatically creates Desktop (`Harness.lnk`, supporting OneDrive-redirected Desktops) and Start Menu shortcuts with `assets/harness.ico`, notifies Explorer to refresh icons, enables UTF-8 console output, and sets the console window icon/title
-4. **Model Download (Hugging Face — 40 Models)**
-   - Shows hardware-recommended picks first, with tabs for **Tiny (1B–2B)**, **Small (3B–4B)**, **Medium (7B–8B)**, **Mid (9B–16B)**, **Large (20B–35B)**, and **All**
-   - Streams directly from Hugging Face with **resume support** (`.part` files), disk-space checks, and Hugging Face Tree API filename fallback
-   - Once finished, the downloaded model is immediately ready to launch
+1. **Hardware Test.** Detects CPU, RAM and GPU/VRAM, runs a short micro-benchmark (plus a live `llama-bench` comparison when a model and `llama-bench` are present), and recommends **GPU**, **Combined** (GPU + RAM split) or **CPU**. The profile is saved to `~/.config/opencode/hardware.json`.
+2. **Environment Check.** Looks for **OpenCode v2**, **llama.cpp**, **uv / uvx**, **pandoc** and **typst**, and offers to install whatever is missing.
+3. **OS Shortcuts.** Linux: offers a `~/.local/bin/harness` symlink and a desktop menu entry. Windows: creates Desktop and Start Menu shortcuts with the Harness icon.
+4. **Desktop GUI (optional).** Offers to install the Qt app (`PySide6`), then asks whether it should be your default interface.
+5. **Local model (optional).** Offers to download a GGUF model from Hugging Face. **Skip this if you only want to use your own API**; you can download models later.
 
-You can re-run the hardware test anytime with `harness bench`, setup with `harness setup`, or check your environment with `harness doctor`.
+Run it again with `harness setup`. Use `harness bench` to repeat the hardware test and `harness doctor` to check your environment.
+
+---
+
+## Desktop GUI
+
+The optional desktop app (enable it in first-run setup, or `harness settings` → change interface) has five tabs:
+
+| Tab | What it does |
+| :--- | :--- |
+| **Launch** | Pick project, stack, execution mode, run mode, model or saved API profile; manage custom stacks; **Copy Bug Report** |
+| **Agents** | View and edit agents, create new ones (deny-by-default), add skills, edit their `.md` files |
+| **Models & Diagnostics** | Local models and environment diagnostics |
+| **Local API** | Host an installed model as an OpenAI-compatible server |
+| **Settings** | Defaults, saved API profiles and other preferences |
+
+**Copy Bug Report** puts a diagnostic report on your clipboard. Review it, then paste it into a [GitHub issue](https://github.com/auzzie98/harness/issues/new).
+
+---
+
+## Privacy
+
+- **Harness sends no background telemetry.**
+- Inference is local by default. The internet is used for tool installation, model downloads, updates, optional web research, and any cloud API you configure. Third-party tools follow their own policies.
+- In API modes, your prompts and the code agents read are sent to the endpoint you configured.
+- Agents with shell access can do anything your user account can. Agent permission rules are guardrails, not a sandbox.
 
 ---
 
 ## Downloadable Local Models (Hugging Face)
 
-All 40 models are downloaded **on demand** from Hugging Face (none are pre-packaged with Harness) and automatically ranked/sized by the hardware tester:
+The 40 built-in models are downloaded **on demand** from Hugging Face (none are bundled with Harness), about 0.8–20 GiB each, and are ranked for your machine by the hardware tester. Each model has its own license; check its Hugging Face page before use.
 
 - **Tiny (1B–2B — fastest on CPU laptops):** `llama-3.2-1b`, `lfm2-1.2b`, `qwen3-1.7b`, `aion-1.0-instruct` *(2.3B)*
 - **Small (3B–4B — best CPU / small-GPU balance):** `qwen2.5-coder-3b`, `gemma-4-e2b`, `phi-4-mini`, `qwen3-4b`, `gemma-4-e4b`
@@ -61,7 +91,7 @@ All 40 models are downloaded **on demand** from Hugging Face (none are pre-packa
 - **Mid (9B–16B):** `qwen3.5-9b`, `ornith-1.5-9b`, `mimo-v2.6-9b`, `gemma-4-12b`, `gemma-3-12b`, `mistral-nemo-12b`, `ministral-3-14b`, `qwen2.5-coder-14b`, `qwen3-14b`, `phi-4-14b`, `deepseek-r1-qwen-14b`, `deepseek-coder-v2-lite`
 - **Large (20B–35B):** `gpt-oss-20b`, `codestral-22b`, `devstral-small-2-24b`, `mistral-small-3.1-24b`, `gemma-4-26b-a4b`, `inkling-2-mini`, `qwen3.8-27b-iq3`, `qwen3.8-27b-q4`, `qwen3-coder-30b-a3b`, `muse-glimmer-1.5-30b`, `gemma-4-31b`, `deepseek-r1-qwen-32b`, `qwen4-35b`
 
-Browse and install any model from the main menu or via `harness models` (models download to `~/AI/models` by default, configurable in Settings).
+Browse and install any model from the main menu or via `harness models` (models download to `~/AI/models` by default, configurable in Settings). You can add private model entries in `~/.config/opencode/custom-models.json`.
 
 > **Note:** On a machine with `HF_TOKEN` or `HUGGING_FACE_HUB_TOKEN` set, Harness automatically attaches it to Hugging Face downloads.
 
@@ -69,67 +99,100 @@ Browse and install any model from the main menu or via `harness models` (models 
 
 ## Agent Stacks
 
-Pick the agent stack that fits the task from the interactive menu (**Switch agent stack**), `harness settings`, or `--stack <solo|dual|team>`:
+Pick a stack from the interactive menu, `harness settings`, or `--stack <id>`:
 
 | Stack | Flag | Active Agents | Best For |
 | :--- | :--- | :--- | :--- |
-| **Solo** | `--stack solo` | `Solo` (all tools: read, edit, shell, web) | Fast end-to-end tasks; uses 1 local slot for maximum context window |
-| **Dual** | `--stack dual` | `Dual Chief` (scopes & verifies read-only) + `worker` (edits, shell, web) | Lightweight builder/verifier loop; hybrid API puts `worker` on your API and `Dual Chief` local |
-| **Full Team** *(default)* | `--stack team` | `Chief` + `developer` + `reviewer` + `researcher` + `writer` | Strict separation of coordination, implementation, read-only review, web research, and Word/PDF generation |
+| **Solo** | `--stack solo` | `Solo` (read, edit, shell, web) | Fast end-to-end tasks with the largest context window |
+| **Dual** | `--stack dual` | `Dual Chief` (scopes and verifies read-only) + `worker` (edits, shell, web) | Lightweight builder/verifier loop |
+| **Full Team** *(default)* | `--stack team` | `Chief` + `developer` + `reviewer` + `researcher` + `writer` | Separate coordination, implementation, review, research and Word/PDF generation |
 
-Utility primaries (`Prompter` and `Session Trace`) stay available across all stacks; inactive stack agents are automatically disabled in OpenCode.
+The `Prompter` and `Session Trace` utility agents are available in the three stock stacks.
 
-**Custom stacks and agents (desktop app):** use **Manage Stacks...** on the Launch tab to build your own stack (saved privately in `~/.config/opencode/custom-stacks.json`), then launch it from the app, the CLI menu, or `--stack <id>`. The three stock stacks are read-only. The Agents tab can create agents (`+ New Agent`, deny-by-default) and skills (`+ Add Skill (.md)`), and edit their `.md` files directly.
+**Execution mode** (`--exec-mode focused|parallel`): **Focused** uses one local slot with maximum context and runs agents one at a time. **Parallel** uses two or more slots, when memory allows, so agents can run concurrently.
+
+**Custom stacks (desktop app):** use **Manage Stacks...** on the Launch tab. Stacks are saved privately in `~/.config/opencode/custom-stacks.json` and can then be launched from the app, the menu, or `--stack <custom-id>`. The three stock stacks are read-only.
 
 ---
 
-## Optional: Bring Your Own API (BYO-API) — Saved API Agents
+## Bring Your Own API (optional)
 
-Harness does **not** ship any API keys, vendor endpoints, or cloud model IDs.
+You can save multiple OpenAI-compatible endpoints (Base URL, API key, model ID and a friendly name). They then appear on the model and launch menus, in one of two ways:
 
-You can store **multiple** OpenAI-compatible API endpoints (Base URL + API Key + Model ID + friendly name) privately on your machine. Whenever you log back into Harness, all of your saved APIs appear automatically as **pre-loaded API agents** right on the model menu and launch menu — ready to run either in **hybrid mode** (`developer` on your API + local team) or **full API mode** (all agents on your API, no local server required):
+- **Hybrid** (`harness api`): in Full Team, `developer` runs on your API; in Dual, `worker` does. The other agents stay local. Solo has no hybrid split, so it runs fully on the API.
+- **Full API** (`harness cloud`): **all** active agents run on your API, with no local server or model required.
 
-1. Open **Add / manage saved API agents** from the model menu or run `harness settings`.
-2. Enter your **API Base URL** (e.g. `https://api.openai.com/v1`, `https://openrouter.ai/api/v1`, or pick an already-saved endpoint to reuse its Base URL + key for another model).
-3. Enter your **API Key** (input is hidden).
-4. Test the connection (`GET /models`) and pick a model ID (or enter a custom one).
-5. Give the saved API agent a friendly display name.
+To add one, run `harness settings` (or **Add / manage saved API agents** on the model menu), enter the Base URL and API key (input is hidden), test the connection, pick a model ID and name the profile.
 
-Credentials are stored privately **outside the repo** in `~/.config/opencode/api-profiles.json` (`chmod 600` on Linux/macOS), with legacy `~/.config/opencode/cloud-coder.env` automatically migrated and kept in sync with your default API agent.
+Credentials are stored **outside the repo** in `~/.config/opencode/api-profiles.json` (mode `600` on Linux), with the default profile mirrored to `~/.config/opencode/cloud-coder.env`.
 
 ---
 
 ## CLI Commands
 
+On Windows, replace `harness` with `Harness.bat`.
+
 | Command | Description |
 | :--- | :--- |
-| `harness` | Interactive menu (auto-runs first-run setup if needed) |
-| `harness local` | Launch 100% local mode (parallel slots, API disabled) |
-| `harness api [--api-profile <name>] [--api-model <id>]` | Launch hybrid mode (saved API agent for Developer + local team) |
-| `harness cloud [--api-profile <name>] [--api-model <id>]` | Launch 100% API mode (all agents on a saved API profile, no local server) |
-| `harness setup` | Run/re-run hardware test, standard tool installer (`OpenCode v2`, `llama.cpp`, `uv`/`uvx`, `pandoc`, `typst`), shortcuts, and model wizard |
-| `harness models` | Browse and download any of the 40 local models from Hugging Face |
-| `harness test` | Open **Tests & Benchmarks** menu (hardware test + speed test downloaded models) |
-| `harness bench` | Run hardware tester (`--local-model <id>` to speed-test a downloaded model) |
-| `harness doctor` | Print OS, Python, OpenCode, llama.cpp, llama-bench, uv/uvx, pandoc, typst, hardware profile, and model status |
-| `harness settings` | Manage BYO-API credentials, compute mode (`auto`/`gpu`/`combined`/`cpu`), interface (`cli` / standalone Qt `frontend`), default local model, and folders |
+| `harness` | Interactive menu (runs first-run setup if needed) |
+| `harness local` | 100% local mode (API disabled) |
+| `harness api` | Hybrid mode (saved API + local team) |
+| `harness cloud` | Full API mode (no local server) |
+| `harness serve` | Host a Local API server for an installed model (see below) |
+| `harness setup` | Run or re-run first-run setup |
+| `harness models` | Browse and download local models |
+| `harness test` | Tests & Benchmarks menu (hardware test + model speed tests) |
+| `harness bench` | Hardware test (`--local-model <id>` speed-tests one installed model) |
+| `harness doctor` | Environment, hardware and model diagnostics |
+| `harness settings` | API profiles, stack, execution mode, compute mode, interface, default model, folders |
+| `harness bug [message]` | Print and copy a diagnostic report for GitHub Issues (see below) |
+| `harness update` | Check for and apply updates from git `origin` |
+| `harness wipe-traces` | Permanently delete saved OpenCode session traces (all, or for `--dir <path>`) |
 
-Common flags:
-- `--dir <path>` / `--project <path>`: launch directly in a target project directory
-- `--stack <solo|dual|team>`: choose the agent stack (`solo`, `dual`, or `team`)
-- `--local-model <id>`: override the active local model for one run
-- `--api-profile <name>`: select a saved API agent by ID or display name for `harness api` / `harness cloud`
-- `--api-model <id>`: override the API model ID for `harness api` / `harness cloud`
-- `--pause-on-error`: wait for Enter before closing on non-zero exit (TTY only)
+### Common flags
+
+- `--dir <path>` / `--project <path>`: open a specific project directory
+- `--stack <solo|dual|team|custom-id>`: choose the agent stack
+- `--exec-mode <focused|parallel>`: sequential or concurrent agents
+- `--local-model <id>`: override the local model for one run
+- `--api-profile <name>`: choose a saved API profile for `api` / `cloud`
+- `--api-model <id>`: override that profile's model ID
+- `--cli`: use the terminal interface even if the desktop GUI is your default
+- `--pause-on-error`: wait for Enter after a failed run
+
+### Local API server
+
+```bash
+harness serve --model <id> --host 127.0.0.1 --port 8080
+```
+
+| Flag | Meaning |
+| :--- | :--- |
+| `--model <id>` | Installed model to serve (default: your default local model) |
+| `--host` | `127.0.0.1` (default, this machine only) or `0.0.0.0` (LAN and VMs) |
+| `--port` | Port (default `8080`) |
+| `--api-key <key>` | Optional bearer token |
+| `--ctx-size <tokens>` | Context size (default: hardware recommendation) |
+| `--compute auto\|gpu\|combined\|cpu` | Override the saved compute mode |
+
+If you bind to `0.0.0.0`, set an API key: without one, anyone who can reach the port can use your model. Press Ctrl+C to stop.
+
+### Bug reports
+
+`harness bug "what went wrong"` builds the report locally with **no network requests**: version, OS, hardware, tool status, settings counts and the tail of the local server log. Keys, paths, URLs and email-like strings are redacted automatically, but **review it before posting**.
 
 ---
 
-## Optional: Building a Standalone Windows `Harness.exe`
-
-If you want to distribute a single `.exe` entry point on Windows (using PyInstaller):
+## Standalone Windows `Harness.exe` (optional)
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\build-windows-exe.ps1
 ```
 
-This creates `.\Harness.exe` in the Harness folder and embeds `assets\harness.ico` automatically (no Pillow needed when `assets\harness.ico` is present). Keep `Harness.exe` in the Harness folder alongside `.opencode/`, `opencode.jsonc`, `AGENTS.md`, `brain/`, `assets/`, and `bin/`.
+This uses PyInstaller to create `Harness.exe` with the Harness icon. Keep it in the Harness folder alongside `.opencode/`, `opencode.jsonc`, `AGENTS.md`, `brain/`, `assets/` and `bin/`.
+
+---
+
+## License
+
+[MIT](LICENSE)

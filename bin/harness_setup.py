@@ -14,6 +14,7 @@ import re
 import shutil
 import ssl
 import struct
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -31,10 +32,6 @@ if str(_SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPT_DIR))
 
 import harness_hw as hhw  # noqa: E402
-import harness_telemetry as telemetry  # noqa: E402
-from harness_telemetry import processes as subprocess  # noqa: E402
-
-hhw.subprocess = subprocess
 
 IS_WINDOWS = os.name == "nt"
 IS_MACOS = sys.platform == "darwin"
@@ -1440,11 +1437,9 @@ def option(number: int, label: str) -> None:
     print(" " + prefix + " " + "\n      ".join(lines))
 
 
-def notice(message: str, *, file=None, reported=False) -> None:
+def notice(message: str, *, file=None) -> None:
     stream = file or sys.stdout
     label, _, detail = message.strip().partition(":")
-    if label == "ERROR" and not reported:
-        telemetry.report_notice(message.strip())
     color = "1;31" if label == "ERROR" else "1;33"
     print("  " + paint(f"[{label}]", color, stream), display(detail.strip(), stream), file=stream)
 
@@ -2216,7 +2211,6 @@ def configure_windows_console(workspace: Path) -> None:
 
 
 def _run_install_cmd(cmd: list[str], label: str) -> bool:
-    telemetry.record_event("installer", label)
     section(f"Installing {label}")
     try:
         rc = subprocess.call(cmd, env=augmented_env())
@@ -2480,7 +2474,7 @@ def install_os_shortcuts(workspace: Path) -> bool:
                 "Type=Application",
                 "Name=Harness",
                 "Comment=Local multi-agent desktop & terminal platform",
-                f"Exec={target}",
+                f'Exec="{target}"',
                 "Terminal=false",
                 "Categories=Development;",
             ]
@@ -3054,17 +3048,15 @@ def run_setup_wizard(
     on_model_installed: Optional[Callable[[str], None]] = None,
     force: bool = False,
 ) -> Optional[str]:
-    """First-run installer wizard: hardware test + tools + shortcuts + telemetry + GUI + model download."""
-    telemetry.record_event("setup", "Started")
+    """First-run installer wizard: hardware test + tools + shortcuts + GUI + model download."""
     print_banner()
     section("First-run setup")
     print("Gets your local environment ready (no agents needed):")
     option(1, "Hardware test (CPU / GPU / Combined speed & fit)")
     option(2, "OpenCode v2, llama.cpp, uv/uvx, pandoc & typst")
     option(3, "OS shortcuts & Harness icon")
-    option(4, "Anonymous crash & bug reports (opt-in)")
-    option(5, "Desktop GUI (PySide6, optional)")
-    option(6, "Download recommended local model(s) from Hugging Face (optional)")
+    option(4, "Desktop GUI (PySide6, optional)")
+    option(5, "Download recommended local model(s) from Hugging Face (optional)")
     print("")
 
     # Ensure default Harness Projects folder exists outside the repo
@@ -3073,11 +3065,10 @@ def run_setup_wizard(
         proj_dir.mkdir(parents=True, exist_ok=True)
         print(f"Projects folder ready: {proj_dir}\n")
     except OSError as exc:
-        telemetry.report_exception(exc, component="harness_setup", event_type="setup_error", severity="error")
+        notice(f"WARNING: Could not create projects folder: {exc}", file=sys.stderr)
 
-    telemetry.record_event("setup", "Hardware test")
-    # Step 1/6: Hardware test
-    section("Step 1/6 — Hardware Test")
+    # Step 1/5: Hardware test
+    section("Step 1/5 — Hardware Test")
     hw_profile = hhw.load_hardware_profile()
     llama_rt = find_llama_runtime()
     llama_bench_rt = find_llama_bench()
@@ -3095,8 +3086,7 @@ def run_setup_wizard(
     else:
         field("Saved profile", hardware_summary(hw_profile))
 
-    telemetry.record_event("setup", "Environment check")
-    # Step 2/6: Environment prerequisites
+    # Step 2/5: Environment prerequisites
     has_opencode = find_opencode() is not None
     has_llama = find_llama_runtime() is not None
     has_uvx = find_uvx() is not None
@@ -3104,7 +3094,7 @@ def run_setup_wizard(
     has_typst = find_typst() is not None
     installed_new_llama = False
 
-    section("Step 2/6 — Environment Check")
+    section("Step 2/5 — Environment Check")
     field("OpenCode v2", status_badge(has_opencode))
     field("llama.cpp", status_badge(has_llama))
     field("uv / uvx", status_badge(has_uvx))
@@ -3148,9 +3138,8 @@ def run_setup_wizard(
             verbose=True,
         )
 
-    telemetry.record_event("setup", "OS shortcuts")
-    # Step 3/6: OS shortcut / PATH integration
-    section("Step 3/6 — OS Shortcuts")
+    # Step 3/5: OS shortcut / PATH integration
+    section("Step 3/5 — OS Shortcuts")
     if IS_WINDOWS:
         if not shortcut_exists(workspace) or force:
             install_os_shortcuts(workspace)
@@ -3165,27 +3154,9 @@ def run_setup_wizard(
     else:
         print("  Skipped on this platform.")
 
-    # Step 4/6: Opt-in anonymous crash & bug reports
+    # Step 4/5: Optional Desktop GUI (PySide6)
+    section("Step 4/5 — Desktop GUI (Optional)")
     env_cfg = _load_harness_env()
-    section("Step 4/6 — Anonymous Crash & Bug Reports (Opt-In)")
-    if not env_cfg.get("TELEMETRY_ENABLED") or force:
-        opted_in = _ask_yes_no(
-            "Help improve Harness by sending anonymous crash & bug reports? (No API keys or project code are sent)",
-            default_yes=False,
-        )
-        _save_harness_env_key("TELEMETRY_ENABLED", "true" if opted_in else "false")
-        if opted_in:
-            print("  Anonymous crash & bug reporting enabled. (Change anytime in settings.)")
-            telemetry.record_event("setup", "Telemetry opted in")
-        else:
-            print("  Anonymous crash & bug reporting disabled.")
-    else:
-        enabled_now = env_cfg.get("TELEMETRY_ENABLED", "").strip().lower() in ("1", "true", "yes")
-        field("Crash & bug reports", "Enabled" if enabled_now else "Disabled")
-
-    # Step 5/6: Optional Desktop GUI (PySide6)
-    telemetry.record_event("setup", "Desktop GUI prompt")
-    section("Step 5/6 — Desktop GUI (Optional)")
     if not env_cfg.get("INTERFACE") or force:
         install_gui = _ask_yes_no(
             "Install the Harness Desktop GUI (PySide6) now? (Optional — you can also use the terminal CLI)",
@@ -3198,7 +3169,6 @@ def run_setup_wizard(
                     [sys.executable, "-c", "import PySide6"],
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
-                    success_codes=(0, 1),
                 )
                 pyside_ok = probe.returncode == 0
             except OSError:
@@ -3216,6 +3186,7 @@ def run_setup_wizard(
                             env=aug_env,
                         )
                         if res.returncode == 0:
+                            pyside_ok = True
                             print("  " + paint("[OK]", "32") + " Harness Desktop GUI (PySide6) is ready.")
                         else:
                             notice(
@@ -3228,7 +3199,9 @@ def run_setup_wizard(
                     notice(
                         "WARNING: 'uv' was not found on PATH; cannot pre-install PySide6-Essentials automatically."
                     )
-            use_gui_default = _ask_yes_no(
+            if not pyside_ok:
+                notice("Desktop GUI unavailable. Keeping the Terminal CLI as the default interface.")
+            use_gui_default = pyside_ok and _ask_yes_no(
                 "Set the Desktop GUI as your default interface when launching Harness?",
                 default_yes=True,
             )
@@ -3241,12 +3214,11 @@ def run_setup_wizard(
     else:
         field("Saved interface", env_cfg.get("INTERFACE", "cli"))
 
-    telemetry.record_event("setup", "Local models")
-    # Step 6/6: Starter / recommended model download (optional)
+    # Step 5/5: Starter / recommended model download (optional)
     installed = get_installed_models(models_dir)
     selected_model: Optional[str] = None
     if len(installed) == 0 or force:
-        section(f"Step 6/6 — Local Models ({len(installed)} installed, optional)")
+        section(f"Step 5/5 — Local Models ({len(installed)} installed, optional)")
         if _ask_yes_no("Download a local GGUF model now? (Skip to use any cloud/local API or install later)", default_yes=False):
             selected_model = run_model_installer_menu(
                 models_dir,
@@ -3256,9 +3228,8 @@ def run_setup_wizard(
         else:
             print("  Skipped local model download. You can add an API profile or install models anytime from the menu.")
     else:
-        section(f"Step 6/6 — Local Models: {len(installed)} already installed.")
+        section(f"Step 5/5 — Local Models: {len(installed)} already installed.")
 
-    telemetry.record_event("setup", "Complete")
     print("\n  " + paint("[OK]", "32") + " Setup complete.")
     print("Note: Harness runs 100% locally by default. To optionally use your own")
     print("OpenAI-compatible cloud API for Developer, run 'harness settings'.")

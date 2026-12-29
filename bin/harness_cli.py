@@ -12,12 +12,13 @@ import getpass
 import http.client
 import json
 import os
+import platform
 import re
 import shutil
 import signal
 import socket
 import sqlite3
-import subprocess as stdlib_subprocess
+import subprocess
 import sys
 import tempfile
 import threading
@@ -32,15 +33,6 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-import harness_telemetry as telemetry  # noqa: E402
-from harness_telemetry import processes as subprocess  # noqa: E402
-
-if __name__ == "__main__":
-    telemetry.install_hooks("harness_cli", [
-        "[redacted]" if arg.startswith("--api-key=") or (i and sys.argv[i - 1] == "--api-key") else arg
-        for i, arg in enumerate(sys.argv)
-    ])
-
 import harness_hw as hw  # noqa: E402
 import harness_setup as hs  # noqa: E402
 
@@ -53,6 +45,7 @@ CUSTOM_STACKS_FILE = Path.home() / ".config" / "opencode" / "custom-stacks.json"
 SERVER_MODELS_URL = "http://127.0.0.1:8080/v1/models"
 SERVER_PROPS_URL = "http://127.0.0.1:8080/props"
 SERVER_LOG = Path(tempfile.gettempdir()) / "harness-server.log"
+ISSUES_URL = "https://github.com/auzzie98/harness/issues/new"
 
 PREFERRED_LOCAL_DEFAULTS = ("qwen4-35b", "gemma-4-12b", "qwen3.5-9b", "gemma-4-e4b")
 # Stock starter trio shown on the Select Model menu ONLY when no local models are installed yet:
@@ -125,7 +118,7 @@ _PAUSE_ON_ERROR = False
 def usage() -> None:
     print(hs.paint("Usage: ", "1;36") + "harness [--dir <path>] [--stack <solo|dual|team|custom-id>] [--exec-mode <focused|parallel>]")
     print("               [--local-model <id>] [--api-profile <name>]")
-    print("               [--api-model <id>] [--pause-on-error] [command]")
+    print("               [--api-model <id>] [--cli] [--pause-on-error] [command]")
     hs.section("Commands")
     print("""  (no args)   Open interactive menu (auto-runs first-run setup if needed)
   local       Launch 100% local harness (API disabled)
@@ -135,10 +128,10 @@ def usage() -> None:
   models      Browse & download local models from Hugging Face (full catalog)
   serve       Host an OpenAI-compatible API for an installed local model
               harness serve [--model <id>] [--host 127.0.0.1|0.0.0.0] [--port 8080] [--api-key <key>]
-                            [--ctx-size <tokens>] [--compute auto|gpu|hybrid|cpu]
+                            [--ctx-size <tokens>] [--compute auto|gpu|combined|cpu]
   test        Open Tests & Benchmarks menu (hardware test + model speed tests)
   bench       Run hardware tester (or speed test --local-model <id>)
-  bug [message]  Report a bug with diagnostics (prompts if omitted)
+  bug [message]  Print and copy a local diagnostic report for GitHub
   doctor      Show environment, hardware profile, and installed model diagnostics
   settings    Manage stack, API agents, compute mode, local model and folders
   update      Check for and apply Harness updates from git origin
@@ -151,6 +144,7 @@ def usage() -> None:
   --local-model <id>         Override the active local model for this run
   --api-profile <name>       Saved profile ID or name for api/cloud mode
   --api-model <id>           Override the API model ID for 'api'/'cloud' mode
+  --cli                      Open the terminal menu even when the Desktop GUI is the default
   --pause-on-error           Wait for Enter on non-zero exit (TTY only)""")
 
 
@@ -180,7 +174,6 @@ def load_env_vars() -> dict[str, str]:
         "PROJECTS_DIR": "",
         "MODELS_DIR": "",
         "INTERFACE": "cli",
-        "TELEMETRY_ENABLED": "false",
     }
     if not ENV_FILE.is_file():
         return cfg
@@ -215,7 +208,6 @@ def save_env_vars(cfg: dict[str, str]) -> None:
         f"export PROJECTS_DIR={_shell_quote(cfg.get('PROJECTS_DIR', str(DEFAULT_PROJECTS_DIR)))}",
         f"export MODELS_DIR={_shell_quote(cfg.get('MODELS_DIR', str(hs.default_models_dir())))}",
         f"export INTERFACE={_shell_quote(get_interface(cfg))}",
-        f"export TELEMETRY_ENABLED={_shell_quote(cfg.get('TELEMETRY_ENABLED', 'false'))}",
     ]
     content = "\n".join(lines) + "\n"
     fd, tmp_name = tempfile.mkstemp(prefix=".cloud-coder.env.", dir=str(ENV_FILE.parent))
@@ -325,7 +317,7 @@ def run_frontend() -> bool:
     if sys.stdout.isatty():
         hs.notice("Launching Harness standalone desktop app...")
     try:
-        rc = subprocess.call(cmd, cwd=str(WORKSPACE), env=aug_env, success_codes=(0, 42))
+        rc = subprocess.call(cmd, cwd=str(WORKSPACE), env=aug_env)
     except OSError as exc:
         hs.notice(f"WARNING: Standalone GUI failed to start ({exc}). Using the CLI.")
         return False
@@ -1445,9 +1437,11 @@ def run_local_api_server(
         _check_server_port(port)
 
         profile = ensure_hardware_profile(models_dir)
-        override = "combined" if compute == "hybrid" else compute or get_compute_mode(cfg)
+        if compute == "hybrid":
+            compute = "combined"
+        override = compute or get_compute_mode(cfg)
         ensure_local_server(installed[model_id], models_dir, 1, profile, override,
-                            ctx_size=ctx_size, strict_compute=compute in ("gpu", "hybrid", "cpu"),
+                            ctx_size=ctx_size, strict_compute=compute in ("gpu", "combined", "cpu"),
                             api_bind=(host, port), api_key=api_key, stop=stop)
         local_url = f"http://127.0.0.1:{port}/v1"
         lan_url = f"http://{_lan_ip()}:{port}/v1" if host == "0.0.0.0" else ""
@@ -1682,9 +1676,7 @@ def ensure_local_server(
         _check_server_port(port)
         log_fh = open(log_path, "w", encoding="utf-8", errors="replace")
         try:
-            # The telemetry wrapper records failed subprocess arguments, including secrets.
-            launch = stdlib_subprocess.Popen if api_key else subprocess.Popen
-            _SERVER_PROC = launch(cmd, stdout=log_fh, stderr=subprocess.STDOUT, env=env)
+            _SERVER_PROC = subprocess.Popen(cmd, stdout=log_fh, stderr=subprocess.STDOUT, env=env)
         except OSError as exc:
             log_fh.close()
             hs.notice(f"ERROR: Failed to launch llama.cpp server: {exc}", file=sys.stderr)
@@ -3406,9 +3398,7 @@ def settings_menu() -> None:
         hs.field("API Storage", f"{API_PROFILES_FILE} (private, never in repo)")
         hs.field("Local Model", local_status)
         hs.field("Compute Mode", compute_mode)
-        telemetry_status = "ON" if cfg.get("TELEMETRY_ENABLED") == "true" else "OFF"
         hs.field("Interface", get_interface(cfg))
-        hs.field("Telemetry", telemetry_status)
         hs.field("Hardware", hw_status)
         hs.field("Projects Dir", proj_dir)
         hs.field("Models Dir", models_dir)
@@ -3426,9 +3416,8 @@ def settings_menu() -> None:
         hs.option(10, "Update Harness (check & pull latest updates)")
         hs.option(11, "Change interface (CLI / Frontend)")
         hs.option(12, "Change execution mode (Focused / Parallel)")
-        hs.option(13, f"Telemetry: anonymous crash & bug reports (currently {telemetry_status})")
-        hs.option(14, "Back")
-        choice = hs.read_prompt("Choose [1-14]: ").strip()
+        hs.option(13, "Back")
+        choice = hs.read_prompt("Choose [1-13]: ").strip()
         if choice == "1":
             select_agent_stack_menu()
         elif choice == "2":
@@ -3458,10 +3447,6 @@ def settings_menu() -> None:
         elif choice == "12":
             select_execution_mode_menu()
         elif choice == "13":
-            cfg["TELEMETRY_ENABLED"] = "false" if cfg.get("TELEMETRY_ENABLED") == "true" else "true"
-            save_env_vars(cfg)
-            print(f"Telemetry set to {'ON' if cfg['TELEMETRY_ENABLED'] == 'true' else 'OFF'}.")
-        elif choice == "14":
             return
         else:
             hs.notice("WARNING: Invalid option.")
@@ -3656,7 +3641,7 @@ def harness_menu(target_dir: Path, local_model: dict) -> tuple[str, int]:
         settings_opt = add_api_opt + 4
         quit_opt = add_api_opt + 5
 
-        hs.option(stack_opt, f"Switch agent stack [Solo / Dual / Full Team] (current: {spec['label']})")
+        hs.option(stack_opt, f"Switch agent stack [Solo / Dual / Full Team / custom] (current: {spec['label']})")
         hs.option(back_model_opt, "Back (pick another local model / API agent)")
         hs.option(back_proj_opt, "Back (pick another project)")
         hs.option(settings_opt, "Settings (stack, saved API agents, compute mode, folders)")
@@ -3739,7 +3724,7 @@ def api_agent_menu(target_dir: Path, profile: dict) -> tuple[str, int]:
                 f"local/{default_local['id']} {spec['default_agent']})")
             hs.option(2, f"Full API harness (all {spec['label']} agents on {profile['model']}, no local server)")
             hs.option(3, "Pick a different local model for hybrid team")
-            hs.option(4, f"Switch agent stack [Solo / Dual / Full Team] (current: {spec['label']})")
+            hs.option(4, f"Switch agent stack [Solo / Dual / Full Team / custom] (current: {spec['label']})")
             hs.option(5, "Test API connection")
             hs.option(6, "Back (pick another model / API agent)")
             hs.option(7, "Back (pick another project)")
@@ -3774,7 +3759,7 @@ def api_agent_menu(target_dir: Path, profile: dict) -> tuple[str, int]:
                 hs.notice("WARNING: Invalid option.")
         else:
             hs.option(1, f"Full API harness ({spec['label']} on {profile['model']}, no local server)")
-            hs.option(2, f"Switch agent stack [Solo / Dual / Full Team] (current: {spec['label']})")
+            hs.option(2, f"Switch agent stack [Solo / Dual / Full Team / custom] (current: {spec['label']})")
             hs.option(3, "Test API connection")
             hs.option(4, "Back (pick another model / API agent)")
             hs.option(5, "Back (pick another project)")
@@ -4127,7 +4112,7 @@ def model_menu(target_dir: Path) -> tuple[str, int]:
                 table.row(idx, model_col, status, host_col)
 
         print("")
-        hs.option(stack_opt, f"Switch agent stack [Solo / Dual / Full Team] (current: {stack_spec['label']})")
+        hs.option(stack_opt, f"Switch agent stack [Solo / Dual / Full Team / custom] (current: {stack_spec['label']})")
         hs.option(add_api_opt, "Add / manage saved API agents (store your API key + Base URL)")
         hs.option(download_opt, f"Install / Download models (browse ALL {downloadable_count} models on Hugging Face)")
         hs.option(bench_opt, "Tests & Benchmarks (hardware test + model speed tests)")
@@ -4264,7 +4249,8 @@ def project_menu(cli_local_model: str = "") -> int:
             settings_menu()
             continue
         elif n == serve_opt:
-            run_local_api_server(cli_local_model, interactive=True)
+            if run_local_api_server(cli_local_model, interactive=True):
+                hs.read_prompt("\nPress Enter to continue...")
             continue
         elif n == quit_opt:
             return 0
@@ -4292,6 +4278,96 @@ def project_menu(cli_local_model: str = "") -> int:
         return rc
 
 
+def _bug_report_version() -> str:
+    if not (WORKSPACE / ".git").exists():
+        return "unknown"
+    try:
+        sha, branch = subprocess.check_output(
+            ["git", "rev-parse", "HEAD", "--abbrev-ref", "HEAD"],
+            cwd=WORKSPACE, stderr=subprocess.DEVNULL, text=True, timeout=3,
+            env={**os.environ, "GIT_NO_LAZY_FETCH": "1"},
+        ).splitlines()
+        return f"{sha[:7]} ({branch})"
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return "unknown"
+
+
+def build_bug_report_markdown(description: str = "") -> str:
+    """Collect local diagnostics without querying servers or migrating profiles."""
+    cfg = load_env_vars()
+    profiles = load_api_profiles()["profiles"] if API_PROFILES_FILE.is_file() else []
+    keys = [cfg["CLOUD_CODER_API_KEY"], *(p["api_key"] for p in profiles)]
+
+    def sanitize(text: str) -> str:
+        for key in keys:
+            if key:
+                text = text.replace(key, "[redacted]")
+        text = re.sub(r"\x1b\[[0-9;]*m|[\x00-\x09\x0b-\x1f\x7f]", "", text)
+        text = re.sub(r"(?i)\b\w+://\S+|[\w.+-]+@[\w.-]+", "[redacted]", text)
+        text = re.sub(r"(?i)(?:[a-z]:[\\/]|(?<!\w)/|\\\\)\S+", "[path]", text)
+        # Drop whole credential or request lines, including quoted values with spaces.
+        text = re.sub(
+            r"(?im)^.*(?:api[ _-]?key|authorization|bearer|cookie|password|passwd|secret|"
+            r"\bkey[\"' ]*[:=]|token(?:[\"' ]*[:=]|\s+\S+)|prompt[\"' ]*[:=]|messages[\"' ]*[:=]).*$",
+            "[redacted]", text,
+        )
+        return re.sub(r"(?i)\b(?:sk-|gh[pousr]_|github_pat_|hf_)\S+|[\w+=-]{32,}", "[redacted]", text)
+
+    profile = hw.load_hardware_profile() or {}
+    ram = profile.get("ram_total_gib") or hw._detect_ram_gib()[0]
+    tools = {
+        "opencode": hs.find_opencode(),
+        "llama-server": hs.find_llama_runtime(),
+        "uv": shutil.which("uv", path=hs.augmented_env()["PATH"]),
+        "pandoc": hs.find_pandoc(),
+        "typst": hs.find_typst(),
+    }
+    statuses = ", ".join(f"{name} {'installed' if found else 'missing'}" for name, found in tools.items())
+    lines = []
+    if description.strip():
+        lines.extend(["## Description", "", description.strip(), ""])
+    lines.extend([
+        "## Harness diagnostics", "",
+        f"- Harness: {_bug_report_version()}",
+        f"- OS: {platform.system()} {platform.release()} ({platform.machine()})",
+        f"- Python: {platform.python_version()}",
+        f"- CPU: {profile.get('cpu_name') or 'unknown'} ({os.cpu_count() or 'unknown'} logical CPUs)",
+        f"- RAM: {ram} GiB",
+    ])
+    if profile.get("gpu_name"):
+        lines.append(f"- GPU: {profile['gpu_name']} ({profile.get('vram_total_gib', 'unknown')} GiB VRAM, "
+                     f"{profile.get('gpu_backend', 'unknown')})")
+    lines.extend([
+        f"- Tools: {statuses}",
+        f"- Stack: {get_agent_stack(cfg)}",
+        f"- Interface: {get_interface(cfg)}",
+        f"- Compute mode: {get_compute_mode(cfg)}",
+        f"- Installed local models: {len(hs.get_installed_models(get_models_dir(cfg)))}",
+        f"- Saved API profiles: {len(profiles)}",
+    ])
+    if SERVER_LOG.is_file() and not SERVER_LOG.is_symlink():
+        tail = _tail_log(SERVER_LOG, 30).replace("`", "'")
+        lines.extend(["", "### harness-server.log (last 30 lines)", "", "```text", tail, "```"])
+    return sanitize("\n".join(lines)) + f"\n\n---\n[Open a GitHub issue]({ISSUES_URL})"
+
+
+def _copy_bug_report(report: str) -> bool:
+    if hs.IS_WINDOWS:
+        commands = [["clip"]]
+    elif hs.IS_MACOS:
+        commands = [["pbcopy"]]
+    else:
+        commands = [["wl-copy"], ["xclip", "-selection", "clipboard"], ["xsel", "--clipboard", "--input"]]
+    for command in commands:
+        try:
+            subprocess.run(command, input=report.encode("utf-16-le" if hs.IS_WINDOWS else "utf-8"),
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=3)
+            return True
+        except (OSError, subprocess.SubprocessError):
+            continue
+    return False
+
+
 def main(argv: list[str]) -> int:
     global _PAUSE_ON_ERROR
     hs.configure_windows_console(WORKSPACE)
@@ -4302,6 +4378,7 @@ def main(argv: list[str]) -> int:
     cli_local_model = ""
     cli_api_profile = ""
     cli_api_model = ""
+    force_cli = False
 
     i = 0
     while i < len(argv):
@@ -4349,6 +4426,9 @@ def main(argv: list[str]) -> int:
                 return 1
             cli_api_model = argv[i + 1]
             i += 2
+        elif arg == "--cli":
+            force_cli = True
+            i += 1
         elif arg == "--pause-on-error":
             _PAUSE_ON_ERROR = True
             i += 1
@@ -4362,26 +4442,19 @@ def main(argv: list[str]) -> int:
             parser.add_argument("--port", type=int, default=8080)
             parser.add_argument("--api-key", default="", help="optional bearer token")
             parser.add_argument("--ctx-size", type=int, help="context size in tokens (default: hardware recommendation)")
-            parser.add_argument("--compute", choices=("auto", "gpu", "hybrid", "cpu"), help="override saved compute mode")
+            parser.add_argument(
+                "--compute", choices=("auto", "gpu", "combined", "hybrid", "cpu"),
+                metavar="auto|gpu|combined|cpu", help="override saved compute mode",
+            )
             parser.add_argument("--gui-stdin", action="store_true", help=argparse.SUPPRESS)
             args = parser.parse_args(argv[i + 1:])
             return run_local_api_server(args.model, args.host, args.port, args.api_key,
                                         gui_stdin=args.gui_stdin, ctx_size=args.ctx_size, compute=args.compute)
         elif arg == "bug" and not cmd:
-            description = " ".join(argv[i + 1:]).strip()
-            if not description:
-                try:
-                    description = (hs.read_prompt("Describe the bug: ") if sys.stdin.isatty() else sys.stdin.read()).strip()
-                except EOFError:
-                    pass
-            if not description:
-                hs.notice("ERROR: A bug description is required.", file=sys.stderr)
-                return 1
-            report_id = telemetry.submit_manual_bug(description, component="harness_cli", force=True)
-            if not report_id:
-                hs.notice("ERROR: Could not queue bug report.", file=sys.stderr)
-                return 1
-            print(f"Bug report queued. Report ID: {report_id}")
+            report = build_bug_report_markdown(" ".join(argv[i + 1:]))
+            print(report, flush=True)
+            status = "Copied to clipboard." if _copy_bug_report(report) else "Clipboard unavailable. Copy the report above."
+            print(f"{status} Review before posting at {ISSUES_URL}", file=sys.stderr)
             return 0
         elif arg in ("local", "api", "cloud", "setup", "models", "test", "tests", "bench", "test-hw", "hardware", "doctor", "settings", "update", "wipe-traces"):
             if cmd:
@@ -4482,10 +4555,10 @@ def main(argv: list[str]) -> int:
     if cmd == "":
         cfg = load_env_vars()
         plain = not (cli_target_dir or cli_stack or cli_exec or cli_local_model or cli_api_profile or cli_api_model)
-        if plain and get_interface(cfg) == "frontend":
+        if plain and not force_cli and get_interface(cfg) == "frontend":
             if run_frontend():
                 return 0
-        if not sys.stdin.isatty() and _relaunch_in_terminal():
+        if not sys.stdin.isatty() and _relaunch_in_terminal(["--cli"] if force_cli else None):
             return 0
         if cli_stack:
             cfg["AGENT_STACK"] = cli_stack
@@ -4580,15 +4653,12 @@ if __name__ == "__main__":
         exit_code = exc.code if isinstance(exc.code, int) else int(exc.code is not None)
         raise
     except StackError as exc:
-        telemetry.report_exception(exc, event_type="stack_error", severity="error")
-        hs.notice(f"ERROR: {exc}", file=sys.stderr, reported=True)
+        hs.notice(f"ERROR: {exc}", file=sys.stderr)
         exit_code = 1
     except Exception:
         exit_code = 1
-        raise  # sys.excepthook reports the original traceback.
+        raise
     finally:
-        if exit_code not in (0, 130):
-            telemetry.report_event(f"Harness exited with code {exit_code}", event_type="nonzero_exit", exit_code=exit_code)
         cleanup_runtime()
         cleanup_server()
         if _PAUSE_ON_ERROR and exit_code not in (0, 129, 130, 143) and sys.stdin.isatty():

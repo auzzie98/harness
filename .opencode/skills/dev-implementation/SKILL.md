@@ -10,7 +10,7 @@ description: Use when implementing code changes, applying scoped diffs, or escal
 4. Preserve unrelated edits; never `commit`, `push`, `reset`, `clean`, `stash`, or discard existing work.
 
 ### Escalation Format
-Stop and escalate to Chief of Staff **only** for out-of-scope proposals (new features/architecture) or a needed denied capability (e.g., web lookup). Include:
+Stop and escalate to Chief **only** for out-of-scope proposals (new features/architecture) or a needed denied capability (e.g., web lookup). Include:
 - What is needed
 - Why current tools cannot answer it
 - How it blocks the task

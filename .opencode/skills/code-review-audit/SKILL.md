@@ -13,4 +13,4 @@ description: Use when performing read-only diff verification or codebase/archite
 ### Output Format
 - **Diff review:** Report each concrete defect with `file`, `location`, and `consequence`, or state `no blocking issue found`.
 - **Codebase/architecture audit:** Report verified findings with `file`, `location`, and plain-English consequence. Note any uncertainty that could not be verified by reading.
-- **Blocked-capability escalation:** If a check requires a denied tool (shell/web), escalate to Chief of Staff with exact target, why local files cannot answer it, and how it blocks the task.
+- **Blocked-capability escalation:** If a check requires a denied tool (shell/web), escalate to Chief with exact target, why local files cannot answer it, and how it blocks the task.

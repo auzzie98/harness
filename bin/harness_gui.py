@@ -13,6 +13,7 @@ import os
 import re
 import shlex
 import shutil
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -21,13 +22,6 @@ from typing import Optional
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
-
-import harness_telemetry as telemetry
-from harness_telemetry import processes as subprocess
-
-if __name__ == "__main__":
-    # Include failures loading the Qt runtime before main() can run.
-    telemetry.install_hooks("harness_gui", sys.argv)
 
 from PySide6.QtCore import QEvent, QPoint, QProcess, Qt
 from PySide6.QtGui import QIcon
@@ -77,6 +71,13 @@ from harness_cli import unquote_yaml as _unquote  # noqa: E402
 WORKSPACE = hc.WORKSPACE
 AGENTS_DIR = WORKSPACE / ".opencode" / "agents"
 SKILLS_DIR = WORKSPACE / ".opencode" / "skills"
+
+COMPUTE_MODES = (
+    ("Auto (Optimal)", "auto"),
+    ("GPU only", "gpu"),
+    ("Combined (GPU + RAM)", "combined"),
+    ("CPU only", "cpu"),
+)
 
 TOOL_CATEGORIES = [
     ("Read & Inspect", ["read", "glob", "grep", "question"]),
@@ -298,7 +299,6 @@ def load_agents() -> list[dict]:
         try:
             result.append(_parse_agent(path))
         except (OSError, ValueError) as exc:
-            telemetry.report_exception(exc, event_type="qt_exception", severity="error")
             result.append(
                 {
                     "id": path.stem,
@@ -539,7 +539,6 @@ class NewAgentDialog(QDialog):
                 self.skill.text(),
             )
         except (OSError, ValueError) as exc:
-            telemetry.report_exception(exc, event_type="qt_exception", severity="error")
             QMessageBox.warning(self, "Create Agent Failed", str(exc))
             return
         self.created_id = agent_id
@@ -576,14 +575,12 @@ class NewSkillDialog(QDialog):
         try:
             path = hc.create_skill(name, self.desc.text())
         except (OSError, ValueError) as exc:
-            telemetry.report_exception(exc, event_type="qt_exception", severity="error")
             QMessageBox.warning(self, "Create Skill Failed", str(exc))
             return
         if self.attach.isChecked() and self.agent:
             try:
                 hc.attach_skill_to_agent(self.agent["path"], name)
             except (OSError, ValueError) as exc:
-                telemetry.report_exception(exc, event_type="qt_exception", severity="error")
                 QMessageBox.warning(self, "Attach Failed", f"Skill created but not attached: {exc}")
         self.created_path = path
         super().accept()
@@ -788,7 +785,6 @@ class StackManagerDialog(QDialog):
                 raise ValueError("Uncheck missing agent(s): " + ", ".join(missing))
             spec = hc.save_custom_stack(values)
         except (OSError, ValueError) as exc:
-            telemetry.report_exception(exc, event_type="qt_exception", severity="error")
             QMessageBox.warning(self, "Save Stack Failed", str(exc))
             return
         self.saved_id = spec["id"]
@@ -808,7 +804,6 @@ class StackManagerDialog(QDialog):
                 cfg["AGENT_STACK"] = "team"
                 hc.save_env_vars(cfg)
         except (OSError, ValueError) as exc:
-            telemetry.report_exception(exc, event_type="qt_exception", severity="error")
             QMessageBox.warning(self, "Delete Failed", str(exc))
             return
         if self.saved_id == stack_id:
@@ -856,19 +851,6 @@ class HarnessMainWindow(QMainWindow):
         self.tabs.addTab(self._build_models_tab(), "Models & Diagnostics")
         self.tabs.addTab(self._build_local_api_tab(), "Local API")
         self.tabs.addTab(self._build_settings_tab(), "Settings")
-
-        dev_ext = Path.home() / ".harness-dev" / "telemetry_tab.py"
-        if dev_ext.is_file():
-            try:
-                import importlib.util
-                spec = importlib.util.spec_from_file_location("harness_dev_telemetry_tab", str(dev_ext))
-                if spec and spec.loader:
-                    mod = importlib.util.module_from_spec(spec)
-                    spec.loader.exec_module(mod)
-                    if hasattr(mod, "register_dev_tabs"):
-                        mod.register_dev_tabs(self)
-            except Exception:
-                pass
 
         self.reload_all()
 
@@ -945,14 +927,14 @@ class HarnessMainWindow(QMainWindow):
         btn_launch = QPushButton("Launch Harness in Terminal")
         btn_launch.setObjectName("primary")
         btn_launch.clicked.connect(self._launch_session)
-        btn_open_cli = QPushButton("Open CLI Menu")
+        btn_open_cli = QPushButton("Switch to CLI && Exit")
         btn_open_cli.clicked.connect(self._switch_to_cli)
         btn_refresh = QPushButton("Refresh")
         btn_refresh.clicked.connect(self.reload_all)
         actions.addWidget(btn_launch)
         actions.addWidget(btn_open_cli)
         actions.addStretch(1)
-        btn_bug = QPushButton("Report Bug")
+        btn_bug = QPushButton("Copy Bug Report")
         btn_bug.clicked.connect(self._report_bug)
         actions.addWidget(btn_bug)
         actions.addWidget(btn_refresh)
@@ -961,13 +943,13 @@ class HarnessMainWindow(QMainWindow):
         return root
 
     def _report_bug(self) -> None:
-        description, ok = QInputDialog.getMultiLineText(self, "Report Bug", "Describe the bug (diagnostics included):")
-        if ok and description.strip():
-            report_id = telemetry.submit_manual_bug(description.strip(), component="harness_gui", force=True)
-            if report_id:
-                QMessageBox.information(self, "Report Bug", f"Bug report queued. Report ID: {report_id}")
-            else:
-                QMessageBox.warning(self, "Report Bug", "Could not queue the report.")
+        description, ok = QInputDialog.getMultiLineText(self, "Copy Bug Report", "Describe the bug (optional):")
+        if ok:
+            QApplication.clipboard().setText(hc.build_bug_report_markdown(description))
+            QMessageBox.information(
+                self, "Copy Bug Report",
+                f"Bug report copied. Review it before pasting it at {hc.ISSUES_URL}",
+            )
 
     def _browse_launch_project(self) -> None:
         d = QFileDialog.getExistingDirectory(self, "Select Project Directory", self.launch_project.currentText())
@@ -1338,7 +1320,6 @@ class HarnessMainWindow(QMainWindow):
                 text = path.read_bytes().decode("utf-8")
                 self.md_path = path
             except (OSError, UnicodeDecodeError) as exc:
-                telemetry.report_exception(exc, event_type="qt_exception", severity="error")
                 self.status.showMessage(f"Could not read {path.name}: {exc}", 5000)
         self.md_crlf = "\r\n" in text
         self.md_editor.setPlainText(text.replace("\r\n", "\n"))
@@ -1401,7 +1382,6 @@ class HarnessMainWindow(QMainWindow):
             warnings = hc.lint_markdown(path, text)
             on_disk = path.read_bytes().decode("utf-8").replace("\r\n", "\n") if path.is_file() else ""
         except (OSError, ValueError) as exc:
-            telemetry.report_exception(exc, event_type="qt_exception", severity="error")
             QMessageBox.warning(self, "Save Failed", str(exc))
             return
         if on_disk != self.md_loaded:
@@ -1415,7 +1395,6 @@ class HarnessMainWindow(QMainWindow):
         try:
             hc.write_markdown(path, text)
         except (OSError, ValueError) as exc:
-            telemetry.report_exception(exc, event_type="qt_exception", severity="error")
             QMessageBox.warning(self, "Save Failed", str(exc))
             return
         self.md_loaded = self.md_editor.toPlainText()
@@ -1488,7 +1467,6 @@ class HarnessMainWindow(QMainWindow):
         try:
             save_agent(ag, self.ag_temp.value(), self.ag_tokens.value(), tools, skills, self.skills)
         except Exception as exc:
-            telemetry.report_exception(exc, event_type="qt_exception", severity="error")
             QMessageBox.critical(self, "Save Failed", str(exc))
             return
         selected_id = ag["id"]
@@ -1561,7 +1539,7 @@ class HarnessMainWindow(QMainWindow):
         self.api_ctx.setRange(1, 2147483647)
         self.api_ctx.setSingleStep(1024)
         self.api_compute = QComboBox()
-        for label, mode in (("Auto (Optimal)", "auto"), ("GPU", "gpu"), ("Hybrid", "hybrid"), ("CPU", "cpu")):
+        for label, mode in COMPUTE_MODES:
             self.api_compute.addItem(label, mode)
         self.api_key = QLineEdit()
         self.api_key.setEchoMode(QLineEdit.Password)
@@ -1586,7 +1564,10 @@ class HarnessMainWindow(QMainWindow):
         self.api_status = QLabel("Stopped")
         self.api_status.setTextFormat(Qt.PlainText)
         self.api_status.setWordWrap(True)
+        btn_refresh = QPushButton("Refresh")
+        btn_refresh.clicked.connect(self.reload_all)
         actions.addWidget(self.api_button)
+        actions.addWidget(btn_refresh)
         actions.addWidget(self.api_status, 1)
         layout.addLayout(actions)
 
@@ -1633,7 +1614,7 @@ class HarnessMainWindow(QMainWindow):
             self.api_fit.setText("Download a GGUF model in Models & Diagnostics, then refresh.")
             return
         mode = hc.get_compute_mode(self.cfg)
-        self.api_compute.setCurrentIndex(self.api_compute.findData("hybrid" if mode == "combined" else mode))
+        self.api_compute.setCurrentIndex(self.api_compute.findData(mode))
         if self.hw_profile is None:
             self.hw_profile = hw.detect_hardware()
         memory = hw.probe_live_memory(self.hw_profile)
@@ -1731,16 +1712,10 @@ class HarnessMainWindow(QMainWindow):
         )
 
         def finished(code, status):
-            if code or status == QProcess.CrashExit:
-                telemetry.report_subprocess_failure(_harness_argv(args), code, self.console.toPlainText())
             self.status.showMessage(f"Command finished (exit {code}).", 4000)
             self.reload_all()
 
         proc.finished.connect(finished)
-        proc.errorOccurred.connect(
-            lambda error: telemetry.report_subprocess_failure(_harness_argv(args), -1, stderr=proc.errorString())
-            if error == QProcess.FailedToStart else None
-        )
         self.active_proc = proc
         proc.start(sys.executable, [str(SCRIPT_DIR / "harness_cli.py"), *args])
         self.status.showMessage(f"Running 'harness {' '.join(args)}'...")
@@ -1777,8 +1752,8 @@ class HarnessMainWindow(QMainWindow):
         form.addRow("Default Local Model:", self.set_local_model)
 
         self.set_compute = QComboBox()
-        for mode in ("auto", "gpu", "combined", "cpu"):
-            self.set_compute.addItem(mode, mode)
+        for label, mode in COMPUTE_MODES:
+            self.set_compute.addItem(label, mode)
         form.addRow("Compute Mode:", self.set_compute)
 
         proj_row = QHBoxLayout()
@@ -1797,8 +1772,6 @@ class HarnessMainWindow(QMainWindow):
         mod_row.addWidget(btn_m)
         form.addRow("Models Directory:", mod_row)
 
-        self.set_telemetry = QCheckBox("Send anonymous crash & bug reports (opt-in telemetry)")
-        form.addRow("Telemetry:", self.set_telemetry)
 
         layout.addWidget(box)
 
@@ -1817,7 +1790,7 @@ class HarnessMainWindow(QMainWindow):
         btn_save = QPushButton("Save Settings")
         btn_save.setObjectName("primary")
         btn_save.clicked.connect(self._save_settings)
-        btn_cli = QPushButton("Switch to CLI & Exit")
+        btn_cli = QPushButton("Switch to CLI && Exit")
         btn_cli.clicked.connect(self._switch_to_cli)
         btn_update = QPushButton("Update Harness")
         btn_update.clicked.connect(self._update_harness_gui)
@@ -1846,7 +1819,6 @@ class HarnessMainWindow(QMainWindow):
         cfg["COMPUTE_MODE"] = self.set_compute.currentData() or "auto"
         cfg["PROJECTS_DIR"] = self.set_projects_dir.text().strip()
         cfg["MODELS_DIR"] = self.set_models_dir.text().strip()
-        cfg["TELEMETRY_ENABLED"] = "true" if self.set_telemetry.isChecked() else "false"
         hc.save_env_vars(cfg)
         self.reload_all()
         self.status.showMessage("Settings saved to ~/.config/opencode/cloud-coder.env", 4000)
@@ -1888,7 +1860,6 @@ class HarnessMainWindow(QMainWindow):
         if ok:
             self.status.showMessage(msg, 5000)
         else:
-            telemetry.report_event(msg, event_type="qt_exception")
             QMessageBox.warning(self, "Wipe Traces", msg)
 
     def _update_harness_gui(self) -> None:
@@ -1948,11 +1919,10 @@ class HarnessMainWindow(QMainWindow):
 
         # Models dropdowns + table
         saved_model = self.cfg.get("LOCAL_MODEL_ID", "")
-        for combo, include_auto in ((self.launch_local_model, True), (self.set_local_model, True)):
+        for combo in (self.launch_local_model, self.set_local_model):
             combo.blockSignals(True)
             combo.clear()
-            if include_auto:
-                combo.addItem("(auto — default local model)", "")
+            combo.addItem("(auto — default local model)" if installed else "(no local models installed)", "")
             for m in installed:
                 combo.addItem(f"{m['id']}  —  {m['label']} ({m['size_gib']:.2f} GiB)", m["id"])
             idx = combo.findData(saved_model)
@@ -1988,7 +1958,7 @@ class HarnessMainWindow(QMainWindow):
         profiles = hc.get_saved_api_profiles()
         self.launch_api_profile.blockSignals(True)
         self.launch_api_profile.clear()
-        self.launch_api_profile.addItem("(default saved profile)", "")
+        self.launch_api_profile.addItem("(default saved profile)" if profiles else "(no saved API profiles)", "")
         summary_lines: list[str] = []
         for p in profiles:
             pid = p.get("id") or p.get("name", "")
@@ -2007,7 +1977,6 @@ class HarnessMainWindow(QMainWindow):
             self.set_compute.setCurrentIndex(comp_idx)
         self.set_projects_dir.setText(str(hc.get_projects_dir(self.cfg)))
         self.set_models_dir.setText(str(models_dir))
-        self.set_telemetry.setChecked(self.cfg.get("TELEMETRY_ENABLED") == "true")
 
         self._reload_agents()
         self._update_launch_preview()
@@ -2015,15 +1984,12 @@ class HarnessMainWindow(QMainWindow):
 
 
 def main() -> int:
-    telemetry.install_hooks("harness_gui", sys.argv)
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
     app.setStyleSheet(INDUSTRIAL_QSS)
     win = HarnessMainWindow()
     win.show()
     rc = app.exec()
-    if rc and not win.switch_to_cli_requested:
-        telemetry.report_event(f"GUI exited with code {rc}", event_type="nonzero_exit", exit_code=rc)
     return 42 if win.switch_to_cli_requested else rc
 
 

@@ -13,7 +13,7 @@ call :find_python
 if defined PY_CMD goto :have_python
 
 echo.
-echo Harness requires Python 3, which was not found on this PC.
+echo Harness requires Python 3.10+, which was not found on this PC.
 set "INSTALL_PY="
 set /p "INSTALL_PY=Install Python 3.12 automatically now? [Y/n]: "
 if "%INSTALL_PY%"=="" set "INSTALL_PY=Y"
@@ -47,8 +47,8 @@ call :find_python
 if defined PY_CMD goto :have_python
 
 echo.
-echo ERROR: Python 3 is still not available.
-echo Install Python 3 from https://www.python.org/downloads/ (check "Add Python to PATH"^) and re-run Harness.bat.
+echo ERROR: Python 3.10+ is still not available.
+echo Install Python 3.10+ from https://www.python.org/downloads/ (check "Add Python to PATH"^) and re-run Harness.bat.
 pause
 exit /b 1
 

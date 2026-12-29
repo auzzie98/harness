@@ -14,3 +14,9 @@ custom-stacks.json
 __pycache__/
 *.pyc
 .DS_Store
+
+# Windows executable and packaging artifacts
+Harness.exe
+dist/
+build/
+*.spec
