@@ -334,6 +334,60 @@ class TestSavedApiProfiles(unittest.TestCase):
         ):
             self.assertTrue((REPO_ROOT / skill_rel).is_file(), f"Missing {skill_rel}")
 
+    def test_update_harness_ff_personal_merge_and_dirty_guard(self) -> None:
+        import subprocess
+
+        origin = self.tmp / "origin-repo"
+        clone = self.tmp / "personal-clone"
+        origin.mkdir()
+
+        def git(repo: Path, *args: str) -> None:
+            subprocess.run(
+                ["git", "-C", str(repo), *args],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+
+        git(origin, "init", "-b", "master")
+        git(origin, "config", "user.email", "test@example.com")
+        git(origin, "config", "user.name", "Tester")
+        (origin / "app.txt").write_text("v1\n", encoding="utf-8")
+        git(origin, "add", "app.txt")
+        git(origin, "commit", "-m", "v1")
+
+        subprocess.run(["git", "clone", str(origin), str(clone)], check=True, capture_output=True, text=True)
+        git(clone, "config", "user.email", "test@example.com")
+        git(clone, "config", "user.name", "Tester")
+        git(clone, "checkout", "-b", "personal")
+
+        # Up to date
+        ok, msg = cli.update_harness(workspace=clone, auto_confirm=True)
+        self.assertTrue(ok)
+        self.assertIn("up to date", msg.lower())
+
+        # Add a personal non-shipping commit on clone + a new shipping commit on origin
+        (clone / "personal-only.txt").write_text("my custom tweak\n", encoding="utf-8")
+        git(clone, "add", "personal-only.txt")
+        git(clone, "commit", "-m", "personal tweak")
+
+        (origin / "app.txt").write_text("v2\n", encoding="utf-8")
+        git(origin, "add", "app.txt")
+        git(origin, "commit", "-m", "v2")
+
+        # Dirty tree should block update safely
+        (clone / "dirty.txt").write_text("uncommitted\n", encoding="utf-8")
+        ok, msg = cli.update_harness(workspace=clone, auto_confirm=True)
+        self.assertFalse(ok)
+        self.assertIn("uncommitted", msg.lower())
+        (clone / "dirty.txt").unlink()
+
+        # Clean tree merges origin/master while preserving personal-only.txt
+        ok, msg = cli.update_harness(workspace=clone, auto_confirm=True)
+        self.assertTrue(ok)
+        self.assertEqual((clone / "app.txt").read_text(encoding="utf-8"), "v2\n")
+        self.assertEqual((clone / "personal-only.txt").read_text(encoding="utf-8"), "my custom tweak\n")
+
 
 if __name__ == "__main__":
     unittest.main()

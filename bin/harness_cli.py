@@ -94,6 +94,7 @@ Commands:
   bench       Run hardware tester (or speed test --local-model <id>)
   doctor      Show environment, hardware profile, and installed model diagnostics
   settings    Manage agent stack, saved API agents, compute mode, default local model, and folders
+  update      Check for and apply Harness updates from git origin
   -h, --help  Show this help message
 
 Options:
@@ -2071,6 +2072,126 @@ def select_agent_stack_menu() -> str:
     return current
 
 
+def _run_git(repo_dir: Path, *args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        ["git", "-C", str(repo_dir), *args],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def update_harness(workspace: Optional[Path] = None, auto_confirm: bool = False) -> tuple[bool, str]:
+    """Fetch and safely apply Harness updates from git origin.
+
+    Works for both standard GitHub installs (fast-forward) and personal installs
+    (merges origin/master while preserving local personal branch commits).
+    Refuses to run when uncommitted changes exist and auto-aborts on merge conflicts.
+    """
+    repo_dir = (workspace or WORKSPACE).resolve()
+    if shutil.which("git") is None:
+        msg = "git is not installed or not on PATH."
+        print(f"ERROR: {msg}")
+        return (False, msg)
+
+    inside = _run_git(repo_dir, "rev-parse", "--is-inside-work-tree")
+    if inside.returncode != 0 or inside.stdout.strip().lower() != "true":
+        msg = f"{repo_dir} is not a git repository; cannot auto-update."
+        print(f"ERROR: {msg}")
+        return (False, msg)
+
+    branch = _run_git(repo_dir, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip() or "HEAD"
+    short_sha = _run_git(repo_dir, "rev-parse", "--short", "HEAD").stdout.strip()
+    origin_res = _run_git(repo_dir, "remote", "get-url", "origin")
+    if origin_res.returncode != 0 or not origin_res.stdout.strip():
+        msg = "No 'origin' git remote is configured."
+        print(f"ERROR: {msg}")
+        return (False, msg)
+    origin_url = origin_res.stdout.strip()
+
+    print("\n=== Update Harness ===")
+    print(f"Install:  {repo_dir}")
+    print(f"Branch:   {branch} ({short_sha})")
+    print(f"Origin:   {origin_url}")
+    print("Checking for updates...")
+
+    fetch = _run_git(repo_dir, "fetch", "origin")
+    if fetch.returncode != 0:
+        err = (fetch.stderr or fetch.stdout or "git fetch failed").strip()
+        print(f"ERROR: Failed to fetch from origin:\n  {err}")
+        return (False, err)
+
+    upstream = ""
+    up_res = _run_git(repo_dir, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}")
+    if up_res.returncode == 0 and up_res.stdout.strip():
+        upstream = up_res.stdout.strip()
+    else:
+        for candidate in ("origin/master", "origin/main"):
+            chk = _run_git(repo_dir, "rev-parse", "--verify", candidate)
+            if chk.returncode == 0:
+                upstream = candidate
+                break
+    if not upstream:
+        msg = "Could not determine upstream branch on origin (expected origin/master or origin/main)."
+        print(f"ERROR: {msg}")
+        return (False, msg)
+
+    behind_res = _run_git(repo_dir, "rev-list", "--count", f"HEAD..{upstream}")
+    ahead_res = _run_git(repo_dir, "rev-list", "--count", f"{upstream}..HEAD")
+    try:
+        behind = int(behind_res.stdout.strip() or "0")
+        ahead = int(ahead_res.stdout.strip() or "0")
+    except ValueError:
+        behind, ahead = 0, 0
+
+    if behind == 0:
+        note = f" ({ahead} local commit(s) ahead of {upstream})" if ahead > 0 else ""
+        msg = f"Harness is already up to date ({branch} @ {short_sha}){note}."
+        print(msg)
+        return (True, msg)
+
+    print(f"\n{behind} new update(s) available from {upstream}:")
+    log_res = _run_git(repo_dir, "log", "--oneline", "-n", "15", f"HEAD..{upstream}")
+    for line in log_res.stdout.splitlines():
+        print(f"  - {line}")
+    if behind > 15:
+        print(f"  ... and {behind - 15} more commit(s)")
+
+    status_res = _run_git(repo_dir, "status", "--porcelain")
+    if status_res.stdout.strip():
+        msg = "Uncommitted local changes detected. Commit or stash them before updating."
+        print(f"\nWARNING: {msg}")
+        return (False, msg)
+
+    if not auto_confirm and sys.stdin.isatty():
+        mode_note = (
+            f" (will merge into '{branch}' and preserve your {ahead} local commit(s))"
+            if ahead > 0
+            else " (clean fast-forward)"
+        )
+        ans = input(f"\nApply update now{mode_note}? [Y/n]: ").strip().lower()
+        if ans not in ("", "y", "yes"):
+            print("Update cancelled.")
+            return (False, "cancelled")
+
+    if ahead == 0:
+        merge_res = _run_git(repo_dir, "merge", "--ff-only", upstream)
+    else:
+        merge_res = _run_git(repo_dir, "merge", "--no-edit", upstream)
+
+    if merge_res.returncode != 0:
+        _run_git(repo_dir, "merge", "--abort")
+        err = (merge_res.stderr or merge_res.stdout or "merge failed").strip()
+        msg = f"Update could not be applied cleanly (aborted safely so your install is untouched):\n  {err}"
+        print(f"ERROR: {msg}")
+        return (False, msg)
+
+    new_sha = _run_git(repo_dir, "rev-parse", "--short", "HEAD").stdout.strip()
+    msg = f"Updated Harness to {new_sha} ({branch}). Restart Harness to load the latest code."
+    print(f"\n{msg}")
+    return (True, msg)
+
+
 def settings_menu() -> None:
     while True:
         cfg = load_env_vars()
@@ -2111,8 +2232,9 @@ def settings_menu() -> None:
         print("  6) Re-run hardware tester (CPU / GPU / Combined)")
         print("  7) Change projects directory")
         print("  8) Change models storage directory")
-        print("  9) Back")
-        choice = input("Choose [1-9]: ").strip()
+        print("  9) Update Harness (check & pull latest updates)")
+        print(" 10) Back")
+        choice = input("Choose [1-10]: ").strip()
         if choice == "1":
             select_agent_stack_menu()
         elif choice == "2":
@@ -2130,6 +2252,12 @@ def settings_menu() -> None:
         elif choice == "8":
             _change_models_dir()
         elif choice == "9":
+            update_harness()
+            try:
+                input("Press Enter to continue...")
+            except EOFError:
+                pass
+        elif choice == "10":
             return
         else:
             print("Invalid option.")
@@ -2930,7 +3058,7 @@ def main(argv: list[str]) -> int:
         elif arg == "--pause-on-error":
             _PAUSE_ON_ERROR = True
             i += 1
-        elif arg in ("local", "api", "cloud", "setup", "models", "test", "tests", "bench", "test-hw", "hardware", "doctor", "settings"):
+        elif arg in ("local", "api", "cloud", "setup", "models", "test", "tests", "bench", "test-hw", "hardware", "doctor", "settings", "update"):
             if cmd:
                 print(f"ERROR: Unexpected extra command: {arg}", file=sys.stderr)
                 return 1
@@ -3006,6 +3134,9 @@ def main(argv: list[str]) -> int:
     if cmd == "settings":
         settings_menu()
         return 0
+    if cmd == "update":
+        ok, _msg = update_harness()
+        return 0 if ok else 1
 
     if hs.IS_WINDOWS:
         hs.ensure_windows_shortcuts_auto(WORKSPACE)
