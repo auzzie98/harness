@@ -79,6 +79,8 @@ Pick the agent stack that fits the task from the interactive menu (**Switch agen
 
 Utility primaries (`Prompter` and `Session Trace`) stay available across all stacks; inactive stack agents are automatically disabled in OpenCode.
 
+**Custom stacks and agents (desktop app):** use **Manage Stacks...** on the Launch tab to build your own stack (saved privately in `~/.config/opencode/custom-stacks.json`), then launch it from the app, the CLI menu, or `--stack <id>`. The three stock stacks are read-only. The Agents tab can create agents (`+ New Agent`, deny-by-default) and skills (`+ Add Skill (.md)`), and edit their `.md` files directly.
+
 ---
 
 ## Optional: Bring Your Own API (BYO-API) — Saved API Agents

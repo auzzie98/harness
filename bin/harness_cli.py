@@ -36,6 +36,7 @@ DEFAULT_PROJECTS_DIR = hs.default_projects_dir()
 ENV_FILE = Path.home() / ".config" / "opencode" / "cloud-coder.env"
 API_PROFILES_FILE = Path.home() / ".config" / "opencode" / "api-profiles.json"
 CUSTOM_PROJECTS_FILE = Path.home() / ".config" / "opencode" / "custom-projects.json"
+CUSTOM_STACKS_FILE = Path.home() / ".config" / "opencode" / "custom-stacks.json"
 SERVER_MODELS_URL = "http://127.0.0.1:8080/v1/models"
 SERVER_PROPS_URL = "http://127.0.0.1:8080/props"
 SERVER_LOG = Path(tempfile.gettempdir()) / "harness-server.log"
@@ -49,7 +50,7 @@ AGENT_STACKS: dict[str, dict] = {
     "solo": {
         "id": "solo",
         "label": "Solo",
-        "short_desc": "1 agent (Solo) with all tools · 1 slot / max ctx",
+        "short_desc": "1 agent (Solo) with all tools",
         "default_agent": "Solo",
         "active_agents": ("Solo", "Prompter", "Session Trace"),
         "api_agents": ("Solo",),
@@ -78,6 +79,30 @@ AGENT_STACKS: dict[str, dict] = {
     },
 }
 AGENT_STACK_ORDER = ("solo", "dual", "team")
+STACK_ALIASES = {
+    "solo": "solo",
+    "single": "solo",
+    "dual": "dual",
+    "pair": "dual",
+    "team": "team",
+    "full": "team",
+    "full-team": "team",
+}
+MAX_LOCAL_SLOTS = 8
+SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
+AGENT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 _-]{0,47}$")
+RESERVED_AGENT_NAMES = ("build", "plan")
+FRONTMATTER_RE = re.compile(r"^(---\r?\n)([\s\S]*?)(\r?\n---[ \t]*(?:\r?\n|$))")
+
+
+class StackError(ValueError):
+    """A custom agent stack cannot be launched as saved."""
+
+
+EXECUTION_MODES = {
+    "focused": {"label": "Focused", "short_desc": "1 slot, maximum context, sequential agents"},
+    "parallel": {"label": "Parallel", "short_desc": "2+ slots when available, concurrent agents"},
+}
 
 _SERVER_PROC: Optional[subprocess.Popen] = None
 _RUNTIME_CONFIG_DIR: Optional[Path] = None
@@ -85,7 +110,7 @@ _PAUSE_ON_ERROR = False
 
 
 def usage() -> None:
-    print(hs.paint("Usage: ", "1;36") + "harness [--dir <path>] [--stack <solo|dual|team>]")
+    print(hs.paint("Usage: ", "1;36") + "harness [--dir <path>] [--stack <solo|dual|team|custom-id>] [--exec-mode <focused|parallel>]")
     print("               [--local-model <id>] [--api-profile <name>]")
     print("               [--api-model <id>] [--pause-on-error] [command]")
     hs.section("Commands")
@@ -104,7 +129,8 @@ def usage() -> None:
   -h, --help  Show this help message""")
     hs.section("Options")
     print("""  --dir, --project <path>    Target project directory to open in OpenCode
-  --stack <solo|dual|team>   Agent stack to launch (solo, dual, or team)
+  --stack <id>               Agent stack to launch (solo, dual, team, or a custom stack id)
+  --exec-mode <focused|parallel>   Sequential or concurrent agents
   --local-model <id>         Override the active local model for this run
   --api-profile <name>       Saved profile ID or name for api/cloud mode
   --api-model <id>           Override the API model ID for 'api'/'cloud' mode
@@ -132,6 +158,7 @@ def load_env_vars() -> dict[str, str]:
         "CLOUD_CODER_MODEL": "",
         "LOCAL_MODEL_ID": "",
         "AGENT_STACK": "team",
+        "EXECUTION_MODE": "",
         "COMPUTE_MODE": "auto",
         "PROJECTS_DIR": "",
         "MODELS_DIR": "",
@@ -165,6 +192,7 @@ def save_env_vars(cfg: dict[str, str]) -> None:
         f"export CLOUD_CODER_MODEL={_shell_quote(cfg.get('CLOUD_CODER_MODEL', ''))}",
         f"export LOCAL_MODEL_ID={_shell_quote(cfg.get('LOCAL_MODEL_ID', ''))}",
         f"export AGENT_STACK={_shell_quote(get_agent_stack(cfg))}",
+        f"export EXECUTION_MODE={_shell_quote(cfg.get('EXECUTION_MODE', ''))}",
         f"export COMPUTE_MODE={_shell_quote(cfg.get('COMPUTE_MODE', 'auto'))}",
         f"export PROJECTS_DIR={_shell_quote(cfg.get('PROJECTS_DIR', str(DEFAULT_PROJECTS_DIR)))}",
         f"export MODELS_DIR={_shell_quote(cfg.get('MODELS_DIR', str(hs.default_models_dir())))}",
@@ -258,22 +286,169 @@ def run_frontend() -> bool:
     return rc == 0
 
 
+def _atomic_write(path: Path, content: str, mode: int) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
+            fh.write(content)
+        if not hs.IS_WINDOWS:
+            os.chmod(tmp_name, mode)
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _clean_custom_stack(item: object) -> dict:
+    """Validate and normalize one custom stack definition; raise ValueError if unusable."""
+    if not isinstance(item, dict):
+        raise ValueError("Stack definition must be an object.")
+    stack_id = str(item.get("id") or "").strip()
+    if not SLUG_RE.match(stack_id):
+        raise ValueError("Stack ID must use lowercase letters, digits, and hyphens.")
+    if stack_id in STACK_ALIASES:
+        raise ValueError(f"'{stack_id}' is a stock stack name and is read-only.")
+
+    def _text(key: str) -> str:
+        return " ".join(str(item.get(key) or "").split())
+
+    def _names(key: str) -> tuple[str, ...]:
+        raw = item.get(key) or ()
+        if not isinstance(raw, (list, tuple)):
+            raise ValueError(f"{key} must be a list of agent names.")
+        return tuple(dict.fromkeys(str(n).strip() for n in raw if str(n).strip()))
+
+    label = _text("label")
+    if not label:
+        raise ValueError("Stack label is required.")
+    active = _names("active_agents")
+    if not active:
+        raise ValueError("Enable at least one agent.")
+    default_agent = str(item.get("default_agent") or "").strip()
+    if default_agent not in active:
+        raise ValueError("The default agent must be one of the enabled agents.")
+    api_agents = _names("api_agents")
+    if not set(api_agents) <= set(active):
+        raise ValueError("Cloud API agents must also be enabled agents.")
+    supports_hybrid = bool(item.get("supports_hybrid"))
+    if supports_hybrid and not api_agents:
+        raise ValueError("Hybrid stacks need at least one Cloud API agent.")
+    try:
+        local_slots = int(item.get("local_slots", 1))
+    except (TypeError, ValueError):
+        raise ValueError("Local slots must be a number.") from None
+    if not 1 <= local_slots <= MAX_LOCAL_SLOTS:
+        raise ValueError(f"Local slots must be between 1 and {MAX_LOCAL_SLOTS}.")
+    return {
+        "id": stack_id,
+        "label": label,
+        "short_desc": _text("short_desc") or f"{len(active)} agent(s), default {default_agent}",
+        "default_agent": default_agent,
+        "active_agents": active,
+        "api_agents": api_agents,
+        "local_slots": local_slots,
+        "supports_hybrid": supports_hybrid,
+    }
+
+
+def _read_custom_stack_entries(path: Path) -> list:
+    """Return raw saved entries. Raises ValueError/OSError if an existing file is unreadable."""
+    if not path.is_file():
+        return []
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    entries = raw.get("stacks") if isinstance(raw, dict) else None
+    if not isinstance(entries, list):
+        raise ValueError(f"{path} has no 'stacks' list; fix or remove it first.")
+    return entries
+
+
+def load_custom_stacks(path: Optional[Path] = None) -> list[dict]:
+    """Load valid user-defined stacks, skipping invalid or duplicate entries."""
+    try:
+        entries = _read_custom_stack_entries(Path(path or CUSTOM_STACKS_FILE))
+    except (OSError, ValueError):
+        return []
+    out: dict[str, dict] = {}
+    for item in entries:
+        try:
+            spec = _clean_custom_stack(item)
+        except ValueError:
+            continue
+        out.setdefault(spec["id"], spec)
+    return list(out.values())
+
+
+def _write_custom_stack_entries(entries: list, path: Path) -> None:
+    payload = {"version": 1, "stacks": entries}
+    _atomic_write(path, json.dumps(payload, indent=2) + "\n", 0o600)
+
+
+def save_custom_stack(stack: dict, path: Optional[Path] = None) -> dict:
+    """Create or replace one custom stack (matched by id). Stock stacks are rejected."""
+    target = Path(path or CUSTOM_STACKS_FILE)
+    spec = _clean_custom_stack(stack)
+    entries = _read_custom_stack_entries(target)
+    for idx, item in enumerate(entries):
+        if isinstance(item, dict) and item.get("id") == spec["id"]:
+            entries[idx] = spec
+            break
+    else:
+        entries.append(spec)
+    _write_custom_stack_entries(entries, target)
+    return spec
+
+
+def delete_custom_stack(stack_id: str, path: Optional[Path] = None) -> bool:
+    target = Path(path or CUSTOM_STACKS_FILE)
+    entries = _read_custom_stack_entries(target)
+    kept = [e for e in entries if not (isinstance(e, dict) and e.get("id") == stack_id)]
+    if len(kept) == len(entries):
+        return False
+    _write_custom_stack_entries(kept, target)
+    return True
+
+
+def get_all_stacks(path: Optional[Path] = None) -> dict[str, dict]:
+    """Stock stacks (in menu order) followed by the user's custom stacks."""
+    stacks = {sid: AGENT_STACKS[sid] for sid in AGENT_STACK_ORDER}
+    for spec in load_custom_stacks(path):
+        stacks[spec["id"]] = spec
+    return stacks
+
+
 def get_agent_stack(cfg: Optional[dict[str, str]] = None, override: str = "") -> str:
     raw = (override or (cfg or {}).get("AGENT_STACK") or "team").strip().lower()
-    aliases = {
-        "solo": "solo",
-        "single": "solo",
-        "dual": "dual",
-        "pair": "dual",
-        "team": "team",
-        "full": "team",
-        "full-team": "team",
-    }
-    return aliases.get(raw, "team")
+    if raw in STACK_ALIASES:
+        return STACK_ALIASES[raw]
+    return raw if raw in get_all_stacks() else "team"
 
 
 def get_agent_stack_spec(stack_id: str) -> dict:
-    return AGENT_STACKS[get_agent_stack(override=stack_id)]
+    return get_all_stacks()[get_agent_stack(override=stack_id)]
+
+
+def get_execution_mode(cfg: dict[str, str], stack: str, run_mode: str = "local", override: str = "") -> str:
+    mode = (override or cfg.get("EXECUTION_MODE", "")).strip().lower()
+    if mode in EXECUTION_MODES:
+        return mode
+    # Older configs used the stack's slots locally and one slot in hybrid mode.
+    return "parallel" if run_mode == "local" and get_agent_stack_spec(stack)["local_slots"] > 1 else "focused"
+
+
+def requested_slots(stack: str, execution_mode: str) -> int:
+    return 1 if execution_mode == "focused" else max(2, get_agent_stack_spec(stack)["local_slots"])
+
+
+def execution_status(cfg: dict[str, str]) -> str:
+    mode = cfg.get("EXECUTION_MODE", "").strip().lower()
+    if mode in EXECUTION_MODES:
+        return EXECUTION_MODES[mode]["label"]
+    local = get_execution_mode(cfg, get_agent_stack(cfg))
+    return f"Stack default ({EXECUTION_MODES[local]['label']} local, Focused API)"
 
 
 def format_agent_stack(stack_id: str) -> str:
@@ -968,7 +1143,7 @@ def _verify_started_server(
     launch_config: Optional[dict],
     eff_slots: int,
     ctx_per_slot: int,
-) -> None:
+) -> int:
     """Inspect SERVER_LOG and /props after startup to report and verify actual GPU offload."""
     log_text = ""
     try:
@@ -1030,6 +1205,22 @@ def _verify_started_server(
             )
     if actual_slots is not None and int(actual_slots) != eff_slots:
         hs.notice(f"WARNING: Requested {eff_slots} slot(s), but server reports {actual_slots}.")
+    return min(eff_slots, int(actual_slots or eff_slots))
+
+
+def resolve_server_slots(model: dict, slots: int, evaluation: Optional[dict]) -> tuple[int, int]:
+    """Return the safe slot count and corresponding per-slot context."""
+    if evaluation is not None:
+        eff_slots = min(slots, int(evaluation["rec_slots"]))
+        ctx_per_slot = int(evaluation["rec_single_ctx" if eff_slots == 1 else "rec_parallel_ctx"])
+    else:
+        eff_slots = slots
+        ctx_per_slot = int(model["single_ctx" if eff_slots == 1 else "parallel_ctx"])
+    # Custom stacks may ask for more than 2 slots: split the same total context across them.
+    if slots > 2 and eff_slots > 1:
+        ctx_per_slot = max(4096, ctx_per_slot * eff_slots // slots)
+        eff_slots = slots
+    return eff_slots, ctx_per_slot
 
 
 def ensure_local_server(
@@ -1038,8 +1229,8 @@ def ensure_local_server(
     slots: int,
     hw_profile: Optional[dict] = None,
     compute_override: str = "auto",
-) -> int:
-    """Start local llama.cpp server if needed. Returns effective ctx_per_slot."""
+) -> tuple[int, int]:
+    """Return context per slot and usable concurrency on the local server."""
     global _SERVER_PROC
     model_id = model["id"]
     override = (compute_override or "auto").strip().lower()
@@ -1061,17 +1252,9 @@ def ensure_local_server(
         )
         mode = ev["mode"]
         launch_config = ev.get("launch_config")
-        if slots == 1:
-            eff_slots = 1
-            ctx_per_slot = int(ev["rec_single_ctx"])
-        else:
-            eff_slots = int(ev["rec_slots"])
-            ctx_per_slot = int(ev["rec_single_ctx"]) if eff_slots == 1 else int(ev["rec_parallel_ctx"])
     else:
         mode = "Combined"
-        eff_slots = slots
-        ctx_per_slot = int(model["single_ctx"]) if eff_slots == 1 else int(model["parallel_ctx"])
-
+    eff_slots, ctx_per_slot = resolve_server_slots(model, slots, ev)
     ctx_total = ctx_per_slot * eff_slots
 
     running_ids = get_running_model_ids()
@@ -1098,7 +1281,9 @@ def ensure_local_server(
                     "WARNING: Existing llama-server is being reused as-is; it may NOT reflect your current "
                     "compute mode, tuned benchmark config, slots, or context size. Stop it to apply changes."
                 )
-            return int(r_ctx) if (r_ctx is not None and int(r_ctx) > 0) else ctx_per_slot
+            if r_ctx is not None and int(r_ctx) > 0:
+                ctx_per_slot = int(r_ctx)
+            return ctx_per_slot, min(eff_slots, int(r_slots or eff_slots))
         served = ", ".join(running_ids) if running_ids else "unknown"
         hs.notice(
             f"ERROR: Port 8080 is already serving a different model ({served}); "
@@ -1117,6 +1302,7 @@ def ensure_local_server(
         bool(model.get("single_launcher"))
         and bool(model.get("parallel_launcher"))
         and hs.has_launcher_installed(model)
+        and eff_slots <= 2  # stock launcher scripts only cover 1 or 2 slots
     )
     use_launcher = should_use_custom_launcher(
         model,
@@ -1230,8 +1416,8 @@ def ensure_local_server(
         for waited in range(max_wait):
             if get_running_model_ids() is not None:
                 print(f"Local model server is ready on http://127.0.0.1:8080 ({waited}s).")
-                _verify_started_server(mode, launch_config, eff_slots, ctx_per_slot)
-                return ctx_per_slot
+                usable_slots = _verify_started_server(mode, launch_config, eff_slots, ctx_per_slot)
+                return ctx_per_slot, usable_slots
             if _SERVER_PROC.poll() is not None:
                 tail = _tail_log(SERVER_LOG, 30)
                 if oom_retries < 2 and not use_launcher and _is_oom_server_log(tail):
@@ -1266,6 +1452,272 @@ def ensure_local_server(
             file=sys.stderr,
         )
         sys.exit(1)
+
+
+def unquote_yaml(raw: str) -> str:
+    val = raw.strip()
+    if len(val) >= 2 and val[0] == val[-1] == '"':
+        try:
+            return str(json.loads(val))
+        except json.JSONDecodeError:
+            return val[1:-1]
+    if len(val) >= 2 and val[0] == val[-1] == "'":
+        return val[1:-1].replace("''", "'")
+    return val
+
+
+def split_agent(text: str) -> tuple[str, list[str], str, str, str]:
+    """Split agent markdown into (open delimiter, frontmatter lines, close delimiter, body, eol)."""
+    m = FRONTMATTER_RE.match(text)
+    if not m:
+        raise ValueError("Agent file has no YAML frontmatter")
+    open_delim, body_fm, close_delim = m.group(1), m.group(2), m.group(3)
+    eol = "\r\n" if open_delim.endswith("\r\n") else "\n"
+    return open_delim, body_fm.splitlines(), close_delim, text[m.end() :], eol
+
+
+def read_rules(lines: list[str]) -> Optional[dict]:
+    start = next((i for i, l in enumerate(lines) if re.match(r"^permissions:\s*$", l)), -1)
+    if start < 0:
+        return None
+    end = start + 1
+    while end < len(lines) and not re.match(r"^[^\s#-]", lines[end]):
+        end += 1
+    lead: list[str] = []
+    rules: list[dict] = []
+    for line in lines[start + 1 : end]:
+        if re.match(r"^\s*-\s", line):
+            rules.append({"lines": [line]})
+        elif rules:
+            rules[-1]["lines"].append(line)
+        else:
+            lead.append(line)
+    for rule in rules:
+        for line in rule["lines"]:
+            fm = re.match(r"^\s*(?:-\s+)?(action|resource|effect):\s*(.+?)\s*$", line)
+            if fm:
+                rule[fm.group(1)] = unquote_yaml(fm.group(2))
+    return {"start": start, "end": end, "lead": lead, "rules": rules}
+
+
+def format_rule(action: str, resource: str, effect: str) -> dict:
+    q_action = action if re.match(r"^[a-z_-]+$", action) else f'"{action}"'
+    q_res = resource.replace("\\", "\\\\").replace('"', '\\"')
+    return {
+        "action": action,
+        "resource": resource,
+        "effect": effect,
+        "lines": [
+            f"  - action: {q_action}",
+            f'    resource: "{q_res}"',
+            f"    effect: {effect}",
+        ],
+    }
+
+
+def _frontmatter_value(lines: list[str], pattern: str) -> str:
+    for line in lines:
+        m = re.match(pattern, line)
+        if m:
+            return unquote_yaml(m.group(1))
+    return ""
+
+
+def _agent_display_name(path: Path) -> str:
+    try:
+        _, lines, _, _, _ = split_agent(path.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, ValueError):
+        return path.stem
+    return _frontmatter_value(lines, r"^name:\s*(.+?)\s*$") or path.stem
+
+
+def agent_file_path(agent_id: str, workspace: Optional[Path] = None) -> Path:
+    return (workspace or WORKSPACE) / ".opencode" / "agents" / f"{agent_id}.md"
+
+
+def skill_file_path(skill_name: str, workspace: Optional[Path] = None) -> Path:
+    return (workspace or WORKSPACE) / ".opencode" / "skills" / skill_name / "SKILL.md"
+
+
+def _require_slug(value: str, kind: str) -> str:
+    cleaned = (value or "").strip()
+    if not SLUG_RE.match(cleaned):
+        raise ValueError(f"{kind} must use lowercase letters, digits, and hyphens.")
+    return cleaned
+
+
+def _require_description(value: str) -> str:
+    cleaned = " ".join((value or "").split())
+    if not cleaned:
+        raise ValueError("A description is required.")
+    return cleaned
+
+
+def _yaml_str(value: str) -> str:
+    return json.dumps(value, ensure_ascii=False)
+
+
+def create_skill(skill_name: str, description: str, workspace: Optional[Path] = None) -> Path:
+    """Scaffold .opencode/skills/<name>/SKILL.md; never overwrites an existing skill."""
+    name = _require_slug(skill_name, "Skill name")
+    desc = _require_description(description)
+    path = skill_file_path(name, workspace)
+    if path.exists():
+        raise ValueError(f"Skill '{name}' already exists.")
+    content = (
+        f"---\nname: {name}\ndescription: {_yaml_str(desc)}\n---\n\n"
+        "### Procedure\n1. Describe the first step.\n\n"
+        "### Output Format\nDescribe what to report back.\n"
+    )
+    _atomic_write(path, content, 0o644)
+    return path
+
+
+def create_agent(
+    agent_id: str,
+    name: str,
+    mode: str,
+    description: str,
+    skill_name: str = "",
+    workspace: Optional[Path] = None,
+) -> Path:
+    """Scaffold a deny-by-default agent file, optionally with a starter skill.
+
+    An existing skill with the given name is linked as-is rather than overwritten.
+    """
+    agent_id = _require_slug(agent_id, "Agent ID")
+    name = (name or "").strip()
+    if not AGENT_NAME_RE.match(name):
+        raise ValueError("Agent name may use letters, digits, spaces, '_' and '-' (max 48).")
+    if mode not in ("primary", "subagent"):
+        raise ValueError("Mode must be 'primary' or 'subagent'.")
+    desc = _require_description(description)
+    skill_name = (skill_name or "").strip()
+    if skill_name:
+        _require_slug(skill_name, "Skill name")
+
+    path = agent_file_path(agent_id, workspace)
+    if path.exists():
+        raise ValueError(f"Agent file '{path.name}' already exists.")
+    taken = set(RESERVED_AGENT_NAMES)
+    for other in path.parent.glob("*.md"):
+        taken.update((other.stem.lower(), _agent_display_name(other).lower()))
+    for candidate in (agent_id, name):
+        if candidate.lower() in taken:
+            raise ValueError(f"'{candidate}' is already used by another agent.")
+
+    rules = [format_rule("*", "*", "deny")]
+    prompt = (
+        f"You are {name}. {desc}\n\n"
+        "- Stay inside the assigned scope and report only what you actually verified.\n"
+        "- Never commit, push, reset, or discard work without owner approval.\n"
+    )
+    if skill_name:
+        rules.append(format_rule("skill", skill_name, "allow"))
+        prompt += f"- Load the `{skill_name}` skill before starting.\n"
+        if not skill_file_path(skill_name, workspace).is_file():
+            create_skill(skill_name, desc, workspace)
+
+    lines = [
+        "---",
+        f"name: {_yaml_str(name)}",
+        f"description: {_yaml_str(desc)}",
+        f"mode: {mode}",
+        "request:",
+        "  body:",
+        "    temperature: 0.4",
+        "    max_tokens: 4096",
+        "permissions:",
+    ]
+    for rule in rules:
+        lines.extend(rule["lines"])
+    lines.extend(["---", "", prompt])
+    _atomic_write(path, "\n".join(lines), 0o644)
+    return path
+
+
+def attach_skill_to_agent(agent_path: Path, skill_name: str) -> None:
+    """Allow one skill in an agent's permissions, preserving the rest of the file."""
+    name = _require_slug(skill_name, "Skill name")
+    text = agent_path.read_bytes().decode("utf-8")
+    open_d, lines, close_d, body, eol = split_agent(text)
+    block = read_rules(lines)
+    if block is None:
+        raise ValueError(f"{agent_path.name}: missing permissions block")
+    flat = list(block["lead"])
+    for rule in block["rules"]:
+        if not (rule.get("action") == "skill" and rule.get("resource") == name):
+            flat.extend(rule["lines"])
+    flat.extend(format_rule("skill", name, "allow")["lines"])
+    lines[block["start"] + 1 : block["end"]] = flat
+    _atomic_write(agent_path, open_d + eol.join(lines) + close_d + body, agent_path.stat().st_mode)
+
+
+def lint_markdown(path: Path, text: str, workspace: Optional[Path] = None) -> list[str]:
+    """Check an agent or skill file before saving.
+
+    Raises ValueError for content that would break loading; returns warnings the
+    user may accept (mainly departures from least-privilege rules).
+    """
+    root = ((workspace or WORKSPACE) / ".opencode").resolve()
+    resolved = path.resolve()
+    is_agent = resolved.parent == root / "agents" and resolved.suffix == ".md"
+    is_skill = resolved.name == "SKILL.md" and resolved.parent.parent == root / "skills"
+    if not (is_agent or is_skill):
+        raise ValueError(f"Not an agent or skill markdown file: {path}")
+
+    if is_skill:
+        m = FRONTMATTER_RE.match(text)
+        head = m.group(2) if m else ""
+        if re.search(r"^name:", head, re.M) and re.search(r"^description:", head, re.M):
+            return []
+        return ["Skill frontmatter should define both 'name' and 'description'."]
+
+    _, lines, _, _, _ = split_agent(text)
+    for key, cast in (("temperature", float), ("max_tokens", int)):
+        value = _frontmatter_value(lines, rf"^\s+{key}:\s*(.+?)\s*$")
+        if value:
+            try:
+                cast(value)
+            except ValueError:
+                raise ValueError(f"{key} must be a number, got '{value}'.") from None
+    mode = _frontmatter_value(lines, r"^mode:\s*(.+?)\s*$")
+    if mode and mode not in ("primary", "subagent", "all"):
+        raise ValueError(f"Unknown mode '{mode}' (use primary or subagent).")
+    block = read_rules(lines)
+    if block is None:
+        raise ValueError("Missing 'permissions:' list.")
+
+    name = _frontmatter_value(lines, r"^name:\s*(.+?)\s*$") or resolved.stem
+    if name.lower() in RESERVED_AGENT_NAMES:
+        raise ValueError(f"'{name}' is a reserved agent name.")
+    for other in (root / "agents").glob("*.md"):
+        if other.resolve() != resolved and _agent_display_name(other).lower() == name.lower():
+            raise ValueError(f"Agent name '{name}' is already used by {other.name}.")
+
+    warnings: list[str] = []
+    old_name = _agent_display_name(resolved) if resolved.is_file() else name
+    if old_name != name:
+        used_by = [s["label"] for s in get_all_stacks().values() if old_name in s["active_agents"]]
+        if used_by:
+            warnings.append(f"Renaming '{old_name}' breaks these stacks: {', '.join(used_by)}.")
+    triples = [(r.get("action"), r.get("resource"), r.get("effect")) for r in block["rules"]]
+    if not triples or triples[0] != ("*", "*", "deny") or ("*", "*", "allow") in triples:
+        warnings.append("Permissions do not start from a '*' deny rule.")
+    if ("subagent", "*", "allow") in triples:
+        warnings.append("subagent is allowed for every agent (resource '*').")
+    if ("read", "*", "allow") in triples:
+        after = triples[triples.index(("read", "*", "allow")) :]
+        if any(("read", res, "deny") not in after for res in ("*.env", "*.env.*")):
+            warnings.append("read is allowed without *.env / *.env.* deny rules.")
+    return warnings
+
+
+def write_markdown(path: Path, text: str, workspace: Optional[Path] = None) -> None:
+    """Save an edited agent or skill file after hard validation."""
+    lint_markdown(path, text, workspace)
+    mode = path.stat().st_mode if path.is_file() else 0o644
+    _atomic_write(path, text, mode)
 
 
 def _discover_agent_names() -> list[str]:
@@ -1374,6 +1826,16 @@ def _build_stack_agents_config(
     api_set = set(spec["api_agents"]) if api_model_ref else set()
 
     all_names = list(_discover_agent_names())
+    if spec["id"] not in AGENT_STACKS:
+        # Never define a model for an agent whose .md file no longer exists.
+        missing = sorted(active_set - set(all_names))
+        if spec["default_agent"] in missing:
+            raise StackError(
+                f"Stack '{spec['label']}': default agent '{spec['default_agent']}' has no agent file."
+            )
+        if missing:
+            hs.notice(f"WARNING: Stack '{spec['label']}' skips missing agent(s): {', '.join(missing)}")
+        active_set -= set(missing)
     for stack_spec in AGENT_STACKS.values():
         for name in stack_spec["active_agents"]:
             if name not in all_names:
@@ -1551,7 +2013,7 @@ def _set_terminal_title(title: str) -> None:
             pass
 
 
-def _run_opencode(target_dir: Path, cfg_json: str, api_key: str) -> int:
+def _run_opencode(target_dir: Path, cfg_json: str, api_key: str, execution_mode: str, slots: int) -> int:
     opencode_bin = hs.find_opencode()
     if opencode_bin is None:
         hs.notice("ERROR: OpenCode binary not found. Run 'harness setup' to install it.", file=sys.stderr)
@@ -1559,7 +2021,6 @@ def _run_opencode(target_dir: Path, cfg_json: str, api_key: str) -> int:
 
     env = hs.augmented_env(extra_paths=[WORKSPACE / "bin"])
     env["CLOUD_CODER_API_KEY"] = api_key
-    env["OPENCODE_CONFIG_CONTENT"] = cfg_json
     env["OPENCODE_CLI_CONFIG_CONTENT"] = build_cli_config()
     _set_terminal_title(f"Harness — {target_dir.name}")
 
@@ -1568,16 +2029,32 @@ def _run_opencode(target_dir: Path, cfg_json: str, api_key: str) -> int:
     else:
         cmd = [str(opencode_bin), "--standalone"]
 
-    if target_dir.resolve() == WORKSPACE.resolve():
-        return subprocess.call(cmd, cwd=str(WORKSPACE), env=env)
+    label = EXECUTION_MODES[execution_mode]["label"]
+    detail = f"{slots} usable local slot{'s' if slots != 1 else ''}" if slots else "cloud only"
+    if execution_mode == "parallel" and slots == 1:
+        detail += ", running sequentially"
+    hs.field("Execution Mode", f"{label} ({detail})")
+    # Give Chief the actual dispatch limit, including hardware and server reuse limits.
+    limit = slots or (2 if execution_mode == "parallel" else 1)
+    config = json.loads(cfg_json)
+    with tempfile.TemporaryDirectory(prefix="harness-session.") as session:
+        instructions = Path(session) / "execution.md"
+        instructions.write_text(
+            f"Harness execution mode is {label}. The agent dispatch limit is {limit}.\n",
+            encoding="utf-8",
+        )
+        config.setdefault("instructions", []).append(str(instructions))
+        env["OPENCODE_CONFIG_CONTENT"] = json.dumps(config)
+        if target_dir.resolve() == WORKSPACE.resolve():
+            return subprocess.call(cmd, cwd=str(WORKSPACE), env=env)
 
-    rdir = prepare_runtime_config_dir(WORKSPACE)
-    env["OPENCODE_CONFIG_DIR"] = str(rdir)
-    env["OPENCODE_CONFIG"] = str(WORKSPACE / "opencode.jsonc")
-    try:
-        return subprocess.call(cmd, cwd=str(target_dir), env=env)
-    finally:
-        cleanup_runtime()
+        rdir = prepare_runtime_config_dir(WORKSPACE)
+        env["OPENCODE_CONFIG_DIR"] = str(rdir)
+        env["OPENCODE_CONFIG"] = str(WORKSPACE / "opencode.jsonc")
+        try:
+            return subprocess.call(cmd, cwd=str(target_dir), env=env)
+        finally:
+            cleanup_runtime()
 
 
 def ensure_ready_for_launch(allow_interactive: bool = True, require_local_model: bool = True) -> bool:
@@ -1905,10 +2382,12 @@ def _resolve_api_profile_for_launch(
     return None
 
 
-def launch_local(target_dir: Path, model: dict, stack_override: str = "") -> int:
+def launch_local(
+    target_dir: Path, model: dict, stack_override: str = "", exec_override: str = ""
+) -> int:
     cfg = load_env_vars()
     stack = get_agent_stack(cfg, stack_override)
-    spec = get_agent_stack_spec(stack)
+    execution = get_execution_mode(cfg, stack, "local", exec_override)
     models_dir = get_models_dir(cfg)
     hw_profile = ensure_hardware_profile(models_dir, force=False)
     compute_mode = get_compute_mode(cfg)
@@ -1919,10 +2398,10 @@ def launch_local(target_dir: Path, model: dict, stack_override: str = "") -> int
             "agent tools and delegation will not work.",
             file=sys.stderr,
         )
-    ctx_per_slot = ensure_local_server(
+    ctx_per_slot, slots = ensure_local_server(
         model,
         models_dir,
-        slots=int(spec["local_slots"]),
+        slots=requested_slots(stack, execution),
         hw_profile=hw_profile,
         compute_override=compute_mode,
     )
@@ -1936,7 +2415,7 @@ def launch_local(target_dir: Path, model: dict, stack_override: str = "") -> int
     hs.field("Project", f"{target_dir.name} ({target_dir})")
     hs.field("Stack", format_agent_stack(stack))
     print(f"Launching OpenCode in 100% LOCAL mode ({model['id']}, ctx {ctx_per_slot}/slot)...")
-    return _run_opencode(target_dir, cfg_json, api_key="")
+    return _run_opencode(target_dir, cfg_json, "", execution, slots)
 
 
 def launch_api(
@@ -1946,6 +2425,7 @@ def launch_api(
     api_profile: Optional[dict] = None,
     api_profile_query: str = "",
     stack_override: str = "",
+    exec_override: str = "",
 ) -> int:
     cfg = load_env_vars()
     stack = get_agent_stack(cfg, stack_override)
@@ -1957,8 +2437,10 @@ def launch_api(
             api_profile=api_profile,
             api_profile_query=api_profile_query,
             stack_override=stack,
+            exec_override=exec_override,
         )
 
+    execution = get_execution_mode(cfg, stack, "api", exec_override)
     profile = _resolve_api_profile_for_launch(api_profile=api_profile, api_profile_query=api_profile_query)
     if profile is None:
         return 1
@@ -1977,10 +2459,10 @@ def launch_api(
             "coordinator delegation and local agent tools will not work.",
             file=sys.stderr,
         )
-    ctx_per_slot = ensure_local_server(
+    ctx_per_slot, slots = ensure_local_server(
         local_model,
         models_dir,
-        slots=1,
+        slots=requested_slots(stack, execution),
         hw_profile=hw_profile,
         compute_override=compute_mode,
     )
@@ -2001,7 +2483,7 @@ def launch_api(
         f"Launching OpenCode in API mode ({api_roles}: {profile['name']} / {api_model}, "
         f"local team: {local_model['id']})..."
     )
-    return _run_opencode(target_dir, cfg_json, api_key=profile["api_key"])
+    return _run_opencode(target_dir, cfg_json, profile["api_key"], execution, slots)
 
 
 def launch_cloud_only(
@@ -2010,9 +2492,11 @@ def launch_cloud_only(
     api_profile: Optional[dict] = None,
     api_profile_query: str = "",
     stack_override: str = "",
+    exec_override: str = "",
 ) -> int:
     cfg = load_env_vars()
     stack = get_agent_stack(cfg, stack_override)
+    execution = get_execution_mode(cfg, stack, "cloud", exec_override)
     profile = _resolve_api_profile_for_launch(api_profile=api_profile, api_profile_query=api_profile_query)
     if profile is None:
         return 1
@@ -2032,7 +2516,7 @@ def launch_cloud_only(
         f"Launching OpenCode in FULL API mode (all active agents: {profile['name']} / {api_model}, "
         "no local server)..."
     )
-    return _run_opencode(target_dir, cfg_json, api_key=profile["api_key"])
+    return _run_opencode(target_dir, cfg_json, profile["api_key"], execution, 0)
 
 
 def _test_api_profile(profile: dict) -> None:
@@ -2202,6 +2686,19 @@ def _rerun_hardware_test() -> None:
     hw.print_hardware_report(profile, hs.LOCAL_MODELS, compute_override=get_compute_mode(cfg))
 
 
+def select_execution_mode_menu() -> None:
+    cfg = load_env_vars()
+    hs.section("Select Execution Mode")
+    hs.field("Current mode", execution_status(cfg))
+    for index, spec in enumerate(EXECUTION_MODES.values(), 1):
+        hs.option(index, f"{spec['label']} — {spec['short_desc']}")
+    hs.option(3, "Back")
+    choice = hs.read_prompt("Choose [1-3]: ").strip()
+    if choice in ("1", "2"):
+        cfg["EXECUTION_MODE"] = tuple(EXECUTION_MODES)[int(choice) - 1]
+        save_env_vars(cfg)
+
+
 def select_agent_stack_menu() -> str:
     """Interactive selector for the active Harness agent stack (persisted to settings)."""
     cfg = load_env_vars()
@@ -2209,21 +2706,24 @@ def select_agent_stack_menu() -> str:
     hs.section("Select Agent Stack")
     hs.field("Current stack", format_agent_stack(current))
     print()
-    for idx, sid in enumerate(AGENT_STACK_ORDER, start=1):
-        spec = AGENT_STACKS[sid]
+    stacks = get_all_stacks()
+    order = list(stacks)
+    for idx, sid in enumerate(order, start=1):
+        spec = stacks[sid]
         mark = " *" if sid == current else ""
-        hs.option(idx, f"{spec['label']:<10s} — {spec['short_desc']}{mark}")
-    hs.option(len(AGENT_STACK_ORDER) + 1, "Back")
-    choice = hs.read_prompt(f"Choose [1-{len(AGENT_STACK_ORDER) + 1}]: ").strip()
+        custom = "" if sid in AGENT_STACKS else " [custom]"
+        hs.option(idx, f"{spec['label']:<10s} — {spec['short_desc']}{custom}{mark}")
+    hs.option(len(order) + 1, "Back")
+    choice = hs.read_prompt(f"Choose [1-{len(order) + 1}]: ").strip()
     if choice.isdigit():
         n = int(choice)
-        if 1 <= n <= len(AGENT_STACK_ORDER):
-            chosen = AGENT_STACK_ORDER[n - 1]
+        if 1 <= n <= len(order):
+            chosen = order[n - 1]
             cfg["AGENT_STACK"] = chosen
             save_env_vars(cfg)
             print(f"Agent stack updated to: {format_agent_stack(chosen)}")
             return chosen
-        if n == len(AGENT_STACK_ORDER) + 1:
+        if n == len(order) + 1:
             return current
     hs.notice("WARNING: Invalid selection. No change made.")
     return current
@@ -2301,11 +2801,32 @@ def update_harness(workspace: Optional[Path] = None, auto_confirm: bool = False)
     except ValueError:
         behind, ahead = 0, 0
 
+    local_origin_dirty: list[str] = []
+    origin_path = Path(origin_url)
+    if origin_path.is_dir():
+        o_stat = _run_git(origin_path, "status", "--porcelain")
+        if o_stat.returncode == 0 and o_stat.stdout.strip():
+            local_origin_dirty = [ln for ln in o_stat.stdout.splitlines() if ln.strip()]
+
     if behind == 0:
         note = f" ({ahead} local commit(s) ahead of {upstream})" if ahead > 0 else ""
+        if local_origin_dirty:
+            msg = (
+                f"No new commits on {upstream} ({branch} @ {short_sha}){note}, "
+                f"but local origin ({origin_path}) has {len(local_origin_dirty)} uncommitted file(s). "
+                "Commit them in the dev repo first, then re-run Update Harness."
+            )
+            hs.notice(msg)
+            return (False, msg)
         msg = f"Harness is already up to date ({branch} @ {short_sha}){note}."
         print(msg)
         return (True, msg)
+
+    if local_origin_dirty:
+        hs.notice(
+            f"NOTE: Local origin ({origin_path}) also has {len(local_origin_dirty)} uncommitted file(s) "
+            "(those won't be included until committed in the dev repo)."
+        )
 
     print(f"\n{behind} new update(s) available from {upstream}:")
     log_res = _run_git(repo_dir, "log", "--oneline", "-n", "15", f"HEAD..{upstream}")
@@ -2595,6 +3116,7 @@ def settings_menu() -> None:
 
         hs.section("Harness Settings")
         hs.field("Agent Stack", stack_status)
+        hs.field("Execution Mode", execution_status(cfg))
         hs.field("API Agents", api_summary)
         hs.field("API Storage", f"{API_PROFILES_FILE} (private, never in repo)")
         hs.field("Local Model", local_status)
@@ -2605,7 +3127,7 @@ def settings_menu() -> None:
         hs.field("Models Dir", models_dir)
         hs.field("Config File", ENV_FILE)
         print("")
-        hs.option(1, "Change agent stack (Solo / Dual / Full Team)")
+        hs.option(1, "Change agent stack (Solo / Dual / Full Team / custom)")
         hs.option(2, "Manage saved API agents (add / edit / test / default / delete)")
         hs.option(3, "Quick add a new saved API agent (Base URL + Key + Model + test)")
         hs.option(4, "Change default local model")
@@ -2616,8 +3138,9 @@ def settings_menu() -> None:
         hs.option(9, "Wipe session traces (clear OpenCode conversation history)")
         hs.option(10, "Update Harness (check & pull latest updates)")
         hs.option(11, "Change interface (CLI / Frontend)")
-        hs.option(12, "Back")
-        choice = hs.read_prompt("Choose [1-12]: ").strip()
+        hs.option(12, "Change execution mode (Focused / Parallel)")
+        hs.option(13, "Back")
+        choice = hs.read_prompt("Choose [1-13]: ").strip()
         if choice == "1":
             select_agent_stack_menu()
         elif choice == "2":
@@ -2645,6 +3168,8 @@ def settings_menu() -> None:
         elif choice == "11":
             _change_interface()
         elif choice == "12":
+            select_execution_mode_menu()
+        elif choice == "13":
             return
         else:
             hs.notice("WARNING: Invalid option.")
@@ -2796,6 +3321,7 @@ def harness_menu(target_dir: Path, local_model: dict) -> tuple[str, int]:
         hs.section(f"Harness — {local_model['label']} ({local_model['id']})")
         hs.field("Project", f"{target_dir.name} ({target_dir})")
         hs.field("Stack", format_agent_stack(stack))
+        hs.field("Execution Mode", execution_status(cfg))
         if not hs.model_supports_tools(local_model, get_models_dir(cfg)):
             hs.notice(
                 f"WARNING: {local_model['label']} does not support OpenAI tool calling "
@@ -2803,11 +3329,13 @@ def harness_menu(target_dir: Path, local_model: dict) -> tuple[str, int]:
             )
         print("")
         if stack == "solo":
-            hs.option(1, f"Local harness (Solo on local/{local_model['id']}, 1 slot / max ctx, API disabled)")
+            hs.option(1, f"Local harness (Solo on local/{local_model['id']}, API disabled)")
         elif stack == "dual":
             hs.option(1, f"Local harness (Dual Chief + worker on local/{local_model['id']}, API disabled)")
-        else:
+        elif stack == "team":
             hs.option(1, f"Local harness (all Full Team agents on local/{local_model['id']}, API disabled)")
+        else:
+            hs.option(1, f"Local harness ({spec['label']} stack on local/{local_model['id']}, API disabled)")
 
         if profiles:
             api_role = "/".join(spec["api_agents"])
@@ -2815,7 +3343,7 @@ def harness_menu(target_dir: Path, local_model: dict) -> tuple[str, int]:
                 mark = " *" if p["id"] == active_id else ""
                 host = _format_endpoint_host(p["base_url"])
                 if not spec["supports_hybrid"]:
-                    hs.option(idx, f"API Solo: {p['model']} ({host}) [no local server]{mark}")
+                    hs.option(idx, f"API {spec['label']}: {p['model']} ({host}) [no local server]{mark}")
                 else:
                     hs.option(idx, f"API {api_role}: {p['model']} ({host}) + "
                         f"local/{local_model['id']} {spec['default_agent']}{mark}")
@@ -2824,7 +3352,7 @@ def harness_menu(target_dir: Path, local_model: dict) -> tuple[str, int]:
         else:
             add_api_opt = 2
             if not spec["supports_hybrid"]:
-                hs.option(2, "API Solo harness (all tools on your API) [not configured — setup now]")
+                hs.option(2, f"API {spec['label']} harness (all agents on your API) [not configured — setup now]")
             else:
                 api_role = "/".join(spec["api_agents"])
                 hs.option(2, f"API harness (custom API for {api_role} + local/{local_model['id']} team) "
@@ -2909,6 +3437,7 @@ def api_agent_menu(target_dir: Path, profile: dict) -> tuple[str, int]:
         hs.section(f"Harness — {profile['model']} ({_format_endpoint_host(profile['base_url'])})")
         hs.field("Project", f"{target_dir.name} ({target_dir})")
         hs.field("Stack", format_agent_stack(stack))
+        hs.field("Execution Mode", execution_status(cfg))
         hs.field("Endpoint", profile["base_url"])
         print("")
 
@@ -3260,6 +3789,7 @@ def model_menu(target_dir: Path) -> tuple[str, int]:
         hs.field("Project", f"{target_dir.name} ({target_dir})")
         hs.field("Compute mode", compute_mode)
         hs.field("Stack", format_agent_stack(stack))
+        hs.field("Execution Mode", execution_status(cfg))
         hs.section("Local models")
         print("  Speed ratings use your hardware profile.\n")
         wide = hs._width() >= 110
@@ -3471,6 +4001,7 @@ def main(argv: list[str]) -> int:
     cmd = ""
     cli_target_dir = ""
     cli_stack = ""
+    cli_exec = ""
     cli_local_model = ""
     cli_api_profile = ""
     cli_api_model = ""
@@ -3486,13 +4017,22 @@ def main(argv: list[str]) -> int:
             i += 2
         elif arg == "--stack":
             if i + 1 >= len(argv):
-                hs.notice("ERROR: --stack requires one of: solo, dual, team.", file=sys.stderr)
+                hs.notice(f"ERROR: --stack requires one of: {', '.join(get_all_stacks())}.", file=sys.stderr)
                 return 1
             raw_stack = argv[i + 1].strip().lower()
-            if raw_stack not in ("solo", "single", "dual", "pair", "team", "full", "full-team"):
-                hs.notice(f"ERROR: Unknown agent stack '{argv[i + 1]}'. Choose one of: solo, dual, team.", file=sys.stderr)
+            if raw_stack not in STACK_ALIASES and raw_stack not in get_all_stacks():
+                hs.notice(
+                    f"ERROR: Unknown agent stack '{argv[i + 1]}'. Choose one of: {', '.join(get_all_stacks())}.",
+                    file=sys.stderr,
+                )
                 return 1
             cli_stack = get_agent_stack(override=raw_stack)
+            i += 2
+        elif arg == "--exec-mode":
+            if i + 1 >= len(argv) or argv[i + 1].strip().lower() not in EXECUTION_MODES:
+                hs.notice("ERROR: --exec-mode requires focused or parallel.", file=sys.stderr)
+                return 1
+            cli_exec = argv[i + 1].strip().lower()
             i += 2
         elif arg == "--local-model":
             if i + 1 >= len(argv):
@@ -3613,12 +4153,15 @@ def main(argv: list[str]) -> int:
 
     if cmd == "":
         cfg = load_env_vars()
-        plain = not (cli_target_dir or cli_stack or cli_local_model or cli_api_profile or cli_api_model)
+        plain = not (cli_target_dir or cli_stack or cli_exec or cli_local_model or cli_api_profile or cli_api_model)
         if plain and get_interface(cfg) == "frontend" and sys.stdin.isatty():
             if run_frontend():
                 return 0
         if cli_stack:
             cfg["AGENT_STACK"] = cli_stack
+        if cli_exec:
+            cfg["EXECUTION_MODE"] = cli_exec
+        if cli_stack or cli_exec:
             save_env_vars(cfg)
         ensure_hardware_profile(get_models_dir(cfg), force=False)
         if not ensure_ready_for_launch(allow_interactive=True, require_local_model=not bool(get_saved_api_profiles())):
@@ -3654,6 +4197,7 @@ def main(argv: list[str]) -> int:
             override_api_model=cli_api_model,
             api_profile_query=cli_api_profile,
             stack_override=cli_stack,
+            exec_override=cli_exec,
         )
 
     # Validate explicit --local-model before triggering first-run setup wizard.
@@ -3670,6 +4214,7 @@ def main(argv: list[str]) -> int:
             override_api_model=cli_api_model,
             api_profile_query=cli_api_profile,
             stack_override=effective_stack,
+            exec_override=cli_exec,
         )
 
     if not ensure_ready_for_launch(allow_interactive=True):
@@ -3682,7 +4227,7 @@ def main(argv: list[str]) -> int:
     local_model = resolve_active_local_model(cli_local_model, cfg, allow_download_prompt=True)
 
     if cmd == "local":
-        return launch_local(target_dir, local_model, stack_override=cli_stack)
+        return launch_local(target_dir, local_model, stack_override=cli_stack, exec_override=cli_exec)
     if cmd == "api":
         return launch_api(
             target_dir,
@@ -3690,6 +4235,7 @@ def main(argv: list[str]) -> int:
             override_api_model=cli_api_model,
             api_profile_query=cli_api_profile,
             stack_override=cli_stack,
+            exec_override=cli_exec,
         )
     return 1
 
@@ -3700,6 +4246,9 @@ if __name__ == "__main__":
         exit_code = main(sys.argv[1:])
     except KeyboardInterrupt:
         exit_code = 130
+    except StackError as exc:
+        hs.notice(f"ERROR: {exc}", file=sys.stderr)
+        exit_code = 1
     finally:
         cleanup_runtime()
         cleanup_server()

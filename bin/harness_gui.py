@@ -24,18 +24,24 @@ from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
     QComboBox,
+    QDialog,
+    QDialogButtonBox,
     QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
+    QFrame,
     QGroupBox,
     QHBoxLayout,
     QHeaderView,
     QLabel,
     QLineEdit,
+    QListWidget,
+    QListWidgetItem,
     QMainWindow,
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
+    QScrollArea,
     QSpinBox,
     QSplitter,
     QStatusBar,
@@ -54,6 +60,10 @@ if str(SCRIPT_DIR) not in sys.path:
 import harness_cli as hc  # noqa: E402
 import harness_hw as hw  # noqa: E402
 import harness_setup as hs  # noqa: E402
+from harness_cli import format_rule as _format_rule  # noqa: E402
+from harness_cli import read_rules as _read_rules  # noqa: E402
+from harness_cli import split_agent as _split_agent  # noqa: E402
+from harness_cli import unquote_yaml as _unquote  # noqa: E402
 
 WORKSPACE = hc.WORKSPACE
 AGENTS_DIR = WORKSPACE / ".opencode" / "agents"
@@ -65,13 +75,13 @@ TOOL_CATEGORIES = [
     ("Web & MCP", ["websearch", "webfetch", "duckduckgo_*", "fetch_*"]),
 ]
 EDITABLE_TOOLS = [tool for _, tools in TOOL_CATEGORIES for tool in tools]
+UTILITY_AGENTS = ("Prompter", "Session Trace")  # available in stacks, rarely the lead
 ENV_GUARDED_TOOLS = {"read", "glob", "grep", "edit"}
 ENV_RULES = [
     ("*.env", "deny"),
     ("*.env.*", "deny"),
     ("*.env.example", "allow"),
 ]
-FRONTMATTER_RE = re.compile(r"^(---\r?\n)([\s\S]*?)(\r?\n---[ \t]*(?:\r?\n|$))")
 
 INDUSTRIAL_QSS = """
 QMainWindow, QWidget {
@@ -164,6 +174,14 @@ QPushButton#danger {
 QPushButton#danger:hover {
     background-color: #722b33;
 }
+QListWidget {
+    background-color: #111318;
+    border: 1px solid #2b303b;
+}
+QListWidget::item:selected {
+    background-color: #28467a;
+    color: #ffffff;
+}
 QTableWidget {
     background-color: #111318;
     alternate-background-color: #151820;
@@ -219,61 +237,6 @@ QLabel#infoBadge:hover {
 # ---------------------------------------------------------------------------
 
 
-def _unquote(raw: str) -> str:
-    s = raw.strip()
-    if len(s) >= 2 and s[0] == s[-1] and s[0] in ('"', "'"):
-        return s[1:-1]
-    return s
-
-
-def _split_agent(text: str) -> tuple[str, list[str], str, str, str]:
-    m = FRONTMATTER_RE.match(text)
-    if not m:
-        raise ValueError("Agent file has no YAML frontmatter")
-    open_delim, body_fm, close_delim = m.group(1), m.group(2), m.group(3)
-    eol = "\r\n" if open_delim.endswith("\r\n") else "\n"
-    return open_delim, body_fm.splitlines(), close_delim, text[m.end() :], eol
-
-
-def _read_rules(lines: list[str]) -> Optional[dict]:
-    start = next((i for i, l in enumerate(lines) if re.match(r"^permissions:\s*$", l)), -1)
-    if start < 0:
-        return None
-    end = start + 1
-    while end < len(lines) and not re.match(r"^[^\s#-]", lines[end]):
-        end += 1
-    lead: list[str] = []
-    rules: list[dict] = []
-    for line in lines[start + 1 : end]:
-        if re.match(r"^\s*-\s", line):
-            rules.append({"lines": [line]})
-        elif rules:
-            rules[-1]["lines"].append(line)
-        else:
-            lead.append(line)
-    for rule in rules:
-        for line in rule["lines"]:
-            fm = re.match(r"^\s*(?:-\s+)?(action|resource|effect):\s*(.+?)\s*$", line)
-            if fm:
-                rule[fm.group(1)] = _unquote(fm.group(2))
-    return {"start": start, "end": end, "lead": lead, "rules": rules}
-
-
-def _format_rule(action: str, resource: str, effect: str) -> dict:
-    q_action = action if re.match(r"^[a-z_-]+$", action) else f'"{action}"'
-    q_res = resource.replace("\\", "\\\\").replace('"', '\\"')
-    return {
-        "action": action,
-        "resource": resource,
-        "effect": effect,
-        "lines": [
-            f"  - action: {q_action}",
-            f'    resource: "{q_res}"',
-            f"    effect: {effect}",
-        ],
-    }
-
-
 def _allows(rules: list[dict], action: str) -> list[dict]:
     return [r for r in rules if r.get("action") == action and r.get("effect") == "allow"]
 
@@ -286,42 +249,61 @@ def load_skills() -> list[str]:
     )
 
 
+def _parse_agent(path: Path) -> dict:
+    text = path.read_text(encoding="utf-8")
+    _, lines, _, _, _ = _split_agent(text)
+
+    def _get(pattern: str) -> str:
+        for l in lines:
+            m = re.match(pattern, l)
+            if m:
+                return _unquote(m.group(1))
+        return ""
+
+    block = _read_rules(lines)
+    rules = block["rules"] if block else []
+    tools = [t for t in [*EDITABLE_TOOLS, "subagent"] if _allows(rules, t)]
+    scoped = [t for t in tools if not any(r.get("resource") == "*" for r in _allows(rules, t))]
+    temp_s = _get(r"^\s+temperature:\s*(.+)$")
+    tok_s = _get(r"^\s+max_tokens:\s*(.+)$")
+    return {
+        "id": path.stem,
+        "name": _get(r"^name:\s*(.+)$") or path.stem,
+        "description": _get(r"^description:\s*(.+)$"),
+        "mode": _get(r"^mode:\s*(.+)$") or "subagent",
+        "path": path,
+        "temperature": float(temp_s) if temp_s else 0.4,
+        "max_tokens": int(tok_s) if tok_s else 4096,
+        "tools": tools,
+        "scoped_tools": scoped,
+        "skills": [r.get("resource", "") for r in _allows(rules, "skill")],
+        "error": "",
+    }
+
+
 def load_agents() -> list[dict]:
     if not AGENTS_DIR.is_dir():
         return []
     result: list[dict] = []
     for path in sorted(AGENTS_DIR.glob("*.md")):
-        text = path.read_text(encoding="utf-8")
-        _, lines, _, _, _ = _split_agent(text)
-
-        def _get(pattern: str) -> str:
-            for l in lines:
-                m = re.match(pattern, l)
-                if m:
-                    return _unquote(m.group(1))
-            return ""
-
-        block = _read_rules(lines)
-        rules = block["rules"] if block else []
-        tools = [t for t in [*EDITABLE_TOOLS, "subagent"] if _allows(rules, t)]
-        scoped = [t for t in tools if not any(r.get("resource") == "*" for r in _allows(rules, t))]
-        temp_s = _get(r"^\s+temperature:\s*(.+)$")
-        tok_s = _get(r"^\s+max_tokens:\s*(.+)$")
-        agent_id = path.stem
-        result.append(
-            {
-                "id": agent_id,
-                "name": _get(r"^name:\s*(.+)$") or agent_id,
-                "description": _get(r"^description:\s*(.+)$"),
-                "mode": _get(r"^mode:\s*(.+)$") or "subagent",
-                "path": path,
-                "temperature": float(temp_s) if temp_s else 0.4,
-                "max_tokens": int(tok_s) if tok_s else 4096,
-                "tools": tools,
-                "scoped_tools": scoped,
-                "skills": [r.get("resource", "") for r in _allows(rules, "skill")],
-            }
-        )
+        try:
+            result.append(_parse_agent(path))
+        except (OSError, ValueError) as exc:
+            result.append(
+                {
+                    "id": path.stem,
+                    "name": path.stem,
+                    "description": f"Could not parse this file: {exc}",
+                    "mode": "invalid",
+                    "path": path,
+                    "temperature": 0.4,
+                    "max_tokens": 4096,
+                    "tools": [],
+                    "scoped_tools": [],
+                    "skills": [],
+                    "error": str(exc),
+                }
+            )
     return result
 
 
@@ -500,6 +482,330 @@ class _InfoBadge(QLabel):
 
 
 # ---------------------------------------------------------------------------
+# Creation and stack-management dialogs
+# ---------------------------------------------------------------------------
+
+
+class NewAgentDialog(QDialog):
+    def __init__(self, parent: QWidget) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("New Agent")
+        self.setMinimumWidth(460)
+        self.created_id = ""
+
+        form = QFormLayout(self)
+        self.agent_id = QLineEdit()
+        self.agent_id.setPlaceholderText("doc-checker")
+        self.agent_name = QLineEdit()
+        self.agent_name.setPlaceholderText("(defaults to the ID)")
+        self.mode = QComboBox()
+        self.mode.addItem("subagent (delegated by a primary agent)", "subagent")
+        self.mode.addItem("primary (can lead a stack)", "primary")
+        self.desc = QLineEdit()
+        self.skill = QLineEdit()
+        self.skill.setPlaceholderText("optional, e.g. doc-checking")
+        form.addRow("Agent ID:", self.agent_id)
+        form.addRow("Name:", self.agent_name)
+        form.addRow("Mode:", self.mode)
+        form.addRow("Description:", self.desc)
+        form.addRow("Starter Skill:", self.skill)
+        note = QLabel("Starts with all tools denied. Grant tools on the Settings tab, then add it to a custom stack.")
+        note.setWordWrap(True)
+        note.setStyleSheet("color: #8f99ab;")
+        form.addRow(note)
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        form.addRow(buttons)
+
+    def accept(self) -> None:
+        agent_id = self.agent_id.text().strip()
+        try:
+            hc.create_agent(
+                agent_id,
+                self.agent_name.text().strip() or agent_id,
+                self.mode.currentData(),
+                self.desc.text(),
+                self.skill.text(),
+            )
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, "Create Agent Failed", str(exc))
+            return
+        self.created_id = agent_id
+        super().accept()
+
+
+class NewSkillDialog(QDialog):
+    def __init__(self, parent: QWidget, agent: Optional[dict]) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Add Skill (.md)")
+        self.setMinimumWidth(460)
+        self.agent = agent
+        self.created_path: Optional[Path] = None
+
+        form = QFormLayout(self)
+        self.skill = QLineEdit()
+        self.skill.setPlaceholderText("release-notes")
+        self.desc = QLineEdit()
+        self.desc.setPlaceholderText("Use when ...")
+        form.addRow("Skill Name:", self.skill)
+        form.addRow("Description:", self.desc)
+        self.attach = QCheckBox(f"Attach to {agent['name']}" if agent else "Attach to selected agent")
+        usable = bool(agent and not agent["error"])
+        self.attach.setEnabled(usable)
+        self.attach.setChecked(usable)
+        form.addRow(self.attach)
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        form.addRow(buttons)
+
+    def accept(self) -> None:
+        name = self.skill.text().strip()
+        try:
+            path = hc.create_skill(name, self.desc.text())
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, "Create Skill Failed", str(exc))
+            return
+        if self.attach.isChecked() and self.agent:
+            try:
+                hc.attach_skill_to_agent(self.agent["path"], name)
+            except (OSError, ValueError) as exc:
+                QMessageBox.warning(self, "Attach Failed", f"Skill created but not attached: {exc}")
+        self.created_path = path
+        super().accept()
+
+
+class StackManagerDialog(QDialog):
+    """Create, edit, and delete custom agent stacks. Stock stacks are view-only."""
+
+    def __init__(self, parent: QWidget, agents: list[dict], select_id: str) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Agent Stacks")
+        self.resize(820, 560)
+        self.agents = [a for a in agents if not a["error"]]
+        self.current_id = ""
+        self.saved_id = ""
+        self._snapshot: dict = {}
+
+        root = QHBoxLayout(self)
+        self.stack_list = QListWidget()
+        self.stack_list.setFixedWidth(220)
+        self.stack_list.currentItemChanged.connect(self._on_stack_picked)
+        root.addWidget(self.stack_list)
+
+        right = QVBoxLayout()
+        root.addLayout(right, 1)
+        form = QFormLayout()
+        right.addLayout(form)
+        self.f_id = QLineEdit()
+        self.f_label = QLineEdit()
+        self.f_desc = QLineEdit()
+        self.f_desc.setPlaceholderText("(generated if left blank)")
+        form.addRow("Stack ID:", self.f_id)
+        form.addRow("Label:", self.f_label)
+        form.addRow("Short Description:", self.f_desc)
+
+        self.agent_grid = QTableWidget(0, 3)
+        self.agent_grid.setHorizontalHeaderLabels(["Agent (check to enable)", "Mode", "Cloud API in hybrid"])
+        self.agent_grid.verticalHeader().setVisible(False)
+        self.agent_grid.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.agent_grid.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
+        self.agent_grid.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeToContents)
+        self.agent_grid.itemChanged.connect(lambda _item: self._refresh_default_choices())
+        right.addWidget(self.agent_grid, 1)
+
+        opts = QFormLayout()
+        right.addLayout(opts)
+        self.f_default = QComboBox()
+        self.f_slots = QSpinBox()
+        self.f_slots.setRange(1, hc.MAX_LOCAL_SLOTS)
+        self.f_hybrid = QCheckBox("Supports hybrid mode (selected agents on cloud, the rest local)")
+        opts.addRow("Default (primary) Agent:", self.f_default)
+        opts.addRow("Local Slots:", self.f_slots)
+        opts.addRow(self.f_hybrid)
+
+        row = QHBoxLayout()
+        btn_new = QPushButton("New Stack")
+        btn_new.clicked.connect(self._new_stack)
+        self.btn_save = QPushButton("Save Stack")
+        self.btn_save.setObjectName("primary")
+        self.btn_save.clicked.connect(self._save_stack)
+        self.btn_delete = QPushButton("Delete")
+        self.btn_delete.setObjectName("danger")
+        self.btn_delete.clicked.connect(self._delete_stack)
+        btn_close = QPushButton("Close")
+        btn_close.clicked.connect(self.reject)
+        row.addWidget(btn_new)
+        row.addWidget(self.btn_save)
+        row.addWidget(self.btn_delete)
+        row.addStretch(1)
+        row.addWidget(btn_close)
+        right.addLayout(row)
+
+        self._fill_list(select_id)
+
+    def _fill_list(self, select_id: str) -> None:
+        self.stack_list.blockSignals(True)
+        self.stack_list.clear()
+        target = None
+        for sid, spec in hc.get_all_stacks().items():
+            item = QListWidgetItem(spec["label"] + ("  (stock, read-only)" if sid in hc.AGENT_STACKS else ""))
+            item.setData(Qt.UserRole, sid)
+            self.stack_list.addItem(item)
+            if sid == select_id:
+                target = item
+        self.stack_list.setCurrentItem(target or self.stack_list.item(0))
+        self.stack_list.blockSignals(False)
+        self._show_stack(self.stack_list.currentItem().data(Qt.UserRole))
+
+    def _show_stack(self, stack_id: str) -> None:
+        """Load a saved stack into the form; an empty id means a new blank stack."""
+        self.current_id = stack_id
+        spec = hc.get_all_stacks().get(stack_id) or {
+            "label": "",
+            "short_desc": "",
+            "default_agent": "",
+            "active_agents": ("Prompter", "Session Trace"),
+            "api_agents": (),
+            "local_slots": 1,
+            "supports_hybrid": False,
+        }
+        self.f_id.setText(stack_id)
+        self.f_id.setReadOnly(bool(stack_id))
+        self.f_label.setText(spec["label"])
+        self.f_desc.setText(spec["short_desc"])
+        self.f_slots.setValue(spec["local_slots"])
+        self.f_hybrid.setChecked(spec["supports_hybrid"])
+
+        editable = stack_id not in hc.AGENT_STACKS
+        check_flags = Qt.ItemIsEnabled | Qt.ItemIsUserCheckable if editable else Qt.ItemIsEnabled
+        modes = {a["name"]: a["mode"] for a in self.agents}
+        names = list(modes)
+        if stack_id:
+            names += [n for n in spec["active_agents"] if n not in modes]
+        self.agent_grid.blockSignals(True)
+        self.agent_grid.setRowCount(len(names))
+        for row, name in enumerate(names):
+            active = QTableWidgetItem(name)
+            active.setFlags(check_flags)
+            active.setCheckState(Qt.Checked if name in spec["active_agents"] else Qt.Unchecked)
+            cloud = QTableWidgetItem("")
+            cloud.setFlags(check_flags)
+            cloud.setCheckState(Qt.Checked if name in spec["api_agents"] else Qt.Unchecked)
+            self.agent_grid.setItem(row, 0, active)
+            self.agent_grid.setItem(row, 1, QTableWidgetItem(modes.get(name, "missing")))
+            self.agent_grid.setItem(row, 2, cloud)
+        self.agent_grid.blockSignals(False)
+        self._refresh_default_choices(spec["default_agent"])
+
+        for widget in (self.f_label, self.f_desc):
+            widget.setReadOnly(not editable)
+        for widget in (self.f_default, self.f_slots, self.f_hybrid, self.btn_save):
+            widget.setEnabled(editable)
+        self.btn_delete.setEnabled(editable and bool(stack_id))
+        self._snapshot = self._form_values()
+
+    def _checked(self, column: int) -> list[str]:
+        return [
+            self.agent_grid.item(row, 0).text()
+            for row in range(self.agent_grid.rowCount())
+            if self.agent_grid.item(row, column).checkState() == Qt.Checked
+        ]
+
+    def _refresh_default_choices(self, preferred: str = "") -> None:
+        if not preferred and self.f_default.currentText() not in UTILITY_AGENTS:
+            preferred = self.f_default.currentText()
+        primary = {a["name"] for a in self.agents if a["mode"] in ("primary", "all")}
+        self.f_default.clear()
+        choices = [n for n in self._checked(0) if n in primary]
+        self.f_default.addItems(sorted(choices, key=lambda n: n in UTILITY_AGENTS))
+        idx = self.f_default.findText(preferred)
+        if idx >= 0:
+            self.f_default.setCurrentIndex(idx)
+
+    def _form_values(self) -> dict:
+        active = self._checked(0)
+        return {
+            "id": self.f_id.text().strip(),
+            "label": self.f_label.text(),
+            "short_desc": self.f_desc.text(),
+            "default_agent": self.f_default.currentText(),
+            "active_agents": active,
+            "api_agents": [n for n in self._checked(2) if n in active],
+            "local_slots": self.f_slots.value(),
+            "supports_hybrid": self.f_hybrid.isChecked(),
+        }
+
+    def _may_discard(self) -> bool:
+        if self._form_values() == self._snapshot:
+            return True
+        return (
+            QMessageBox.question(self, "Unsaved Stack", "Discard unsaved stack changes?") == QMessageBox.Yes
+        )
+
+    def _on_stack_picked(self, item: Optional[QListWidgetItem], previous: Optional[QListWidgetItem]) -> None:
+        if item is None:
+            return
+        if not self._may_discard():
+            self.stack_list.blockSignals(True)
+            self.stack_list.setCurrentItem(previous)
+            self.stack_list.blockSignals(False)
+            return
+        self._show_stack(item.data(Qt.UserRole))
+
+    def _new_stack(self) -> None:
+        if not self._may_discard():
+            return
+        self.stack_list.blockSignals(True)
+        self.stack_list.setCurrentRow(-1)
+        self.stack_list.blockSignals(False)
+        self._show_stack("")
+
+    def _save_stack(self) -> None:
+        values = self._form_values()
+        try:
+            if not self.current_id and values["id"] in hc.get_all_stacks():
+                raise ValueError(f"A stack with ID '{values['id']}' already exists.")
+            if not values["default_agent"]:
+                raise ValueError("Enable a primary agent and select it as the default.")
+            known = {a["name"] for a in self.agents}
+            missing = [n for n in values["active_agents"] if n not in known]
+            if missing:
+                raise ValueError("Uncheck missing agent(s): " + ", ".join(missing))
+            spec = hc.save_custom_stack(values)
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, "Save Stack Failed", str(exc))
+            return
+        self.saved_id = spec["id"]
+        self._fill_list(spec["id"])
+
+    def _delete_stack(self) -> None:
+        stack_id = self.current_id
+        if not stack_id or stack_id in hc.AGENT_STACKS:
+            return
+        if QMessageBox.question(self, "Delete Stack", f"Delete custom stack '{stack_id}'?") != QMessageBox.Yes:
+            return
+        was_default = hc.load_env_vars().get("AGENT_STACK") == stack_id
+        try:
+            hc.delete_custom_stack(stack_id)
+            if was_default:
+                cfg = hc.load_env_vars()
+                cfg["AGENT_STACK"] = "team"
+                hc.save_env_vars(cfg)
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, "Delete Failed", str(exc))
+            return
+        if self.saved_id == stack_id:
+            self.saved_id = ""
+        self._fill_list("team")
+
+    def reject(self) -> None:
+        if self._may_discard():
+            super().reject()
+
+
+# ---------------------------------------------------------------------------
 # Main Window
 # ---------------------------------------------------------------------------
 
@@ -520,6 +826,10 @@ class HarnessMainWindow(QMainWindow):
         self.skills: list[str] = []
         self.active_proc: Optional[QProcess] = None
         self.switch_to_cli_requested = False
+        self.shown_agent_id = ""
+        self.md_path: Optional[Path] = None
+        self.md_loaded = ""  # editor baseline (LF line endings)
+        self.md_crlf = False
 
         self.tabs = QTabWidget()
         self.setCentralWidget(self.tabs)
@@ -555,13 +865,22 @@ class HarnessMainWindow(QMainWindow):
         form.addRow("Project Directory:", proj_row)
 
         self.launch_stack = QComboBox()
-        for sid in ("team", "dual", "solo"):
-            spec = hc.AGENT_STACKS[sid]
-            self.launch_stack.addItem(f"{spec['label']} — {spec['short_desc']}", sid)
         self.launch_stack.currentIndexChanged.connect(self._on_launch_stack_changed)
-        form.addRow("Agent Stack:", self.launch_stack)
+        stack_row = QHBoxLayout()
+        btn_stacks = QPushButton("Manage Stacks...")
+        btn_stacks.clicked.connect(self._manage_stacks)
+        stack_row.addWidget(self.launch_stack, 1)
+        stack_row.addWidget(btn_stacks)
+        form.addRow("Agent Stack:", stack_row)
+
+        self.launch_execution = QComboBox()
+        for key, spec in hc.EXECUTION_MODES.items():
+            self.launch_execution.addItem(f"{spec['label']} — {spec['short_desc']}", key)
+        self.launch_execution.activated.connect(self._save_execution_mode)
+        form.addRow("Execution Mode:", self.launch_execution)
 
         self.launch_stack_info = QLabel("")
+        self.launch_stack_info.setWordWrap(True)
         self.launch_stack_info.setStyleSheet("color: #8f99ab;")
         form.addRow("Active Roles:", self.launch_stack_info)
 
@@ -569,7 +888,7 @@ class HarnessMainWindow(QMainWindow):
         self.launch_mode.addItem("Local (100% local llama.cpp)", "local")
         self.launch_mode.addItem("Hybrid API (API worker/dev + local team)", "api")
         self.launch_mode.addItem("Cloud API (all agents on saved API profile)", "cloud")
-        self.launch_mode.currentIndexChanged.connect(self._update_launch_preview)
+        self.launch_mode.currentIndexChanged.connect(self._on_launch_stack_changed)
         form.addRow("Run Mode:", self.launch_mode)
 
         self.launch_local_model = QComboBox()
@@ -616,19 +935,55 @@ class HarnessMainWindow(QMainWindow):
 
     def _on_launch_stack_changed(self) -> None:
         sid = self.launch_stack.currentData() or "team"
-        spec = hc.AGENT_STACKS[sid]
+        spec = hc.get_agent_stack_spec(sid)
         roles = ", ".join(spec["active_agents"])
-        slots = spec["local_slots"]
-        self.launch_stack_info.setText(f"{roles}  ({slots} local slot{'s' if slots != 1 else ''})")
+        run_mode = self.launch_mode.currentData()
+        execution = hc.get_execution_mode(self.cfg, sid, run_mode)
+        self.launch_execution.setCurrentIndex(self.launch_execution.findData(execution))
+        cloud = run_mode == "cloud" or (run_mode == "api" and not spec["supports_hybrid"])
+        slots = 0 if cloud else hc.requested_slots(sid, execution)
+        label = hc.EXECUTION_MODES[execution]["label"]
+        detail = f"{slots} local slot{'s' if slots != 1 else ''}"
+        if slots > 1:
+            detail += " requested, subject to memory"
+        self.launch_stack_info.setText(f"{roles}  ({label}, {detail})")
         self._update_launch_preview()
 
+    def _populate_stack_combos(self, launch_id: str, default_id: str) -> None:
+        stacks = hc.get_all_stacks()
+        order = ["team", "dual", "solo", *(s for s in stacks if s not in hc.AGENT_STACKS)]
+        for combo, selected in ((self.launch_stack, launch_id), (self.set_stack, default_id)):
+            combo.blockSignals(True)
+            combo.clear()
+            for sid in order:
+                spec = stacks[sid]
+                text = spec["label"]
+                if combo is self.launch_stack:
+                    text = f"{spec['label']} — {spec['short_desc']}"
+                combo.addItem(text, sid)
+            combo.setCurrentIndex(max(0, combo.findData(selected)))
+            combo.blockSignals(False)
+        self._on_launch_stack_changed()
+
+    def _manage_stacks(self) -> None:
+        launch_id = self.launch_stack.currentData() or "team"
+        pending_default = self.set_stack.currentData() or "team"
+        dlg = StackManagerDialog(self, load_agents(), launch_id)
+        dlg.exec()
+        self._populate_stack_combos(dlg.saved_id or launch_id, pending_default)
+
+    def _save_execution_mode(self) -> None:
+        self.cfg = hc.load_env_vars()
+        self.cfg["EXECUTION_MODE"] = self.launch_execution.currentData()
+        hc.save_env_vars(self.cfg)
+        self._on_launch_stack_changed()
     def _build_launch_args(self) -> list[str]:
         args: list[str] = []
         proj = self.launch_project.currentData() or self.launch_project.currentText().strip()
         if proj:
             args.extend(["--dir", str(proj)])
         sid = self.launch_stack.currentData() or "team"
-        args.extend(["--stack", sid])
+        args.extend(["--stack", sid, "--exec-mode", self.launch_execution.currentData()])
         mode = self.launch_mode.currentData() or "local"
         model_id = self.launch_local_model.currentData() or ""
         if mode != "cloud" and model_id:
@@ -673,9 +1028,24 @@ class HarnessMainWindow(QMainWindow):
         self.agent_table.setEditTriggers(QTableWidget.NoEditTriggers)
         self.agent_table.setAlternatingRowColors(True)
         self.agent_table.verticalHeader().setVisible(False)
-        self.agent_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
+        for col in range(4):
+            self.agent_table.horizontalHeader().setSectionResizeMode(col, QHeaderView.ResizeToContents)
+        self.agent_table.horizontalHeader().setSectionResizeMode(4, QHeaderView.Stretch)
         self.agent_table.itemSelectionChanged.connect(self._on_agent_selected)
-        splitter.addWidget(self.agent_table)
+        left_wrap = QWidget()
+        left_layout = QVBoxLayout(left_wrap)
+        left_layout.setContentsMargins(0, 0, 0, 0)
+        left_layout.addWidget(self.agent_table)
+        create_row = QHBoxLayout()
+        btn_new_agent = QPushButton("+ New Agent")
+        btn_new_agent.clicked.connect(self._new_agent)
+        btn_new_skill = QPushButton("+ Add Skill (.md)")
+        btn_new_skill.clicked.connect(self._new_skill)
+        create_row.addWidget(btn_new_agent)
+        create_row.addWidget(btn_new_skill)
+        create_row.addStretch(1)
+        left_layout.addLayout(create_row)
+        splitter.addWidget(left_wrap)
 
         editor_wrap = QWidget()
         ed_layout = QVBoxLayout(editor_wrap)
@@ -778,7 +1148,18 @@ class HarnessMainWindow(QMainWindow):
         ed_layout.addLayout(ag_btns)
         ed_layout.addStretch(1)
 
-        splitter.addWidget(editor_wrap)
+        settings_scroll = QScrollArea()
+        settings_scroll.setWidgetResizable(True)
+        settings_scroll.setFrameShape(QFrame.NoFrame)
+        settings_scroll.setWidget(editor_wrap)
+        # Scroll vertically only; never squeeze the controls narrower than they need.
+        settings_scroll.setMinimumWidth(
+            editor_wrap.minimumSizeHint().width() + settings_scroll.verticalScrollBar().sizeHint().width()
+        )
+        self.agent_tabs = QTabWidget()
+        self.agent_tabs.addTab(settings_scroll, "Settings")
+        self.agent_tabs.addTab(self._build_markdown_panel(), "Markdown Files")
+        splitter.addWidget(self.agent_tabs)
         splitter.setSizes([420, 560])
         layout.addWidget(splitter)
         return root
@@ -812,12 +1193,219 @@ class HarnessMainWindow(QMainWindow):
         ag = self._current_agent()
         if ag is None:
             return
+        if ag["id"] != self.shown_agent_id and not self._confirm_discard_md():
+            self._select_agent_row(self.shown_agent_id)
+            return
+        self.shown_agent_id = ag["id"]
+        self.btn_save_agent.setEnabled(not ag["error"])
         self.ag_title.setText(f"{ag['name']}  ({ag['path'].name} · {ag['mode']})")
         self.ag_desc.setText(ag["description"])
         self.ag_temp.setValue(ag["temperature"])
         self.ag_tokens.setValue(ag["max_tokens"])
         self._apply_agent_tools(ag)
         self._apply_agent_skills(ag)
+        self._refresh_md_list(ag)
+
+    def _select_agent_row(self, agent_id: str) -> None:
+        row = next((i for i, a in enumerate(self.agents) if a["id"] == agent_id), 0)
+        self.agent_table.blockSignals(True)
+        self.agent_table.selectRow(row)
+        self.agent_table.blockSignals(False)
+
+    def _settings_dirty(self) -> bool:
+        ag = self._current_agent()
+        if ag is None or ag["error"] or ag["id"] != self.shown_agent_id:
+            return False
+        return (
+            abs(self.ag_temp.value() - ag["temperature"]) > 0.005
+            or self.ag_tokens.value() != ag["max_tokens"]
+            or any(cb.isChecked() != (t in ag["tools"]) for t, cb in self.tool_checks.items())
+            or any(cb.isChecked() != (s in ag["skills"]) for s, cb in self.skill_checks.items())
+        )
+
+    def _confirm_discard_settings(self) -> bool:
+        if not self._settings_dirty():
+            return True
+        reply = QMessageBox.question(
+            self, "Unsaved Agent Settings", "This reloads the agent and discards unsaved settings. Continue?"
+        )
+        return reply == QMessageBox.Yes
+
+    # ----- Agents tab: markdown files -----
+
+    def _build_markdown_panel(self) -> QWidget:
+        panel = QWidget()
+        layout = QVBoxLayout(panel)
+        self.md_list = QListWidget()
+        self.md_list.setMaximumHeight(110)
+        self.md_list.currentItemChanged.connect(self._on_md_picked)
+        layout.addWidget(self.md_list)
+        self.md_status = QLabel("")
+        self.md_status.setStyleSheet("color: #8f99ab; font-size: 11px;")
+        layout.addWidget(self.md_status)
+        self.md_editor = QPlainTextEdit()
+        self.md_editor.setLineWrapMode(QPlainTextEdit.NoWrap)
+        self.md_editor.setStyleSheet("font-family: monospace; font-size: 12px;")
+        self.md_editor.textChanged.connect(self._update_md_buttons)
+        layout.addWidget(self.md_editor, 1)
+        row = QHBoxLayout()
+        self.btn_md_save = QPushButton("Save")
+        self.btn_md_save.setObjectName("primary")
+        self.btn_md_save.clicked.connect(self._save_md)
+        self.btn_md_revert = QPushButton("Revert")
+        self.btn_md_revert.clicked.connect(self._revert_md)
+        row.addWidget(self.btn_md_save)
+        row.addWidget(self.btn_md_revert)
+        row.addStretch(1)
+        layout.addLayout(row)
+        return panel
+
+    def _md_dirty(self) -> bool:
+        return self.md_path is not None and self.md_editor.toPlainText() != self.md_loaded
+
+    def _update_md_buttons(self) -> None:
+        dirty = self._md_dirty()
+        self.btn_md_save.setEnabled(dirty)
+        self.btn_md_revert.setEnabled(self.md_path is not None)
+        if self.md_path is None:
+            self.md_status.setText("No file loaded.")
+        else:
+            rel = self.md_path.relative_to(WORKSPACE).as_posix()
+            self.md_status.setText(rel + ("  • unsaved changes" if dirty else ""))
+
+    def _confirm_discard_md(self) -> bool:
+        if not self._md_dirty():
+            return True
+        reply = QMessageBox.question(self, "Unsaved Markdown", f"Discard unsaved changes to {self.md_path.name}?")
+        if reply != QMessageBox.Yes:
+            return False
+        self.md_editor.setPlainText(self.md_loaded)
+        return True
+
+    def _load_md(self, path: Optional[Path]) -> None:
+        text = ""
+        self.md_path = None
+        if path is not None:
+            try:
+                text = path.read_bytes().decode("utf-8")
+                self.md_path = path
+            except (OSError, UnicodeDecodeError) as exc:
+                self.status.showMessage(f"Could not read {path.name}: {exc}", 5000)
+        self.md_crlf = "\r\n" in text
+        self.md_editor.setPlainText(text.replace("\r\n", "\n"))
+        self.md_loaded = self.md_editor.toPlainText()
+        self.md_editor.setReadOnly(self.md_path is None)
+        self._update_md_buttons()
+
+    def _refresh_md_list(self, ag: dict) -> None:
+        """List the agent file plus its linked skills, keeping any unsaved editor buffer."""
+        entries: list[tuple[str, Optional[Path]]] = [(f"Agent: {ag['path'].name}", ag["path"])]
+        for skill in ag["skills"]:
+            path = hc.skill_file_path(skill)
+            if hc.SLUG_RE.match(skill) and path.is_file():
+                entries.append((f"Skill: {skill}/SKILL.md", path))
+            else:
+                entries.append((f"Skill: {skill}  (no SKILL.md)", None))
+
+        paths = [p for _, p in entries]
+        dirty = self._md_dirty()
+        keep = self.md_path if self.md_path in paths or dirty else ag["path"]
+        self.md_list.blockSignals(True)
+        self.md_list.clear()
+        for label, path in entries:
+            item = QListWidgetItem(label)
+            item.setData(Qt.UserRole, str(path) if path else "")
+            if path is None:
+                item.setFlags(Qt.NoItemFlags)
+            self.md_list.addItem(item)
+            if path == keep:
+                self.md_list.setCurrentItem(item)
+        self.md_list.blockSignals(False)
+        if not dirty:
+            self._load_md(keep)
+
+    def _on_md_picked(self, item: Optional[QListWidgetItem], previous: Optional[QListWidgetItem]) -> None:
+        if item is None or not item.data(Qt.UserRole):
+            return
+        path = Path(item.data(Qt.UserRole))
+        if path == self.md_path:
+            return
+        if not self._confirm_discard_md():
+            self.md_list.blockSignals(True)
+            self.md_list.setCurrentItem(previous)
+            self.md_list.blockSignals(False)
+            return
+        self._load_md(path)
+
+    def _revert_md(self) -> None:
+        self._load_md(self.md_path)
+        self.status.showMessage("Reloaded from disk.", 3000)
+
+    def _save_md(self) -> None:
+        path = self.md_path
+        if path is None:
+            return
+        text = self.md_editor.toPlainText()
+        if self.md_crlf:
+            text = text.replace("\n", "\r\n")
+        try:
+            warnings = hc.lint_markdown(path, text)
+            on_disk = path.read_bytes().decode("utf-8").replace("\r\n", "\n") if path.is_file() else ""
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, "Save Failed", str(exc))
+            return
+        if on_disk != self.md_loaded:
+            warnings.append("The file changed on disk since it was opened; saving overwrites it.")
+        if warnings:
+            message = "\n".join(f"• {w}" for w in warnings) + "\n\nSave anyway?"
+            if QMessageBox.question(self, "Check Before Saving", message) != QMessageBox.Yes:
+                return
+        if not self._confirm_discard_settings():
+            return
+        try:
+            hc.write_markdown(path, text)
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, "Save Failed", str(exc))
+            return
+        self.md_loaded = self.md_editor.toPlainText()
+        self._reload_agents(select_id=self.shown_agent_id)
+        self.status.showMessage(f"Saved {path.name}", 3500)
+
+    def _md_blocks_agent_write(self, ag: dict) -> bool:
+        """True (with a notice) if an unsaved editor buffer would go stale by rewriting the agent file."""
+        if not (self._md_dirty() and self.md_path == ag["path"]):
+            return False
+        QMessageBox.information(
+            self, "Unsaved Markdown", f"Save or revert your edits to {ag['path'].name} first."
+        )
+        return True
+
+    # ----- Agents tab: creation -----
+
+    def _new_agent(self) -> None:
+        if not (self._confirm_discard_md() and self._confirm_discard_settings()):
+            return
+        dlg = NewAgentDialog(self)
+        if dlg.exec() == QDialog.Accepted:
+            self._reload_agents(select_id=dlg.created_id)
+            self.status.showMessage(f"Created agent {dlg.created_id}.md", 4000)
+
+    def _new_skill(self) -> None:
+        if not (self._confirm_discard_md() and self._confirm_discard_settings()):
+            return
+        dlg = NewSkillDialog(self, self._current_agent())
+        if dlg.exec() != QDialog.Accepted:
+            return
+        self._reload_agents(select_id=self.shown_agent_id)
+        # Open the new file; unattached skills are not in the agent's list but are still editable.
+        self.md_list.setCurrentRow(-1)
+        self._load_md(dlg.created_path)
+        for row in range(self.md_list.count()):
+            if self.md_list.item(row).data(Qt.UserRole) == str(dlg.created_path):
+                self.md_list.blockSignals(True)
+                self.md_list.setCurrentRow(row)
+                self.md_list.blockSignals(False)
+        self.agent_tabs.setCurrentIndex(1)
 
     def _revert_agent_tools(self) -> None:
         ag = self._current_agent()
@@ -842,7 +1430,7 @@ class HarnessMainWindow(QMainWindow):
 
     def _save_selected_agent(self) -> None:
         ag = self._current_agent()
-        if ag is None:
+        if ag is None or ag["error"] or self._md_blocks_agent_write(ag):
             return
         tools = [t for t, cb in self.tool_checks.items() if cb.isChecked()]
         skills = [s for s, cb in self.skill_checks.items() if cb.isChecked()]
@@ -1024,7 +1612,16 @@ class HarnessMainWindow(QMainWindow):
         self.reload_all()
         self.status.showMessage("Settings saved to ~/.config/opencode/cloud-coder.env", 4000)
 
+    def closeEvent(self, event) -> None:
+        if self._confirm_discard_md():
+            super().closeEvent(event)
+        else:
+            self.switch_to_cli_requested = False
+            event.ignore()
+
     def _switch_to_cli(self) -> None:
+        if not self._confirm_discard_md():
+            return
         cfg = hc.load_env_vars()
         cfg["INTERFACE"] = "cli"
         hc.save_env_vars(cfg)
@@ -1054,6 +1651,7 @@ class HarnessMainWindow(QMainWindow):
     # ----- Data reload -----
 
     def _reload_agents(self, select_id: Optional[str] = None) -> None:
+        select_id = select_id or self.shown_agent_id
         self.skills = load_skills()
         self.agents = load_agents()
 
@@ -1068,18 +1666,21 @@ class HarnessMainWindow(QMainWindow):
             self.skill_checks[skill] = cb
             self.skills_layout.addWidget(cb)
 
+        self.agent_table.blockSignals(True)
         self.agent_table.setRowCount(len(self.agents))
-        target_row = 0
         for row, ag in enumerate(self.agents):
-            if select_id and ag["id"] == select_id:
-                target_row = row
             self.agent_table.setItem(row, 0, QTableWidgetItem(ag["name"]))
             self.agent_table.setItem(row, 1, QTableWidgetItem(ag["mode"]))
             self.agent_table.setItem(row, 2, QTableWidgetItem(f"{ag['temperature']:.2f}"))
             self.agent_table.setItem(row, 3, QTableWidgetItem(str(ag["max_tokens"])))
             self.agent_table.setItem(row, 4, QTableWidgetItem(", ".join(ag["skills"])))
+        self.agent_table.clearSelection()
+        self.agent_table.blockSignals(False)
         if self.agents:
-            self.agent_table.selectRow(target_row)
+            self._select_agent_row(select_id or "")
+            # Keep any unsaved editor buffer when the selection did not actually move.
+            self.shown_agent_id = self._current_agent()["id"]
+            self._on_agent_selected()
 
     def reload_all(self) -> None:
         self.cfg = hc.load_env_vars()
@@ -1096,11 +1697,7 @@ class HarnessMainWindow(QMainWindow):
 
         # Stack
         active_stack = hc.get_agent_stack(self.cfg)
-        for combo in (self.launch_stack, self.set_stack):
-            idx = combo.findData(active_stack)
-            if idx >= 0:
-                combo.setCurrentIndex(idx)
-        self._on_launch_stack_changed()
+        self._populate_stack_combos(active_stack, active_stack)
 
         # Models dropdowns + table
         saved_model = self.cfg.get("LOCAL_MODEL_ID", "")

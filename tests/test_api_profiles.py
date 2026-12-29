@@ -308,6 +308,32 @@ class TestSavedApiProfiles(unittest.TestCase):
         self.assertEqual(solo_cloud["agents"]["Solo"], {"model": "cloud/claude-sonnet-4"})
         self.assertEqual(solo_cloud["agents"]["Chief"], {"disabled": True})
 
+    def test_execution_mode_persistence_and_defaults(self) -> None:
+        cfg = cli.load_env_vars()
+        self.assertEqual(cli.get_execution_mode(cfg, "solo"), "focused")
+        self.assertEqual(cli.get_execution_mode(cfg, "team"), "parallel")
+        self.assertEqual(cli.get_execution_mode(cfg, "team", "api"), "focused")
+        for mode in ("focused", "parallel"):
+            cfg["EXECUTION_MODE"] = mode
+            cli.save_env_vars(cfg)
+            saved = cli.load_env_vars()
+            self.assertEqual(saved["EXECUTION_MODE"], mode)
+            self.assertEqual(cli.get_execution_mode(saved, "dual", "api"), mode)
+        self.assertEqual(cli.get_execution_mode(saved, "team", override="focused"), "focused")
+
+    def test_execution_mode_slots_and_context(self) -> None:
+        model = {"single_ctx": 65536, "parallel_ctx": 32768}
+        hw = {"rec_slots": 2, "rec_single_ctx": 49152, "rec_parallel_ctx": 24576}
+        for stack in ("solo", "dual", "team"):
+            focused = cli.requested_slots(stack, "focused")
+            parallel = cli.requested_slots(stack, "parallel")
+            self.assertEqual(cli.resolve_server_slots(model, focused, None), (1, 65536))
+            self.assertEqual(cli.resolve_server_slots(model, parallel, None), (2, 32768))
+            self.assertEqual(cli.resolve_server_slots(model, focused, hw), (1, 49152))
+            self.assertEqual(cli.resolve_server_slots(model, parallel, hw), (2, 24576))
+            limited = dict(hw, rec_slots=1)
+            self.assertEqual(cli.resolve_server_slots(model, parallel, limited), (1, 49152))
+
     def test_agent_stack_env_persistence_and_markdown_files(self) -> None:
         cfg = cli.load_env_vars()
         self.assertEqual(cfg["AGENT_STACK"], "team")
@@ -512,6 +538,243 @@ class TestSavedApiProfiles(unittest.TestCase):
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM event").fetchone()[0], 0)
         finally:
             conn.close()
+
+    def test_custom_models_sorted_into_tier_and_installer_avoids_truncation(self) -> None:
+        import io
+        import shutil
+        from unittest import mock
+        import harness_setup as hs
+
+        custom_file = self.tmp / "custom-models-tier4.json"
+        custom_label = "Custom-Long-Mid-12B-Instruct Q4_K_M"
+        custom_role = "Custom mid-tier coding & planning model"
+        custom_file.write_text(
+            json.dumps(
+                {
+                    "models": [
+                        {
+                            "id": "custom-mid-tier4",
+                            "label": custom_label,
+                            "rel_path": "custom/mid.gguf",
+                            "params_b": 12.0,
+                            "tier": "4-Mid",
+                            "role": custom_role,
+                            "hf_repo": "example/custom-mid-12b",
+                            "hf_file": "mid.gguf",
+                            "size_gib": 7.4,
+                        }
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        try:
+            hs.reload_local_models(custom_file)
+            order = list(hs.TIER_LABELS.keys())
+            tiers = [m["tier"] for m in hs.LOCAL_MODELS]
+            self.assertEqual(tiers, sorted(tiers, key=order.index))
+
+            for cols in (80, 110, 150):
+                buf = io.StringIO()
+                with mock.patch.object(
+                    shutil, "get_terminal_size", return_value=os.terminal_size((cols, 40))
+                ), mock.patch("builtins.input", return_value="s"), mock.patch("sys.stdout", buf):
+                    hs.run_model_installer_menu(self.tmp, hw_profile=None)
+                rendered = buf.getvalue()
+                # Tier 4 header must appear exactly once, never duplicated below Tier 5
+                self.assertEqual(rendered.count("Tier 4  Mid"), 1)
+                self.assertLess(rendered.index("Tier 4  Mid"), rendered.index("Tier 5  Large"))
+                # Full model name and full role text must appear without truncation
+                self.assertIn(custom_label, rendered)
+                self.assertIn("DeepSeek-R1-0528-Qwen3-8B", rendered)
+                # Normalize line-wraps when checking role text
+                flat = " ".join(rendered.split())
+                self.assertIn(custom_role, flat)
+        finally:
+            hs.reload_local_models()
+
+
+class TestCustomStacksAndAgentFiles(unittest.TestCase):
+    MODEL = {
+        "id": "qwen3.5-9b",
+        "label": "Qwen3.5-9B Q4",
+        "single_ctx": 131072,
+        "parallel_ctx": 65536,
+        "tools": True,
+    }
+
+    def setUp(self) -> None:
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmpdir.name)
+        self.stacks_file = self.tmp / "custom-stacks.json"
+        self.workspace = self.tmp / "workspace"
+        self.patches = [
+            mock.patch.object(cli, "ENV_FILE", self.tmp / "cloud-coder.env"),
+            mock.patch.object(cli, "CUSTOM_STACKS_FILE", self.stacks_file),
+            mock.patch.object(cli, "WORKSPACE", self.workspace),
+        ]
+        for p in self.patches:
+            p.start()
+        cli.create_agent("lead", "Lead", "primary", "Coordinates: the work", workspace=self.workspace)
+        cli.create_agent("helper", "helper", "subagent", "Helps", workspace=self.workspace)
+
+    def tearDown(self) -> None:
+        for p in reversed(self.patches):
+            p.stop()
+        self._tmpdir.cleanup()
+
+    def _stack(self, **overrides) -> dict:
+        stack = {
+            "id": "mine",
+            "label": "Mine",
+            "short_desc": "",
+            "default_agent": "Lead",
+            "active_agents": ["Lead", "helper"],
+            "api_agents": ["helper"],
+            "local_slots": 3,
+            "supports_hybrid": True,
+        }
+        stack.update(overrides)
+        return stack
+
+    def test_custom_stack_persists_resolves_and_deletes(self) -> None:
+        explicit = self.tmp / "other.json"
+        cli.save_custom_stack(self._stack(), path=explicit)
+        self.assertEqual([s["id"] for s in cli.load_custom_stacks(explicit)], ["mine"])
+        self.assertFalse(self.stacks_file.exists())
+
+        cli.save_custom_stack(self._stack())
+        cli.save_custom_stack(self._stack(label="Renamed"))
+        self.assertEqual(len(cli.load_custom_stacks()), 1)
+        self.assertEqual(list(cli.get_all_stacks()), ["solo", "dual", "team", "mine"])
+        self.assertEqual(cli.get_agent_stack(override="MINE"), "mine")
+        self.assertEqual(cli.get_agent_stack_spec("mine")["label"], "Renamed")
+
+        cfg = cli.load_env_vars()
+        cfg["AGENT_STACK"] = "mine"
+        cli.save_env_vars(cfg)
+        self.assertEqual(cli.load_env_vars()["AGENT_STACK"], "mine")
+
+        self.assertTrue(cli.delete_custom_stack("mine"))
+        self.assertFalse(cli.delete_custom_stack("mine"))
+        self.assertEqual(cli.get_agent_stack(cli.load_env_vars()), "team")
+
+    def test_stock_and_invalid_stacks_are_rejected(self) -> None:
+        for bad in (
+            self._stack(id="team"),
+            self._stack(id="full"),
+            self._stack(id="Bad Id"),
+            self._stack(default_agent="nobody"),
+            self._stack(api_agents=["nobody"]),
+            self._stack(api_agents=[]),
+            self._stack(local_slots=0),
+        ):
+            with self.assertRaises(ValueError):
+                cli.save_custom_stack(bad)
+        self.assertFalse(self.stacks_file.exists())
+
+        # A corrupt file is ignored on load and never silently overwritten.
+        self.stacks_file.write_text("{not json", encoding="utf-8")
+        self.assertEqual(cli.load_custom_stacks(), [])
+        with self.assertRaises(ValueError):
+            cli.save_custom_stack(self._stack())
+        self.assertEqual(self.stacks_file.read_text(encoding="utf-8"), "{not json")
+
+    def test_custom_stack_drives_all_config_builders(self) -> None:
+        cli.save_custom_stack(self._stack())
+        local = json.loads(cli.build_local_config(self.tmp, self.MODEL, stack="mine"))
+        self.assertEqual(local["default_agent"], "Lead")
+        self.assertEqual(local["agents"]["helper"], {"model": "local/qwen3.5-9b"})
+
+        hybrid = json.loads(
+            cli.build_api_config(self.tmp, self.MODEL, "m1", "https://example.com/v1", stack="mine")
+        )
+        self.assertEqual(hybrid["agents"]["Lead"], {"model": "local/qwen3.5-9b"})
+        self.assertEqual(hybrid["agents"]["helper"], {"model": "cloud/m1"})
+        self.assertEqual(hybrid["agents"]["Chief"], {"disabled": True})
+
+        cloud = json.loads(cli.build_cloud_only_config(self.tmp, "m1", "https://example.com/v1", stack="mine"))
+        self.assertEqual(cloud["agents"]["Lead"], {"model": "cloud/m1"})
+
+        # Stock stacks disable user-created agents.
+        team = json.loads(cli.build_local_config(self.tmp, self.MODEL, stack="team"))
+        self.assertEqual(team["agents"]["Lead"], {"disabled": True})
+
+        cli.agent_file_path("helper", self.workspace).unlink()
+        local = json.loads(cli.build_local_config(self.tmp, self.MODEL, stack="mine"))
+        self.assertNotIn("helper", local["agents"])
+        cli.agent_file_path("lead", self.workspace).unlink()
+        with self.assertRaises(cli.StackError):
+            cli.build_local_config(self.tmp, self.MODEL, stack="mine")
+
+    def test_cli_stack_flag_accepts_custom_id(self) -> None:
+        cli.save_custom_stack(self._stack())
+        with (
+            mock.patch.object(cli, "ensure_ready_for_launch", return_value=True),
+            mock.patch.object(cli, "init_target_dir_for_cli", return_value=self.tmp),
+            mock.patch.object(cli, "launch_cloud_only", return_value=0) as launch,
+            mock.patch.object(cli.hs, "configure_windows_console"),
+            mock.patch.object(cli.hs, "ensure_windows_shortcuts_auto"),
+        ):
+            self.assertEqual(cli.main(["--stack", "mine", "cloud"]), 0)
+            self.assertEqual(launch.call_args.kwargs["stack_override"], "mine")
+            self.assertEqual(cli.main(["--stack", "nope", "cloud"]), 1)
+
+    def test_agent_scaffold_is_deny_by_default_with_starter_skill(self) -> None:
+        path = cli.create_agent(
+            "checker", "Checker", "subagent", 'Checks "docs": fast', "doc-check", workspace=self.workspace
+        )
+        text = path.read_text(encoding="utf-8")
+        _, lines, _, _, _ = cli.split_agent(text)
+        rules = cli.read_rules(lines)["rules"]
+        self.assertEqual(
+            [(r["action"], r["resource"], r["effect"]) for r in rules],
+            [("*", "*", "deny"), ("skill", "doc-check", "allow")],
+        )
+        self.assertTrue(cli.skill_file_path("doc-check", self.workspace).is_file())
+        self.assertEqual(cli.lint_markdown(path, text, self.workspace), [])
+
+        for args in (
+            ("checker", "Other", "subagent", "dup id"),
+            ("other", "checker", "subagent", "dup name"),
+            ("plan", "plan", "subagent", "reserved"),
+            ("../x", "X", "subagent", "traversal"),
+            ("x", "X", "boss", "bad mode"),
+        ):
+            with self.assertRaises(ValueError):
+                cli.create_agent(*args, workspace=self.workspace)
+        with self.assertRaises(ValueError):
+            cli.create_skill("doc-check", "again", workspace=self.workspace)
+
+    def test_attach_skill_and_edit_markdown(self) -> None:
+        agent = cli.agent_file_path("helper", self.workspace)
+        body = cli.split_agent(agent.read_text(encoding="utf-8"))[3]
+        skill = cli.create_skill("notes", "Use for notes", workspace=self.workspace)
+        cli.attach_skill_to_agent(agent, "notes")
+        cli.attach_skill_to_agent(agent, "notes")
+        text = agent.read_text(encoding="utf-8")
+        self.assertEqual(text.count('resource: "notes"'), 1)
+        self.assertEqual(cli.split_agent(text)[3], body)
+
+        cli.write_markdown(agent, text + "Extra line.\n", self.workspace)
+        self.assertTrue(agent.read_text(encoding="utf-8").endswith("Extra line.\n"))
+        cli.write_markdown(skill, "---\nname: notes\ndescription: d\n---\nNew\n", self.workspace)
+        self.assertIn("New", skill.read_text(encoding="utf-8"))
+
+        before = agent.read_text(encoding="utf-8")
+        for bad in (
+            "no frontmatter",
+            before.replace("temperature: 0.4", "temperature: hot"),
+            before.replace('name: "helper"', 'name: "Lead"'),
+        ):
+            with self.assertRaises(ValueError):
+                cli.write_markdown(agent, bad, self.workspace)
+        self.assertEqual(agent.read_text(encoding="utf-8"), before)
+        with self.assertRaises(ValueError):
+            cli.write_markdown(self.workspace / "README.md", "x", self.workspace)
+
+        risky = before.replace("effect: deny", "effect: allow", 1)
+        self.assertTrue(cli.lint_markdown(agent, risky, self.workspace))
 
 
 if __name__ == "__main__":

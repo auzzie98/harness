@@ -5,6 +5,7 @@
 api-profiles.json
 custom-models.json
 custom-projects.json
+custom-stacks.json
 
 # Logs, caches, and temporary review staging files
 *.log

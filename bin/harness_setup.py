@@ -1200,6 +1200,8 @@ def reload_local_models(custom_path: Optional[Path] = None) -> list[dict]:
         if cm["id"] not in seen_ids:
             seen_ids.add(cm["id"])
             merged.append(cm)
+    tier_rank = {tier: idx for idx, tier in enumerate(TIER_LABELS)}
+    merged.sort(key=lambda m: tier_rank.get(str(m.get("tier") or ""), len(tier_rank)))
     LOCAL_MODELS[:] = merged
     return LOCAL_MODELS
 
@@ -1328,31 +1330,54 @@ def hardware_summary(profile: dict) -> str:
 
 
 class MenuTable:
-    """Choose one layout per table and clip long cells before applying color."""
+    """Choose one layout per table and clip or wrap long cells before applying color."""
 
-    def __init__(self, *columns, expand=None):
+    def __init__(
+        self,
+        *columns,
+        expand=None,
+        gap: int = 1,
+        wrap_last: bool = False,
+        sub_last: bool = False,
+    ):
         self.labels, widths = zip(*columns)
         self.widths = list(widths)
-        width = 6 + sum(self.widths) + len(columns) - 1
+        self.gap = max(1, int(gap))
+        self.wrap_last = wrap_last
+        self.sub_last = sub_last and len(columns) >= 2
         self.available = _width()
+
+        header_labels = self.labels[:-1] if self.sub_last else self.labels
+        header_widths = self.widths[:-1] if self.sub_last else self.widths
+        sep_total = self.gap * max(0, len(header_widths) - 1)
+        width = 6 + sum(header_widths) + sep_total
         self.compact = width > self.available
         if not self.compact:
-            if expand:
-                self.widths[self.labels.index(expand)] += self.available - width
+            if expand and expand in header_labels:
+                idx = header_labels.index(expand)
+                self.widths[idx] += self.available - width
                 width = self.available
-            print(paint("   #  " + self._cells(self.labels), "1"))
+            print(paint("   #  " + self._cells(header_labels, self.widths[:len(header_labels)]), "1"))
             divider(width - 2)
 
     @staticmethod
-    def _badge(value: str) -> str:
+    def _badge_code(value: str) -> Optional[str]:
         if value.startswith(("[Ready]", "[INSTALLED]", "[API Ready]", "[Tuned]")):
-            return paint(value, "32")
+            return "32"
         if value.startswith(("[Install", "[+", "[Outdated", "[NO TOOLS]", "NO TOOLS")):
-            return paint(value, "33")
-        return value
+            return "33"
+        return None
 
-    def _cells(self, values) -> str:
-        return " ".join(self._badge(clipped(v, w).ljust(w)) for v, w in zip(values, self.widths)).rstrip()
+    @classmethod
+    def _badge(cls, value: str) -> str:
+        code = cls._badge_code(value)
+        return paint(value, code) if code else value
+
+    def _cells(self, values, widths=None, strip_trailing: bool = True) -> str:
+        cols = self.widths if widths is None else widths
+        sep = " " * self.gap
+        joined = sep.join(self._badge(clipped(v, w).ljust(w)) for v, w in zip(values, cols))
+        return joined.rstrip() if strip_trailing else joined
 
     def row(self, number: int, *values) -> None:
         values = tuple(display(v) for v in values)
@@ -1371,6 +1396,41 @@ class MenuTable:
                 used += len(item) + 3
             if line:
                 print("      " + "   ".join(line))
+        elif self.sub_last:
+            head_vals = values[:-1]
+            head_widths = self.widths[:-1]
+            print(" " + paint(f"{number:>3})", "1;36") + " " + self._cells(head_vals, head_widths))
+            tail = values[-1].strip()
+            if tail:
+                code = self._badge_code(tail)
+                wrapped = textwrap.wrap(
+                    tail,
+                    max(20, self.available - 6),
+                    break_on_hyphens=False,
+                    break_long_words=False,
+                )
+                for chunk in wrapped:
+                    rendered = paint(chunk, code) if code else chunk
+                    print("      " + rendered)
+        elif self.wrap_last and len(values) >= 2 and len(values[-1]) > self.widths[-1]:
+            tail = values[-1]
+            code = self._badge_code(tail)
+            wrapped = textwrap.wrap(
+                tail,
+                max(12, self.widths[-1]),
+                break_on_hyphens=False,
+                break_long_words=False,
+            ) or [tail]
+            head_vals = values[:-1]
+            head_widths = self.widths[:-1]
+            first_tail = paint(wrapped[0], code) if code else wrapped[0]
+            sep = " " * self.gap
+            head_str = self._cells(head_vals, head_widths, strip_trailing=False)
+            print(" " + paint(f"{number:>3})", "1;36") + " " + head_str + sep + first_tail)
+            indent = " " * (6 + sum(head_widths) + self.gap * len(head_widths))
+            for chunk in wrapped[1:]:
+                rendered = paint(chunk, code) if code else chunk
+                print(indent + rendered)
         else:
             print(" " + paint(f"{number:>3})", "1;36") + " " + self._cells(values))
 
@@ -1389,6 +1449,82 @@ def default_projects_dir() -> Path:
     return Path.home() / "Harness" / "Projects"
 
 
+def _discover_extension_and_node_bin_dirs(home: Path) -> list[Path]:
+    """Auto-discover CLI bin dirs for VS Code extensions (claude/codex) and Node managers."""
+    found: list[Path] = []
+    seen: set[str] = set()
+
+    def _add_if_dir(p: Path) -> None:
+        if p.is_dir():
+            key = str(p)
+            if key not in seen:
+                seen.add(key)
+                found.append(p)
+
+    # Common user CLI bin dirs not loaded by desktop launchers
+    for rel in (
+        Path(".npm-global") / "bin",
+        Path(".bun") / "bin",
+        Path(".volta") / "bin",
+        Path(".local") / "share" / "pnpm",
+    ):
+        _add_if_dir(home / rel)
+
+    # Newest nvm Node bin directory (if nvm is installed)
+    nvm_versions = home / ".nvm" / "versions" / "node"
+    if nvm_versions.is_dir():
+        try:
+            node_dirs = sorted(
+                (p / "bin" for p in nvm_versions.iterdir() if (p / "bin").is_dir()),
+                key=lambda p: p.parent.name,
+                reverse=True,
+            )
+            if node_dirs:
+                _add_if_dir(node_dirs[0])
+        except OSError:
+            pass
+
+    # VS Code / Insiders / Cursor extension native binaries (Claude Code & Codex), newest first
+    for ext_root in (
+        home / ".vscode" / "extensions",
+        home / ".vscode-insiders" / "extensions",
+        home / ".cursor" / "extensions",
+    ):
+        if not ext_root.is_dir():
+            continue
+        try:
+            claude_dirs = sorted(
+                (p / "resources" / "native-binary" for p in ext_root.glob("anthropic.claude-code-*")),
+                key=lambda p: p.parents[1].name,
+                reverse=True,
+            )
+            for d in claude_dirs:
+                if d.is_dir():
+                    _add_if_dir(d)
+                    break
+
+            codex_ext_dirs = sorted(
+                ext_root.glob("openai.chatgpt-*"),
+                key=lambda p: p.name,
+                reverse=True,
+            )
+            for ext_dir in codex_ext_dirs:
+                bin_root = ext_dir / "bin"
+                if bin_root.is_dir():
+                    sub_bins = sorted(
+                        (p for p in bin_root.iterdir() if p.is_dir()),
+                        key=lambda p: p.name,
+                    )
+                    if sub_bins:
+                        for sb in sub_bins:
+                            _add_if_dir(sb)
+                        break
+        except OSError:
+            pass
+
+    return found
+
+
 def extra_bin_dirs() -> list[Path]:
     home = Path.home()
     if IS_WINDOWS:
@@ -1404,13 +1540,16 @@ def extra_bin_dirs() -> list[Path]:
         app_data = os.environ.get("APPDATA")
         if app_data:
             dirs.append(Path(app_data) / "npm")
+        dirs.extend(_discover_extension_and_node_bin_dirs(home))
         return dirs
-    return [
+    dirs = [
         home / ".local" / "bin",
         home / ".opencode" / "bin",
         home / ".llama-app",
         home / ".cargo" / "bin",
     ]
+    dirs.extend(_discover_extension_and_node_bin_dirs(home))
+    return dirs
 
 
 def augmented_env(
@@ -2586,7 +2725,11 @@ def run_model_installer_menu(
             shown = [m for m in downloadable if m.get("tier") == tier_key]
             heading = f"Tier {active_tab}: {TIER_LABELS[tier_key]}"
         else:
-            shown = list(downloadable)
+            tier_rank = {tier: idx for idx, tier in enumerate(TIER_LABELS)}
+            shown = sorted(
+                downloadable,
+                key=lambda m: tier_rank.get(str(m.get("tier") or ""), len(tier_rank)),
+            )
             heading = f"All Downloadable Models ({len(downloadable)})"
 
         print_banner()
@@ -2594,25 +2737,20 @@ def run_model_installer_menu(
         if profile is not None:
             field("Hardware", hardware_summary(profile))
         field("Models directory", models_dir)
-        print("\n  [a] All        [r] Recommended")
-        print("  [t1] Tiny 1-2B   [t2] Small 3-4B   [t3] Med 7-8B")
-        print("  [t4] Mid 9-16B   [t5] Large 20-35B\n")
-        wide = _width() >= 100
-        catalog = MenuTable(("Model", 26 if wide else 18), ("Size", 5), ("Status", 11),
-                            ("Mode", 5), ("Speed", 19 if wide else 11),
-                            ("Role", 18), expand="Role")
+        avail = _width()
+        if avail >= 112:
+            print("\n  [a] All  [r] Recommended  |  [t1] Tiny 1-2B  [t2] Small 3-4B  [t3] Med 7-8B  [t4] Mid 9-16B  [t5] Large 20-35B\n")
+        elif avail >= 76:
+            print("\n  [a] All   [r] Recommended")
+            print("  [t1] Tiny 1-2B  [t2] Small 3-4B  [t3] Med 7-8B  [t4] Mid 9-16B  [t5] Large 20-35B\n")
+        else:
+            print("\n  [a] All        [r] Recommended")
+            print("  [t1] Tiny 1-2B   [t2] Small 3-4B   [t3] Med 7-8B")
+            print("  [t4] Mid 9-16B   [t5] Large 20-35B\n")
 
         eval_map: dict[str, dict] = {}
-        current_tier: Optional[str] = None
-        if not shown:
-            print("  (No models matched your filter. Enter 'a' to show all models.)")
+        rows: list[dict] = []
         for idx, m in enumerate(shown, start=1):
-            if active_tab == "a" and not search_query:
-                m_tier = str(m.get("tier") or "")
-                if m_tier in TIER_LABELS and m_tier != current_tier:
-                    current_tier = m_tier
-                    t_num = tier_to_num.get(m_tier, "")
-                    print(paint(display(f"  Tier {t_num}  {TIER_LABELS[m_tier]}"), "1;36"))
             installed = is_model_installed(m, models_dir)
             size_str = f"{float(m.get('size_gib') or 0):.1f}G"
             status = "[INSTALLED]" if installed else "[Install]"
@@ -2620,12 +2758,12 @@ def run_model_installer_menu(
                 ev = hhw.evaluate_model(m, profile, compute_override=compute_override)
                 eval_map[m["id"]] = ev
                 mode_str = "Combo" if ev["mode"] == "Combined" else ev["mode"]
-                speed_str = ev["speed_display"]
-                if not wide:
-                    speed_str = speed_str.split("(")[-1].rstrip(")")
+                speed_full = ev["speed_display"]
+                speed_short = speed_full.split("(")[-1].rstrip(")") if "(" in speed_full else speed_full
             else:
                 mode_str = "-"
-                speed_str = str(m.get("speed") or "-")
+                speed_full = str(m.get("speed") or "-")
+                speed_short = speed_full
             role_str = str(m.get("role") or "")
             tools_ok = model_supports_tools(m, models_dir if installed else None)
             badge = badges.get(m["id"], "")
@@ -2633,7 +2771,73 @@ def run_model_installer_menu(
                 role_str = f"[{badge}] {role_str}"
             if not tools_ok:
                 role_str = f"[NO TOOLS] {role_str}"
-            catalog.row(idx, m["label"], size_str, status, mode_str, speed_str, role_str)
+            rows.append({
+                "idx": idx,
+                "model": m,
+                "label": display(m["label"]),
+                "size": size_str,
+                "status": status,
+                "mode": mode_str,
+                "speed_full": speed_full,
+                "speed_short": speed_short,
+                "role": display(role_str),
+            })
+
+        if not rows:
+            print("  (No models matched your filter. Enter 'a' to show all models.)")
+        else:
+            w_model = max(len("Model"), max(len(r["label"]) for r in rows))
+            w_size = max(len("Size"), max(len(r["size"]) for r in rows))
+            w_status = max(len("Status"), max(len(r["status"]) for r in rows))
+            w_mode = max(len("Mode"), max(len(r["mode"]) for r in rows))
+            w_speed_full = max(len("Speed"), max(len(r["speed_full"]) for r in rows))
+            w_speed_short = max(len("Speed"), max(len(r["speed_short"]) for r in rows))
+            w_role_nat = max(len("Role"), max(len(r["role"]) for r in rows))
+
+            fixed_base = 6 + w_model + w_size + w_status + w_mode
+            role_floor_full = min(w_role_nat, 34)
+            role_floor_short = min(w_role_nat, 24)
+
+            if avail >= fixed_base + w_speed_full + role_floor_full + 5 * 2:
+                use_full_speed, gap, sub_role = True, 2, False
+            elif avail >= fixed_base + w_speed_short + role_floor_short + 5 * 2:
+                use_full_speed, gap, sub_role = False, 2, False
+            elif avail >= fixed_base + w_speed_short + role_floor_short + 5 * 1:
+                use_full_speed, gap, sub_role = False, 1, False
+            elif avail >= fixed_base + w_speed_short + 4 * 2:
+                use_full_speed, gap, sub_role = False, 2, True
+            elif avail >= fixed_base + w_speed_short + 4 * 1:
+                use_full_speed, gap, sub_role = False, 1, True
+            else:
+                use_full_speed, gap, sub_role = False, 1, False
+
+            w_speed = w_speed_full if use_full_speed else w_speed_short
+            catalog = MenuTable(
+                ("Model", w_model),
+                ("Size", w_size),
+                ("Status", w_status),
+                ("Mode", w_mode),
+                ("Speed", w_speed),
+                ("Role", 18),
+                expand="Model" if sub_role else "Role",
+                gap=gap,
+                wrap_last=not sub_role,
+                sub_last=sub_role,
+            )
+
+            current_tier: Optional[str] = None
+            for r in rows:
+                m = r["model"]
+                if active_tab == "a" and not search_query:
+                    m_tier = str(m.get("tier") or "")
+                    if m_tier in TIER_LABELS and m_tier != current_tier:
+                        if current_tier is not None:
+                            print("")
+                        current_tier = m_tier
+                        t_num = tier_to_num.get(m_tier, "")
+                        print(paint(display(f"  Tier {t_num}  {TIER_LABELS[m_tier]}"), "1;36"))
+                speed_val = r["speed_full"] if use_full_speed else r["speed_short"]
+                catalog.row(r["idx"], r["label"], r["size"], r["status"], r["mode"], speed_val, r["role"])
 
         print("\n  Enter model numbers (2 or 1,3), a filter (a/r/t1-t5 or keyword),")
         print("  or 's' to go back.")
