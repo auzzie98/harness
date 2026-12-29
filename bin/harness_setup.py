@@ -57,9 +57,11 @@ TIER_LABELS = {
     "5-Large": "Large (20B–35B)",
 }
 
+CUSTOM_MODELS_FILE = Path.home() / ".config" / "opencode" / "custom-models.json"
+
 # Unified local model catalog (all 9 existing model IDs and rel_paths preserved).
 # Every model includes verified Hugging Face GGUF source info for on-demand download.
-LOCAL_MODELS: list[dict] = [
+BUILTIN_LOCAL_MODELS: list[dict] = [
     # --- Tier 1: Tiny (1B–2B) ---
     {
         "id": "llama-3.2-1b",
@@ -1117,6 +1119,90 @@ LOCAL_MODELS: list[dict] = [
         "starter_blurb": "Qwen4 35B MoE (3B active) · Harness default workstation model",
     },
 ]
+
+LOCAL_MODELS: list[dict] = []
+
+
+def _normalize_custom_model(entry: object) -> Optional[dict]:
+    """Validate and normalize a user-defined custom model entry from custom-models.json."""
+    if not isinstance(entry, dict):
+        return None
+    mid = str(entry.get("id") or "").strip()
+    label = str(entry.get("label") or "").strip()
+    rel_path = str(entry.get("rel_path") or "").strip()
+    if not mid or not label or not rel_path:
+        return None
+    params_b = float(entry.get("params_b") or 8.0)
+    active_b = float(entry.get("active_b") or params_b)
+    tier = str(entry.get("tier") or "5-Large")
+    if tier not in TIER_LABELS:
+        tier = "5-Large"
+    return {
+        "id": mid,
+        "label": label,
+        "kind": str(entry.get("kind") or "gguf"),
+        "rel_path": rel_path,
+        "single_launcher": entry.get("single_launcher"),
+        "parallel_launcher": entry.get("parallel_launcher"),
+        "single_ctx": int(entry.get("single_ctx") or 65536),
+        "parallel_ctx": int(entry.get("parallel_ctx") or 32768),
+        "params_b": params_b,
+        "active_b": active_b,
+        "tier": tier,
+        "role": str(entry.get("role") or "Custom user model"),
+        "speed": str(entry.get("speed") or "Fast"),
+        "reasoning": str(entry.get("reasoning") or "Very Good"),
+        "orch": str(entry.get("orch") or "Very Good"),
+        "review": str(entry.get("review") or "Very Good"),
+        "tools": bool(entry.get("tools", True)),
+        "extra_flags": list(entry.get("extra_flags") or []),
+        "starter": bool(entry.get("starter", False)),
+        "hf_repo": str(entry.get("hf_repo") or "").strip(),
+        "hf_fallback_repos": list(entry.get("hf_fallback_repos") or []),
+        "hf_file": str(entry.get("hf_file") or "").strip(),
+        "quant_prefs": list(entry.get("quant_prefs") or []),
+        "size_gib": float(entry.get("size_gib") or 0.0),
+        "vram_hint": str(entry.get("vram_hint") or ""),
+        "starter_blurb": str(entry.get("starter_blurb") or "Custom user model"),
+        "custom": True,
+    }
+
+
+def load_custom_models(path: Optional[Path] = None) -> list[dict]:
+    """Load private user-defined local models from ~/.config/opencode/custom-models.json."""
+    target = path or CUSTOM_MODELS_FILE
+    if not target.is_file():
+        return []
+    try:
+        raw = json.loads(target.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, json.JSONDecodeError):
+        return []
+    items = raw.get("models") if isinstance(raw, dict) else raw
+    if not isinstance(items, list):
+        return []
+    out: list[dict] = []
+    seen: set[str] = set()
+    for item in items:
+        norm = _normalize_custom_model(item)
+        if norm is not None and norm["id"] not in seen:
+            seen.add(norm["id"])
+            out.append(norm)
+    return out
+
+
+def reload_local_models(custom_path: Optional[Path] = None) -> list[dict]:
+    """Rebuild LOCAL_MODELS in-place from BUILTIN_LOCAL_MODELS + private custom-models.json."""
+    merged = [dict(m) for m in BUILTIN_LOCAL_MODELS]
+    seen_ids = {m["id"] for m in merged}
+    for cm in load_custom_models(custom_path):
+        if cm["id"] not in seen_ids:
+            seen_ids.add(cm["id"])
+            merged.append(cm)
+    LOCAL_MODELS[:] = merged
+    return LOCAL_MODELS
+
+
+reload_local_models()
 
 
 def print_banner() -> None:

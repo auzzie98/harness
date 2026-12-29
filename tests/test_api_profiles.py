@@ -197,6 +197,45 @@ class TestSavedApiProfiles(unittest.TestCase):
     def test_gitignore_excludes_api_profiles_file(self) -> None:
         gitignore = (REPO_ROOT / ".gitignore").read_text(encoding="utf-8")
         self.assertIn("api-profiles.json", gitignore)
+        self.assertIn("custom-models.json", gitignore)
+
+    def test_custom_models_loaded_privately_outside_builtin_catalog(self) -> None:
+        import harness_setup as hs
+
+        # Shipping BUILTIN_LOCAL_MODELS must never contain abliterated models
+        for m in hs.BUILTIN_LOCAL_MODELS:
+            self.assertNotIn("abliterat", m["id"].lower())
+            self.assertNotIn("abliterat", m["label"].lower())
+
+        custom_file = self.tmp / "custom-models.json"
+        custom_file.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "models": [
+                        {
+                            "id": "custom-test-moe",
+                            "label": "Custom Test MoE Q4",
+                            "rel_path": "CustomTest/model.gguf",
+                            "params_b": 26.0,
+                            "active_b": 4.0,
+                            "hf_repo": "example/custom-test-gguf",
+                            "hf_file": "model.gguf",
+                            "size_gib": 16.0,
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        try:
+            hs.reload_local_models(custom_file)
+            found = hs.get_model_by_id("custom-test-moe")
+            self.assertIsNotNone(found)
+            self.assertTrue(found["custom"])
+            self.assertEqual(found["active_b"], 4.0)
+        finally:
+            hs.reload_local_models()
 
     def test_agent_stacks_config_routing_and_disabling(self) -> None:
         local_model = {
