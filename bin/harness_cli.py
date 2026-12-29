@@ -250,6 +250,34 @@ def _change_interface() -> None:
             run_frontend()
 
 
+def _relaunch_in_terminal(extra_args: Optional[list[str]] = None) -> bool:
+    """When launched without a TTY (e.g. Terminal=false desktop icon) and CLI mode is needed,
+    open a terminal window running Harness."""
+    if hs.IS_WINDOWS or sys.stdin.isatty():
+        return False
+    harness_bin = str(WORKSPACE / "bin" / "harness")
+    args = [harness_bin, "--pause-on-error", *(extra_args or [])]
+    candidates = [
+        ("x-terminal-emulator", ["-e", *args]),
+        ("gnome-terminal", ["--", *args]),
+        ("konsole", ["-e", *args]),
+        ("xfce4-terminal", ["-x", *args]),
+        ("kitty", args),
+        ("alacritty", ["-e", *args]),
+        ("xterm", ["-e", *args]),
+    ]
+    aug_env = hs.augmented_env()
+    for term_name, term_args in candidates:
+        term_bin = shutil.which(term_name, path=aug_env.get("PATH"))
+        if term_bin:
+            try:
+                subprocess.Popen([term_bin, *term_args], env=aug_env, start_new_session=True)
+                return True
+            except OSError:
+                continue
+    return False
+
+
 def run_frontend() -> bool:
     """Launch the standalone Qt desktop app.
 
@@ -261,12 +289,13 @@ def run_frontend() -> bool:
         hs.notice(f"WARNING: Standalone GUI not found at {gui_script}. Using the CLI.")
         return False
 
+    aug_env = hs.augmented_env()
     cmd: Optional[list[str]] = None
     try:
         import PySide6  # type: ignore  # noqa: F401
         cmd = [sys.executable, str(gui_script)]
     except ImportError:
-        uv = shutil.which("uv")
+        uv = shutil.which("uv", path=aug_env.get("PATH"))
         if uv:
             cmd = [uv, "run", "--with", "PySide6-Essentials", "python", str(gui_script)]
 
@@ -274,14 +303,17 @@ def run_frontend() -> bool:
         hs.notice("WARNING: Standalone GUI requires 'uv' or PySide6. Falling back to the CLI.")
         return False
 
-    hs.notice("Launching Harness standalone desktop app...")
+    if sys.stdout.isatty():
+        hs.notice("Launching Harness standalone desktop app...")
     try:
-        rc = subprocess.call(cmd, cwd=str(WORKSPACE))
+        rc = subprocess.call(cmd, cwd=str(WORKSPACE), env=aug_env)
     except OSError as exc:
         hs.notice(f"WARNING: Standalone GUI failed to start ({exc}). Using the CLI.")
         return False
     # Exit code 42 means the user explicitly clicked "Switch to CLI & Exit"
     if rc == 42:
+        if not sys.stdin.isatty() and _relaunch_in_terminal(["--cli"]):
+            return True
         return False
     return rc == 0
 
@@ -4154,9 +4186,11 @@ def main(argv: list[str]) -> int:
     if cmd == "":
         cfg = load_env_vars()
         plain = not (cli_target_dir or cli_stack or cli_exec or cli_local_model or cli_api_profile or cli_api_model)
-        if plain and get_interface(cfg) == "frontend" and sys.stdin.isatty():
+        if plain and get_interface(cfg) == "frontend":
             if run_frontend():
                 return 0
+        if not sys.stdin.isatty() and _relaunch_in_terminal():
+            return 0
         if cli_stack:
             cfg["AGENT_STACK"] = cli_stack
         if cli_exec:

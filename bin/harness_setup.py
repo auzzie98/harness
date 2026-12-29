@@ -2341,9 +2341,9 @@ def install_os_shortcuts(workspace: Path) -> bool:
                 "[Desktop Entry]",
                 "Type=Application",
                 "Name=Harness",
-                "Comment=Local multi-agent terminal platform",
-                f"Exec={target} --pause-on-error",
-                "Terminal=true",
+                "Comment=Local multi-agent desktop & terminal platform",
+                f"Exec={target}",
+                "Terminal=false",
                 "Categories=Development;",
             ]
             if icon_path.is_file():
