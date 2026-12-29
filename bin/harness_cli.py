@@ -183,6 +183,7 @@ def load_env_vars() -> dict[str, str]:
         "INTERFACE": "cli",
         "GUI_THEME": "harness",
         "AUTO_UPDATE_CHECK": "true",
+        "SHOW_SPLASH": "true",
     }
     if not ENV_FILE.is_file():
         return cfg
@@ -219,6 +220,7 @@ def save_env_vars(cfg: dict[str, str]) -> None:
         f"export INTERFACE={_shell_quote(get_interface(cfg))}",
         f"export GUI_THEME={_shell_quote(get_gui_theme(cfg))}",
         f"export AUTO_UPDATE_CHECK={_shell_quote(cfg.get('AUTO_UPDATE_CHECK', 'true'))}",
+        f"export SHOW_SPLASH={_shell_quote(cfg.get('SHOW_SPLASH', 'true'))}",
     ]
     content = "\n".join(lines) + "\n"
     fd, tmp_name = tempfile.mkstemp(prefix=".cloud-coder.env.", dir=str(ENV_FILE.parent))
@@ -250,6 +252,12 @@ def get_compute_mode(cfg: dict[str, str]) -> str:
 
 def get_interface(cfg: dict[str, str]) -> str:
     return "frontend" if (cfg.get("INTERFACE") or "").strip().lower() == "frontend" else "cli"
+
+
+def is_splash_enabled(cfg: Optional[dict[str, str]] = None) -> bool:
+    if cfg is None:
+        cfg = load_env_vars()
+    return cfg.get("SHOW_SPLASH", "true").strip().lower() not in ("false", "0", "no")
 
 
 def get_gui_theme(cfg=None) -> str:
@@ -3967,9 +3975,11 @@ def settings_menu() -> None:
         hs.option(13, "Advanced llama.cpp server config (per-model)")
         enabled = is_update_check_enabled(cfg)
         hs.option(14, f"Check for updates on startup (currently: {'ON' if enabled else 'OFF'})")
+        splash_on = is_splash_enabled(cfg)
         hs.option(15, STACK_BUILDER_LABEL)
-        hs.option(16, "Back")
-        choice = hs.read_prompt("Choose [1-16]: ").strip()
+        hs.option(16, f"Show launch splash art on startup (currently: {'ON' if splash_on else 'OFF'})")
+        hs.option(17, "Back")
+        choice = hs.read_prompt("Choose [1-17]: ").strip()
         if choice == "1":
             select_agent_stack_menu()
         elif choice == "2":
@@ -4016,6 +4026,9 @@ def settings_menu() -> None:
         elif choice == "15":
             custom_stack_builder_menu()
         elif choice == "16":
+            cfg["SHOW_SPLASH"] = "false" if splash_on else "true"
+            save_env_vars(cfg)
+        elif choice == "17":
             return
         else:
             _invalid_option()
@@ -5198,7 +5211,7 @@ def main(argv: list[str]) -> int:
             cfg["EXECUTION_MODE"] = cli_exec
         if cli_stack or cli_exec:
             save_env_vars(cfg)
-        if plain:
+        if plain and is_splash_enabled(cfg):
             hs.show_launch_splash()
         start_background_update_check()
         if "agent_models" not in get_agent_stack_spec(get_agent_stack(cfg)):

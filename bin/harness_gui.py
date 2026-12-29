@@ -1167,12 +1167,14 @@ class HarnessMainWindow(QMainWindow):
         self.tabs = QTabWidget()
         self.root_stack.addWidget(self.splash_page)
         self.root_stack.addWidget(self.tabs)
-        self.root_stack.setCurrentIndex(0)
+        show_splash = hc.is_splash_enabled(self.cfg)
+        self.root_stack.setCurrentIndex(0 if show_splash else 1)
         self.setCentralWidget(self.root_stack)
 
         self.status = QStatusBar()
         self.setStatusBar(self.status)
-        self.status.hide()
+        if show_splash:
+            self.status.hide()
         self.update_badge = QLabel("")
         self.update_badge.setStyleSheet("padding: 0 6px;")
         self.update_badge.hide()
@@ -1186,7 +1188,10 @@ class HarnessMainWindow(QMainWindow):
 
         self.reload_all()
         self._start_update_check()
-        self.splash_page.setFocus()
+        if show_splash:
+            self.splash_page.setFocus()
+        else:
+            self.tabs.setFocus()
 
     def dismiss_splash(self) -> None:
         self.root_stack.setCurrentIndex(1)
@@ -2573,6 +2578,12 @@ class HarnessMainWindow(QMainWindow):
         )
         form.addRow("Startup Updates:", self.set_auto_update)
 
+        self.set_show_splash = QCheckBox("Show launch splash art on startup")
+        self.set_show_splash.setToolTip(
+            "Uncheck to skip the startup splash screen and open straight into Harness (applies to both CLI and Desktop App)."
+        )
+        form.addRow("Launch Splash:", self.set_show_splash)
+
         layout.addWidget(box)
 
         api_box = QGroupBox("Saved API Profiles (private in ~/.config/opencode/api-profiles.json)")
@@ -3001,6 +3012,7 @@ class HarnessMainWindow(QMainWindow):
         cfg["PROJECTS_DIR"] = self.set_projects_dir.text().strip()
         cfg["MODELS_DIR"] = self.set_models_dir.text().strip()
         cfg["AUTO_UPDATE_CHECK"] = "true" if self.set_auto_update.isChecked() else "false"
+        cfg["SHOW_SPLASH"] = "true" if self.set_show_splash.isChecked() else "false"
         hc.save_env_vars(cfg)
         self.cfg["GUI_THEME"] = cfg["GUI_THEME"]
         app = QApplication.instance()
@@ -3223,6 +3235,7 @@ class HarnessMainWindow(QMainWindow):
         self.set_auto_update.setChecked(
             self.cfg.get("AUTO_UPDATE_CHECK", "true").strip().lower() not in ("false", "0", "no")
         )
+        self.set_show_splash.setChecked(hc.is_splash_enabled(self.cfg))
 
         self._reload_llama_models()
         self._reload_agents()

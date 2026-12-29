@@ -1431,82 +1431,11 @@ def clear_screen() -> None:
 def show_launch_splash() -> None:
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
         return
-    clear_screen()
-    columns, rows = shutil.get_terminal_size()
-    width = max(1, columns - 1)
-
-    def center(line: str) -> None:
-        size = len(re.sub(r"\033\[[0-9;]+m", "", line))
-        print(" " * ((columns - size) // 2) + line)
-
-    # Each ridge frames a 17-column climbing clip. Crop around the summits
-    # on smaller screens, keeping the gate and terminal prompt intact.
-    scene = (
-        (SNOW,            "     +                 ·",          "            ✦"),
-        (LAVENDER,        "          ·       ✦          ·",    "  ·"),
-        (SNOW,           r"             /\/\ ",                "        ▄█████▄"),
-        ((219, 206, 255), r"       ·    /▟  ▜\    +",           "      ▄██▀   ▀██"),
-        ((193, 169, 253), r"      /\   /▟ ▞\ ▜\_     ·",        "     ██▀      ▀▀"),
-        ((167, 139, 250), r"    _/▞ \_/▟ ▞ ░\ ▓█\  /˄\ ",       "    ██       ▄█"),
-        ((146, 116, 253), r"  /\/░ ░▟█▀ ▞ ▒▒ ▚ ▀█\/▞ ▜\ ",      "   ██  >_   ██"),
-        (ROYAL,          r"_/▞ ░▒▄█▀ ▄▀▄▄▓▓▄ ▚ ▀█▙ ░ ▜\_ ",     "  ██       ██"),
-        ((106, 75, 219), r"▞ ▒▄██▀ ▄█▀▀ ░ ▀██▄ ▚ ▀▓▄ ░▜█\_ ",    "  ██      ▀▀"),
-        ((83, 57, 179),  r"▄██▀░▄▓▀▀ ▒▄▄▓▄  ▀█▓▄ ░ ▀█▄ ▀▓▄\ ",   "  ▀██▄  ▄██"),
-        (INDIGO,          "▀▀▄▓▀▀░▄▓█▀▀░▀▓▓▄▄ ▀▀█▓▄▄░▀▓▄▄▂▁", "    ▀████▀"),
-    )
-    wordmark = (
-        "██   ██  ▄███▄  ██████  ██   ██ ███████  ▄█████  ▄█████",
-        "██   ██ ██   ██ ██   ██ ███  ██ ██      ██      ██     ",
-        "███████ ██   ██ ██████  ████ ██ ██████  ▀█████▄ ▀█████▄",
-        "██   ██ ███████ ██ ██   ██ ████ ██           ██      ██",
-        "██   ██ ██   ██ ██  ██  ██  ███ ██           ██      ██",
-        "██   ██ ██   ██ ██   ██ ██   ██ ███████ ██████▀ ██████▀",
-    )
-    unicode_art = (sys.stdout.encoding or "").lower().replace("-", "") in ("utf8", "utf_8")
-    print("\n" * max(0, (rows - 22) // 2), end="")
-    if unicode_art and width >= 17:
-        span = 32 if columns >= 84 else min(27, (width - 17) // 2)
-        start = max(0, 14 - span // 2)
-        mirror = str.maketrans("/\\▟▜▞▚", "\\/▙▛▚▞")
-        for i, (color, ridge, clip) in enumerate(scene):
-            left = ridge.ljust(32)[start:start + span]
-            right = left[::-1].translate(mirror)
-            clip = clip.ljust(17)
-            if i < 2:
-                icon = rgb(clip, *color)
-            elif 5 <= i <= 7:
-                icon = rgb(clip[:6], *MINT, bold=True) + rgb(clip[6:], *SNOW, bold=True)
-            else:
-                icon = rgb(clip, *MINT, bold=True)
-            center(rgb(left, *color) + icon + rgb(right, *color))
-        print()
-
-    if unicode_art and width >= len(wordmark[0]) + 1:
-        fade = (SNOW, (224, 247, 246), (196, 247, 237), (167, 247, 224), (137, 247, 211), MINT)
-        shadow = rgb("▌", *INDIGO) if _supports_color() else " "
-        for line, color in zip(wordmark, fade):
-            center(re.sub(r"(\S+) ", lambda m: rgb(m[1], *color, bold=True) + shadow, line + " "))
-        if _supports_color():
-            center(rgb(" " + wordmark[-1].replace("█", "▀"), *INDIGO))
-    else:
-        center(rgb(("HARNESS" if unicode_art else ">_  HARNESS")[:width], *MINT, bold=True))
-    print()
-
-    prompt = rgb("Press  ", *SNOW) + rgb("[ENTER]", *MIDNIGHT, bold=True, bg=MINT)
-    if width >= 36:
-        prompt += rgb("  to launch Harness ", *SNOW) + rgb("█" if unicode_art else "_", *MINT)
-    elif width < 14:
-        prompt = rgb("ENTER"[:width], *MINT, bold=True)
-    if unicode_art and width >= 53:
-        rule = "─" * (12 if columns >= 84 else 4)
-        prompt = rgb("◆ " + rule + "   ", *ROYAL) + prompt + rgb("   " + rule + " ◆", *ROYAL)
-    center(prompt)
     try:
-        input()
-    except (EOFError, KeyboardInterrupt):
-        pass
-    clear_screen()
-
+        import harness_splash
+        harness_splash.show_splash(color=_supports_color(), clear_fn=clear_screen)
+    except Exception:
+        clear_screen()
 
 def print_banner(clear: bool = True) -> None:
     if clear:
