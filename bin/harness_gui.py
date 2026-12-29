@@ -200,6 +200,25 @@ QStatusBar {
     border-top: 1px solid #2b303b;
     color: #8f99ab;
 }
+QToolTip {
+    background-color: #111318;
+    color: #e6ebf4;
+    border: 1px solid #4e8df5;
+    padding: 6px 8px;
+}
+QLabel#infoBadge {
+    background-color: #252a35;
+    color: #8ab4f8;
+    border: 1px solid #3f4a60;
+    border-radius: 9px;
+    font-weight: 700;
+    font-size: 11px;
+}
+QLabel#infoBadge:hover {
+    background-color: #2f384a;
+    border-color: #4e8df5;
+    color: #ffffff;
+}
 """
 
 
@@ -651,17 +670,41 @@ class HarnessMainWindow(QMainWindow):
         self.ag_desc = QLabel("")
         self.ag_desc.setWordWrap(True)
         self.ag_desc.setStyleSheet("color: #8f99ab;")
+        temp_tip = (
+            "Controls response randomness and creativity (0.00–2.00).\n"
+            "• 0.0–0.2: deterministic & strict (best for code review / audits)\n"
+            "• 0.3–0.5: balanced & clear (best for planning, research, writing)\n"
+            "• 0.6+: more varied / exploratory (useful for coding & brainstorming)"
+        )
+        tokens_tip = (
+            "Maximum number of tokens this agent can generate in a single reply.\n"
+            "• 4096: concise coordination, reviews, and summaries\n"
+            "• 8192+: larger code edits, multi-file diffs, and long-form documents"
+        )
+
         self.ag_temp = QDoubleSpinBox()
         self.ag_temp.setRange(0.0, 2.0)
         self.ag_temp.setSingleStep(0.05)
         self.ag_temp.setDecimals(2)
+        self.ag_temp.setToolTip(temp_tip)
+        temp_row = QHBoxLayout()
+        temp_row.setContentsMargins(0, 0, 0, 0)
+        temp_row.addWidget(self.ag_temp, 1)
+        temp_row.addWidget(self._make_info_badge(temp_tip))
+
         self.ag_tokens = QSpinBox()
         self.ag_tokens.setRange(256, 1_000_000)
         self.ag_tokens.setSingleStep(512)
+        self.ag_tokens.setToolTip(tokens_tip)
+        tokens_row = QHBoxLayout()
+        tokens_row.setContentsMargins(0, 0, 0, 0)
+        tokens_row.addWidget(self.ag_tokens, 1)
+        tokens_row.addWidget(self._make_info_badge(tokens_tip))
+
         meta_form.addRow("Role:", self.ag_title)
         meta_form.addRow("Description:", self.ag_desc)
-        meta_form.addRow("Temperature:", self.ag_temp)
-        meta_form.addRow("Max Tokens:", self.ag_tokens)
+        meta_form.addRow("Temperature:", temp_row)
+        meta_form.addRow("Max Tokens:", tokens_row)
         ed_layout.addWidget(meta_box)
 
         tools_box = QGroupBox("Tools (scoped & read-only boundaries locked)")
@@ -676,13 +719,26 @@ class HarnessMainWindow(QMainWindow):
         row2.addStretch(1)
         tools_layout.addLayout(row1)
         tools_layout.addLayout(row2)
+        tools_footer = QHBoxLayout()
         self.ag_locked_note = QLabel("")
         self.ag_locked_note.setStyleSheet("color: #8f99ab; font-size: 11px;")
-        tools_layout.addWidget(self.ag_locked_note)
+        btn_revert_tools = QPushButton("Revert Tools")
+        btn_revert_tools.clicked.connect(self._revert_agent_tools)
+        tools_footer.addWidget(self.ag_locked_note, 1)
+        tools_footer.addWidget(btn_revert_tools)
+        tools_layout.addLayout(tools_footer)
         ed_layout.addWidget(tools_box)
 
         skills_box = QGroupBox("Skills")
-        self.skills_layout = QVBoxLayout(skills_box)
+        skills_outer = QVBoxLayout(skills_box)
+        self.skills_layout = QVBoxLayout()
+        skills_outer.addLayout(self.skills_layout)
+        skills_footer = QHBoxLayout()
+        skills_footer.addStretch(1)
+        btn_revert_skills = QPushButton("Revert Skills")
+        btn_revert_skills.clicked.connect(self._revert_agent_skills)
+        skills_footer.addWidget(btn_revert_skills)
+        skills_outer.addLayout(skills_footer)
         self.skill_checks: dict[str, QCheckBox] = {}
         ed_layout.addWidget(skills_box)
 
@@ -690,10 +746,11 @@ class HarnessMainWindow(QMainWindow):
         self.btn_save_agent = QPushButton("Save Agent")
         self.btn_save_agent.setObjectName("primary")
         self.btn_save_agent.clicked.connect(self._save_selected_agent)
-        btn_revert = QPushButton("Revert")
-        btn_revert.clicked.connect(self._on_agent_selected)
+        btn_reset = QPushButton("Agent Reset")
+        btn_reset.setToolTip("Revert temperature, max tokens, tools, and skills for this agent to saved values.")
+        btn_reset.clicked.connect(self._reset_selected_agent)
         ag_btns.addWidget(self.btn_save_agent)
-        ag_btns.addWidget(btn_revert)
+        ag_btns.addWidget(btn_reset)
         ag_btns.addStretch(1)
         ed_layout.addLayout(ag_btns)
         ed_layout.addStretch(1)
@@ -703,6 +760,16 @@ class HarnessMainWindow(QMainWindow):
         layout.addWidget(splitter)
         return root
 
+    @staticmethod
+    def _make_info_badge(tooltip: str) -> QLabel:
+        badge = QLabel("!")
+        badge.setObjectName("infoBadge")
+        badge.setAlignment(Qt.AlignCenter)
+        badge.setFixedSize(18, 18)
+        badge.setCursor(Qt.WhatsThisCursor)
+        badge.setToolTip(tooltip)
+        return badge
+
     def _current_agent(self) -> Optional[dict]:
         rows = self.agent_table.selectionModel().selectedRows()
         if not rows:
@@ -710,15 +777,7 @@ class HarnessMainWindow(QMainWindow):
         idx = rows[0].row()
         return self.agents[idx] if 0 <= idx < len(self.agents) else None
 
-    def _on_agent_selected(self) -> None:
-        ag = self._current_agent()
-        if ag is None:
-            return
-        self.ag_title.setText(f"{ag['name']}  ({ag['path'].name} · {ag['mode']})")
-        self.ag_desc.setText(ag["description"])
-        self.ag_temp.setValue(ag["temperature"])
-        self.ag_tokens.setValue(ag["max_tokens"])
-
+    def _apply_agent_tools(self, ag: dict) -> None:
         is_ro = ag["id"] in READONLY_ROLES
         locked_notes: list[str] = []
         if ag["scoped_tools"]:
@@ -732,8 +791,41 @@ class HarnessMainWindow(QMainWindow):
             locked = tool in ag["scoped_tools"] or (is_ro and tool in ROLE_RESTRICTED_TOOLS and tool not in ag["tools"])
             cb.setEnabled(not locked)
 
+    def _apply_agent_skills(self, ag: dict) -> None:
         for skill, cb in self.skill_checks.items():
             cb.setChecked(skill in ag["skills"])
+
+    def _on_agent_selected(self) -> None:
+        ag = self._current_agent()
+        if ag is None:
+            return
+        self.ag_title.setText(f"{ag['name']}  ({ag['path'].name} · {ag['mode']})")
+        self.ag_desc.setText(ag["description"])
+        self.ag_temp.setValue(ag["temperature"])
+        self.ag_tokens.setValue(ag["max_tokens"])
+        self._apply_agent_tools(ag)
+        self._apply_agent_skills(ag)
+
+    def _revert_agent_tools(self) -> None:
+        ag = self._current_agent()
+        if ag is None:
+            return
+        self._apply_agent_tools(ag)
+        self.status.showMessage(f"Reverted tools for {ag['name']}.", 3000)
+
+    def _revert_agent_skills(self) -> None:
+        ag = self._current_agent()
+        if ag is None:
+            return
+        self._apply_agent_skills(ag)
+        self.status.showMessage(f"Reverted skills for {ag['name']}.", 3000)
+
+    def _reset_selected_agent(self) -> None:
+        ag = self._current_agent()
+        if ag is None:
+            return
+        self._on_agent_selected()
+        self.status.showMessage(f"Reset all unsaved changes for {ag['name']}.", 3000)
 
     def _save_selected_agent(self) -> None:
         ag = self._current_agent()
