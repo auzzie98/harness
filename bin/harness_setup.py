@@ -1461,12 +1461,12 @@ def clear_screen() -> None:
         sys.stdout.flush()
 
 
-def show_launch_splash(require_tty: bool = True) -> None:
+def show_launch_splash(require_tty: bool = True):
     if require_tty and not (sys.stdin.isatty() and sys.stdout.isatty()):
-        return
+        return None
     try:
         import harness_splash
-        harness_splash.show_splash(
+        return harness_splash.show_splash(
             color=_supports_color(),
             clear_fn=clear_screen if require_tty else None,
             require_tty=require_tty,
@@ -1474,6 +1474,7 @@ def show_launch_splash(require_tty: bool = True) -> None:
     except Exception:
         if require_tty:
             clear_screen()
+        return None
 
 def print_banner(clear: bool = True) -> None:
     if clear:

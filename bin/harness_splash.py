@@ -20,6 +20,8 @@ import sys
 from pathlib import Path
 
 SPLASH_IMAGE = Path(__file__).resolve().parent.parent / "assets" / "harness-splash.jpg"
+DEFAULT_WIN_W = 1040
+DEFAULT_WIN_H = 680
 
 
 def _has_display() -> bool:
@@ -28,7 +30,7 @@ def _has_display() -> bool:
     return bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
 
 
-def _show_pyside6(img_path: Path) -> bool:
+def _show_pyside6(img_path: Path):
     try:
         from PySide6.QtCore import Qt
         from PySide6.QtGui import QPixmap
@@ -47,10 +49,10 @@ def _show_pyside6(img_path: Path) -> bool:
 
             pix = QPixmap(str(img_path))
             screen = app.primaryScreen().availableGeometry() if app.primaryScreen() else None
-            max_w = int(screen.width() * 0.72) if screen else 1080
-            max_h = int(screen.height() * 0.72) if screen else 640
+            win_w = min(DEFAULT_WIN_W, int(screen.width() * 0.90)) if screen else DEFAULT_WIN_W
+            win_h = min(DEFAULT_WIN_H, int(screen.height() * 0.90)) if screen else DEFAULT_WIN_H
             if not pix.isNull():
-                pix = pix.scaled(max_w, max_h, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+                pix = pix.scaled(win_w, win_h, Qt.KeepAspectRatio, Qt.SmoothTransformation)
 
             lbl = QLabel()
             lbl.setAlignment(Qt.AlignCenter)
@@ -58,7 +60,7 @@ def _show_pyside6(img_path: Path) -> bool:
             lay = QVBoxLayout(self)
             lay.setContentsMargins(0, 0, 0, 0)
             lay.addWidget(lbl)
-            self.resize(pix.width(), pix.height())
+            self.resize(win_w, win_h)
             if screen:
                 self.move(
                     screen.x() + (screen.width() - self.width()) // 2,
@@ -78,11 +80,12 @@ def _show_pyside6(img_path: Path) -> bool:
     win.show()
     win.raise_()
     win.activateWindow()
+    geo = (win.x(), win.y(), win.width(), win.height())
     app.exec()
-    return True
+    return geo
 
 
-def _show_gtk3(img_path: Path) -> bool:
+def _show_gtk3(img_path: Path):
     try:
         import gi
         gi.require_version("Gtk", "3.0")
@@ -102,17 +105,27 @@ def _show_gtk3(img_path: Path) -> bool:
     css.load_from_data(b"window { background-color: #09091A; }")
     win.get_style_context().add_provider(css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
 
-    max_w, max_h = 1080, 640
+    win_w, win_h = DEFAULT_WIN_W, DEFAULT_WIN_H
+    scr_x, scr_y, scr_w, scr_h = 0, 0, 1920, 1080
     display = Gdk.Display.get_default()
     if display is not None:
         mon = display.get_primary_monitor() or display.get_monitor(0)
         if mon is not None:
             geo = mon.get_geometry()
-            max_w = max(480, int(geo.width * 0.72))
-            max_h = max(270, int(geo.height * 0.72))
+            scr_x, scr_y, scr_w, scr_h = geo.x, geo.y, geo.width, geo.height
+            win_w = min(DEFAULT_WIN_W, max(480, int(scr_w * 0.90)))
+            win_h = min(DEFAULT_WIN_H, max(320, int(scr_h * 0.90)))
 
-    pixbuf = GdkPixbuf.Pixbuf.new_from_file_at_scale(str(img_path), max_w, max_h, True)
+    win_x = scr_x + max(0, (scr_w - win_w) // 2)
+    win_y = scr_y + max(0, (scr_h - win_h) // 2)
+    win.set_default_size(win_w, win_h)
+    win.set_size_request(win_w, win_h)
+    win.move(win_x, win_y)
+
+    pixbuf = GdkPixbuf.Pixbuf.new_from_file_at_scale(str(img_path), win_w, win_h, True)
     image = Gtk.Image.new_from_pixbuf(pixbuf)
+    image.set_halign(Gtk.Align.CENTER)
+    image.set_valign(Gtk.Align.CENTER)
     ebox = Gtk.EventBox()
     ebox.add(image)
     win.add(ebox)
@@ -135,9 +148,10 @@ def _show_gtk3(img_path: Path) -> bool:
     ebox.connect("button-press-event", _dismiss)
 
     win.show_all()
+    win.move(win_x, win_y)
     win.present()
     Gtk.main()
-    return True
+    return (win_x, win_y, win_w, win_h)
 
 
 def _show_windows_winforms(img_path: Path) -> bool:
@@ -195,16 +209,23 @@ def _show_uv_pyside6(img_path: Path) -> bool:
         return False
 
 
-def show_splash(color: bool = True, clear_fn=None, require_tty: bool = True) -> None:
-    """Show the native full-resolution artwork splash window until Enter or click."""
-    if require_tty and not (sys.stdin.isatty() and sys.stdout.isatty()):
-        return
-    if not SPLASH_IMAGE.is_file() or not _has_display():
-        return
+def show_splash(color: bool = True, clear_fn=None, require_tty: bool = True):
+    """Show the native full-resolution artwork splash window until Enter or click.
 
+    Returns (x, y, width, height) geometry when available so the caller can open
+    the terminal window at the exact same size and position.
+    """
+    if require_tty and not (sys.stdin.isatty() and sys.stdout.isatty()):
+        return None
+    if not SPLASH_IMAGE.is_file() or not _has_display():
+        return None
+
+    result = None
     for backend in (_show_pyside6, _show_gtk3, _show_windows_winforms, _show_uv_pyside6):
         try:
-            if backend(SPLASH_IMAGE):
+            res = backend(SPLASH_IMAGE)
+            if res:
+                result = res if isinstance(res, tuple) and len(res) == 4 else None
                 break
         except KeyboardInterrupt:
             raise
@@ -213,6 +234,7 @@ def show_splash(color: bool = True, clear_fn=None, require_tty: bool = True) -> 
 
     if clear_fn:
         clear_fn()
+    return result
 
 
 if __name__ == "__main__":

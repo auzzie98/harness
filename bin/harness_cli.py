@@ -287,22 +287,43 @@ def _change_interface() -> None:
             run_frontend()
 
 
-def _relaunch_in_terminal(extra_args: Optional[list[str]] = None) -> bool:
+def _relaunch_in_terminal(
+    extra_args: Optional[list[str]] = None,
+    geometry: Optional[tuple[int, int, int, int]] = None,
+) -> bool:
     """When launched without a TTY (e.g. Terminal=false desktop icon) and CLI mode is needed,
-    open a terminal window running Harness."""
+    open a terminal window running Harness (matching splash size & position when given)."""
     if hs.IS_WINDOWS or sys.stdin.isatty():
         return False
     harness_bin = str(WORKSPACE / "bin" / "harness")
     args = [harness_bin, "--pause-on-error", *(extra_args or [])]
-    candidates = [
-        ("x-terminal-emulator", ["-e", *args]),
-        ("gnome-terminal", ["--", *args]),
-        ("konsole", ["-e", *args]),
-        ("xfce4-terminal", ["-x", *args]),
-        ("kitty", args),
-        ("alacritty", ["-e", *args]),
-        ("xterm", ["-e", *args]),
-    ]
+    geom_spec = ""
+    if geometry is not None:
+        gx, gy, gw, gh = geometry
+        cols = max(80, int(round(gw / 9.2)))
+        rows = max(24, int(round((gh - 36) / 18.5)))
+        geom_spec = f"{cols}x{rows}+{max(0, gx)}+{max(0, gy)}"
+
+    if geom_spec:
+        candidates = [
+            ("gnome-terminal", [f"--geometry={geom_spec}", "--", *args]),
+            ("xfce4-terminal", [f"--geometry={geom_spec}", "-x", *args]),
+            ("xterm", ["-geometry", geom_spec, "-e", *args]),
+            ("x-terminal-emulator", ["-e", *args]),
+            ("konsole", ["-e", *args]),
+            ("kitty", args),
+            ("alacritty", ["-e", *args]),
+        ]
+    else:
+        candidates = [
+            ("gnome-terminal", ["--", *args]),
+            ("x-terminal-emulator", ["-e", *args]),
+            ("konsole", ["-e", *args]),
+            ("xfce4-terminal", ["-x", *args]),
+            ("kitty", args),
+            ("alacritty", ["-e", *args]),
+            ("xterm", ["-e", *args]),
+        ]
     aug_env = hs.augmented_env()
     for term_name, term_args in candidates:
         term_bin = shutil.which(term_name, path=aug_env.get("PATH"))
@@ -5226,12 +5247,13 @@ def main(argv: list[str]) -> int:
             if run_frontend():
                 return 0
         if not sys.stdin.isatty():
+            splash_geo = None
             if plain and not skip_splash and is_splash_enabled(cfg):
-                hs.show_launch_splash(require_tty=False)
+                splash_geo = hs.show_launch_splash(require_tty=False)
             relaunch_args = ["--no-splash"]
             if force_cli:
                 relaunch_args.append("--cli")
-            if _relaunch_in_terminal(relaunch_args):
+            if _relaunch_in_terminal(relaunch_args, geometry=splash_geo):
                 return 0
         if cli_stack:
             cfg["AGENT_STACK"] = cli_stack
