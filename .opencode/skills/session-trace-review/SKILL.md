@@ -4,7 +4,7 @@ description: Use ONLY when the owner asks to inspect a past Harness run, session
 ---
 
 ### Shell Rules
-- Always run **`session-trace`** with a **hyphen** (never `session_trace`; `bin/session-trace` also works inside `qwen-team`).
+- Always run **`session-trace`** with a **hyphen** (never `session_trace`; `bin/session-trace` also works inside `harness`).
 - Run bare with **NO** pipes, redirects, or chained commands (`|`, `>`, `2>&1`, `&&`, `;`). If denied, check for an underscore typo or pipe/chain and retry bare.
 - Never `read` OpenCode's `~/.local/share/opencode/shell/...` overflow files (denied by `external_directory`); use `session-trace stats` or smaller `--max-thinking-chars` / `--max-tool-chars`.
 

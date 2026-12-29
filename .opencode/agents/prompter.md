@@ -35,10 +35,10 @@ permissions:
     resource: "prompt-drafting"
     effect: allow
   - action: external_directory
-    resource: "*/qwen-team/brain"
+    resource: "*/harness/brain"
     effect: allow
   - action: external_directory
-    resource: "*/qwen-team/brain/*"
+    resource: "*/harness/brain/*"
     effect: allow
 ---
 

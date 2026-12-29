@@ -1,6 +1,6 @@
 # Work Queue — Multi-Agent Hierarchy (OpenCode)
 
-**Workspace:** `/home/auzzie98/Desktop/projects/Agent Harness/qwen-team/`  
+**Workspace:** `/home/auzzie98/Desktop/projects/Agent Harness/harness/`  
 **Current Phase:** Phase 1 — All-local 3-agent parallel-slot POC (**Chief of Staff**, **Developer**, **Reviewer**) on one `llama.cpp` server.
 
 Check off only observed results. Keep this list short and strictly scoped.

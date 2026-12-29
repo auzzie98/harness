@@ -1,6 +1,6 @@
 # Harness — Multi-Agent Hierarchy (OpenCode)
 
-**Workspace:** `/home/auzzie98/Desktop/projects/Agent Harness/qwen-team/`  
+**Workspace:** `/home/auzzie98/Desktop/projects/Agent Harness/harness/`  
 **Platform:** **OpenCode** (single platform to manage all agents, tools, permissions, and sessions).  
 **Philosophy:** Minimal config and Markdown roles only. No over-engineered frameworks, no custom orchestration slop, **no unnecessary tests**.
 
@@ -42,7 +42,7 @@ All 5 roles enforce **deny-all-first (`* -> deny`) + explicit whitelists** (with
 
 | Role | Mode | Temp | Max Out | Responsibility & Boundaries |
 | :--- | :--- | :---: | :---: | :--- |
-| **Prompter** (`.opencode/agents/prompter.md`) | `primary` | `0.3` | `4096` | **Draft + session trace review.** Whitelist: `read`, `glob`, `grep`, `question`, `shell` on `session-trace` / `bin/session-trace` only, `external_directory` on `*/qwen-team/brain*`, and `edit` on `brain/*.md` only. Never audits code or implements fixes; drafts executive delegation briefs knowing `chief-of-staff` delegates to `reviewer`/`developer`/`researcher`. |
+| **Prompter** (`.opencode/agents/prompter.md`) | `primary` | `0.3` | `4096` | **Draft + session trace review.** Whitelist: `read`, `glob`, `grep`, `question`, `shell` on `session-trace` / `bin/session-trace` only, `external_directory` on `*/harness/brain*`, and `edit` on `brain/*.md` only. Never audits code or implements fixes; drafts executive delegation briefs knowing `chief-of-staff` delegates to `reviewer`/`developer`/`researcher`. |
 | **Chief of Staff** (`.opencode/agents/chief-of-staff.md`) | `primary` | `0.4` | `4096` | Single owner interface (CEO: **scoping, reasoning, decisions, delegation, and synthesis only** — never audits, reviews code, edits code, or searches/fetches the web). Whitelist: `read`, `glob`, `grep` (light orientation only), `subagent` (`developer`, `reviewer`, `researcher` only — built-in `general`/`explore` blocked), `question`, `edit` on `TASKS.md` only. Denies blocked-capability escalations lacking concrete context. |
 | **Developer** (`.opencode/agents/developer.md`) | `subagent` | `0.6` | `8192` | **Autonomous inside scope.** Whitelist: `read`, `glob`, `grep`, `edit`, `shell` (no `subagent`, no web/MCP). Runs on the active local model or an optional user-configured OpenAI-compatible API (BYO-API via `harness settings`). Escalates out-of-scope features or blocked capabilities (with concrete context) up to Chief of Staff. |
 | **Reviewer** (`.opencode/agents/reviewer.md`) | `subagent` | `0.2` | `4096` | **Fresh read-only reviewer & codebase auditor.** Whitelist: `read`, `glob`, `grep` only (no edits, shell, subagents, web, or MCP). Reports concrete verified findings/defects (`file`, `location`, `consequence`) or `no blocking issue found`. Escalates denied-capability needs up to Chief of Staff with concrete context. |
@@ -100,4 +100,4 @@ All 5 roles enforce **deny-all-first (`* -> deny`) + explicit whitelists** (with
   - Durable notes: `brain/index.md`, `brain/gotchas.md`, and `brain/models.md` (observed per-model behavior).
 - **Manual two-terminal option (still available):**
   - Terminal 1: `~/.local/bin/qwen-parallel` (2 slots × 32K) or `~/.local/bin/qwen-server` (1 slot × 64K)
-  - Terminal 2: `cd "/home/auzzie98/Desktop/projects/Agent Harness/qwen-team" && ~/.opencode/bin/opencode`
+  - Terminal 2: `cd "/home/auzzie98/Desktop/projects/Agent Harness/harness" && ~/.opencode/bin/opencode`

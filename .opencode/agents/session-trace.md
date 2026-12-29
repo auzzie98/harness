@@ -35,10 +35,10 @@ permissions:
     resource: "session-trace-review"
     effect: allow
   - action: external_directory
-    resource: "*/qwen-team/brain"
+    resource: "*/harness/brain"
     effect: allow
   - action: external_directory
-    resource: "*/qwen-team/brain/*"
+    resource: "*/harness/brain/*"
     effect: allow
   - action: shell
     resource: "session-trace"
