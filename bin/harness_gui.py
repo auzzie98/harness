@@ -59,21 +59,12 @@ WORKSPACE = hc.WORKSPACE
 AGENTS_DIR = WORKSPACE / ".opencode" / "agents"
 SKILLS_DIR = WORKSPACE / ".opencode" / "skills"
 
-# Matches strict role boundaries enforced in AGENTS.md
-EDITABLE_TOOLS = [
-    "read",
-    "glob",
-    "grep",
-    "edit",
-    "shell",
-    "question",
-    "websearch",
-    "webfetch",
-    "duckduckgo_*",
-    "fetch_*",
+TOOL_CATEGORIES = [
+    ("Read & Inspect", ["read", "glob", "grep", "question"]),
+    ("Write & Execute", ["edit", "shell"]),
+    ("Web & MCP", ["websearch", "webfetch", "duckduckgo_*", "fetch_*"]),
 ]
-READONLY_ROLES = {"reviewer", "chief-of-staff", "dual-chief", "researcher", "prompter", "session-trace"}
-ROLE_RESTRICTED_TOOLS = {"shell", "edit", "websearch", "webfetch", "duckduckgo_*", "fetch_*"}
+EDITABLE_TOOLS = [tool for _, tools in TOOL_CATEGORIES for tool in tools]
 ENV_GUARDED_TOOLS = {"read", "glob", "grep", "edit"}
 ENV_RULES = [
     ("*.env", "deny"),
@@ -392,9 +383,6 @@ def save_agent(
     for tool in EDITABLE_TOOLS:
         if tool in agent["scoped_tools"]:
             continue
-        if agent["id"] in READONLY_ROLES and tool in ROLE_RESTRICTED_TOOLS:
-            if tool in desired_tools and tool not in agent["tools"]:
-                raise ValueError(f"Role '{agent['id']}' cannot be granted '{tool}'")
         enabled = tool in desired_tools
         if enabled != (tool in agent["tools"]):
             rules = _toggle_tool(rules, tool, enabled)
@@ -737,18 +725,23 @@ class HarnessMainWindow(QMainWindow):
         meta_form.addRow("Max Tokens:", tokens_row)
         ed_layout.addWidget(meta_box)
 
-        tools_box = QGroupBox("Tools (scoped & read-only boundaries locked)")
+        tools_box = QGroupBox("Tools")
         tools_layout = QVBoxLayout(tools_box)
+        tools_layout.setSpacing(6)
         self.tool_checks: dict[str, QCheckBox] = {}
-        row1, row2 = QHBoxLayout(), QHBoxLayout()
-        for idx, tool in enumerate(EDITABLE_TOOLS):
-            cb = QCheckBox(tool)
-            self.tool_checks[tool] = cb
-            (row1 if idx < 5 else row2).addWidget(cb)
-        row1.addStretch(1)
-        row2.addStretch(1)
-        tools_layout.addLayout(row1)
-        tools_layout.addLayout(row2)
+        for cat_label, cat_tools in TOOL_CATEGORIES:
+            cat_row = QHBoxLayout()
+            cat_row.setSpacing(10)
+            hdr = QLabel(cat_label + ":")
+            hdr.setFixedWidth(112)
+            hdr.setStyleSheet("color: #8f99ab; font-weight: 600; font-size: 12px;")
+            cat_row.addWidget(hdr)
+            for tool in cat_tools:
+                cb = QCheckBox(tool)
+                self.tool_checks[tool] = cb
+                cat_row.addWidget(cb)
+            cat_row.addStretch(1)
+            tools_layout.addLayout(cat_row)
         tools_footer = QHBoxLayout()
         self.ag_locked_note = QLabel("")
         self.ag_locked_note.setStyleSheet("color: #8f99ab; font-size: 11px;")
@@ -802,18 +795,14 @@ class HarnessMainWindow(QMainWindow):
         return self.agents[idx] if 0 <= idx < len(self.agents) else None
 
     def _apply_agent_tools(self, ag: dict) -> None:
-        is_ro = ag["id"] in READONLY_ROLES
-        locked_notes: list[str] = []
         if ag["scoped_tools"]:
-            locked_notes.append("Scoped rules preserved: " + ", ".join(ag["scoped_tools"]))
-        if is_ro:
-            locked_notes.append("Read-only role: shell/edit/web escalation blocked")
-        self.ag_locked_note.setText(" · ".join(locked_notes))
+            self.ag_locked_note.setText("Scoped rules preserved: " + ", ".join(ag["scoped_tools"]))
+        else:
+            self.ag_locked_note.setText("*.env / *.env.* denies are preserved automatically on save.")
 
         for tool, cb in self.tool_checks.items():
             cb.setChecked(tool in ag["tools"])
-            locked = tool in ag["scoped_tools"] or (is_ro and tool in ROLE_RESTRICTED_TOOLS and tool not in ag["tools"])
-            cb.setEnabled(not locked)
+            cb.setEnabled(tool not in ag["scoped_tools"])
 
     def _apply_agent_skills(self, ag: dict) -> None:
         for skill, cb in self.skill_checks.items():
