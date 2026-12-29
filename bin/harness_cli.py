@@ -40,6 +40,9 @@ SERVER_PROPS_URL = "http://127.0.0.1:8080/props"
 SERVER_LOG = Path(tempfile.gettempdir()) / "harness-server.log"
 
 PREFERRED_LOCAL_DEFAULTS = ("qwen4-35b", "gemma-4-12b", "qwen3.5-9b", "gemma-4-e4b")
+# Stock starter trio shown on the Select Model menu ONLY when no local models are installed yet:
+# Lightweight (4B), Middleweight (12B), Heavyweight (26B-A4B MoE).
+STOCK_STARTER_MODEL_IDS = ("qwen3-4b", "gemma-4-12b", "gemma-4-26b-a4b")
 
 AGENT_STACKS: dict[str, dict] = {
     "solo": {
@@ -2694,20 +2697,28 @@ def _visible_models_for_menu(
     hw_profile: dict,
     compute_override: str,
 ) -> list[tuple[dict, bool, bool]]:
-    """Return (model, installed, is_recommended) deduplicated for the main model menu."""
+    """Return (model, installed, is_recommended) for the main model menu.
+
+    Shows ONLY installed local models once the user has downloaded at least one.
+    On a stock install with zero local models installed, shows the 3 starter tiers
+    (lightweight, middleweight, heavyweight) for quick first-time download.
+    """
     recs = hw.recommend_models(hs.LOCAL_MODELS, hw_profile, compute_override=compute_override, limit=6)
     rec_ids = {m["id"] for m, _ev, _b in recs}
 
     items: list[tuple[dict, bool, bool]] = []
-    seen: set[str] = set()
     for m in hs.LOCAL_MODELS:
         if hs.is_model_installed(m, models_dir):
             items.append((m, True, m["id"] in rec_ids))
-            seen.add(m["id"])
-    for m, _ev, _b in recs:
-        if m["id"] not in seen:
-            items.append((m, False, True))
-            seen.add(m["id"])
+
+    if items:
+        return items
+
+    # Stock fallback (zero local models installed): show 3 starter tiers only
+    for mid in STOCK_STARTER_MODEL_IDS:
+        m = hs.get_model_by_id(mid)
+        if m is not None:
+            items.append((m, False, m["id"] in rec_ids))
     return items
 
 

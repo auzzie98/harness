@@ -425,6 +425,35 @@ class TestSavedApiProfiles(unittest.TestCase):
             labels, paths, _root = cli.discover_projects()
             self.assertNotIn(ext_repo.resolve(), paths)
 
+    def test_visible_models_menu_shows_only_installed_or_three_stock_starters(self) -> None:
+        import harness_setup as hs
+
+        models_dir = self.tmp / "models"
+        models_dir.mkdir()
+        hw_profile = {
+            "cpu_threads": 8,
+            "ram_total_gib": 32.0,
+            "ram_avail_gib": 24.0,
+            "vram_total_gib": 12.0,
+            "vram_free_gib": 11.0,
+            "gpu_bw_gbs": 360.0,
+            "ram_bw_gbs": 40.0,
+            "backend": "cuda",
+            "model_benchmarks": {},
+        }
+
+        # Stock (0 installed): shows only the 3 starter tiers (light/mid/heavy)
+        with mock.patch.object(hs, "is_model_installed", return_value=False):
+            stock_items = cli._visible_models_for_menu(models_dir, hw_profile, "auto")
+        self.assertEqual([m["id"] for m, _inst, _rec in stock_items], list(cli.STOCK_STARTER_MODEL_IDS))
+        self.assertTrue(all(not inst for _m, inst, _rec in stock_items))
+
+        # Once at least 1 model is installed: shows ONLY installed models (no uninstalled models)
+        with mock.patch.object(hs, "is_model_installed", side_effect=lambda m, _d: m["id"] == "gemma-4-26b-a4b"):
+            installed_items = cli._visible_models_for_menu(models_dir, hw_profile, "auto")
+        self.assertEqual([m["id"] for m, _inst, _rec in installed_items], ["gemma-4-26b-a4b"])
+        self.assertTrue(all(inst for _m, inst, _rec in installed_items))
+
 
 if __name__ == "__main__":
     unittest.main()
