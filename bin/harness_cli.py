@@ -3569,7 +3569,17 @@ def _run_scheduled_ui(cmd: list[str], cwd: str, env: dict[str, str], session_id:
         db = Path(env["XDG_DATA_HOME"]).resolve() / "opencode" / "opencode.db"
     kwargs = {} if hs.IS_WINDOWS else {"start_new_session": True}
     proc = subprocess.Popen(cmd, cwd=cwd, env=env, **kwargs)
+    previous_resize = None
     try:
+        # OpenCode has its own process group for Stop Run. Terminal resizes
+        # reach only the foreground group, so relay them to the TUI.
+        if hasattr(signal, "SIGWINCH") and threading.current_thread() is threading.main_thread():
+            def _forward_resize(signum, _frame) -> None:
+                if proc.returncode is None:
+                    with contextlib.suppress(ProcessLookupError):
+                        os.kill(proc.pid, signum)
+
+            previous_resize = signal.signal(signal.SIGWINCH, _forward_resize)
         while True:
             try:
                 result = _opencode_ui_result(db, session_id)
@@ -3594,6 +3604,8 @@ def _run_scheduled_ui(cmd: list[str], cwd: str, env: dict[str, str], session_id:
     except (sqlite3.Error, ValueError, KeyError, TypeError, AttributeError) as exc:
         rc, message = 1, f"Cannot read OpenCode v2 session status ({exc}). Select Terminal for text output."
     finally:
+        if previous_resize is not None:
+            signal.signal(signal.SIGWINCH, previous_resize)
         # Let the TUI restore the terminal and shut down its private server first.
         if not hs.IS_WINDOWS and proc.poll() is None:
             with contextlib.suppress(OSError, subprocess.TimeoutExpired):
