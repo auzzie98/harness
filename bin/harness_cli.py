@@ -34,6 +34,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections import deque
+from functools import partial
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
@@ -3532,6 +3533,15 @@ class _ScheduleCancelled(BaseException):
     """Raised on SIGTERM to cancel a scheduled run cleanly."""
 
 
+PROJECT_COMPLETE = "Project complete. Ready for chat."
+
+
+def _project_complete(reply: str) -> bool:
+    """Only the last line of the root agent's successful final report can end the loop."""
+    lines = reply.strip().splitlines()
+    return len(lines) > 1 and lines[-1].strip() == PROJECT_COMPLETE
+
+
 def _opencode_ui_result(db: Path, session_id: str) -> Optional[tuple[int, str]]:
     """Read only the scheduled root session. Tool calls and idle subagents don't end a cycle."""
     if not db.is_file():
@@ -3558,15 +3568,20 @@ def _opencode_ui_result(db: Path, session_id: str) -> Optional[tuple[int, str]]:
         return 0, "\n".join(json.loads(part)["text"] for part, in parts) or "OpenCode session completed."
 
 
+def _opencode_session_db(env: dict[str, str]) -> Path:
+    db = default_opencode_db_path()
+    if env.get("XDG_DATA_HOME"):
+        db = Path(env["XDG_DATA_HOME"]).resolve() / "opencode" / "opencode.db"
+    return db
+
+
 def _run_scheduled_ui(cmd: list[str], cwd: str, env: dict[str, str], session_id: str,
                       timeout_seconds: Optional[float], log_file: Optional[Path],
                       report_tail: Optional[deque] = None) -> int:
     """Give OpenCode the terminal until its initial turn ends, then return to the scheduler."""
     started = time.monotonic()
     deadline = started + timeout_seconds if timeout_seconds else math.inf
-    db = default_opencode_db_path()
-    if env.get("XDG_DATA_HOME"):
-        db = Path(env["XDG_DATA_HOME"]).resolve() / "opencode" / "opencode.db"
+    db = _opencode_session_db(env)
     kwargs = {} if hs.IS_WINDOWS else {"start_new_session": True}
     proc = subprocess.Popen(cmd, cwd=cwd, env=env, **kwargs)
     previous_resize = None
@@ -3758,6 +3773,7 @@ def _run_opencode(target_dir: Path, cfg_json: str, api_key: str, execution_mode:
                   infinite_mode: bool = False,
                   cycle_number: int = 0,
                   prev_cycle_summary: str = "",
+                  session_id: str = "",
                   report_tail: Optional[deque] = None) -> int:
     opencode_bin = hs.find_opencode()
     if opencode_bin is None:
@@ -3806,8 +3822,14 @@ def _run_opencode(target_dir: Path, cfg_json: str, api_key: str, execution_mode:
     cmd = [str(opencode_bin)]
     if hs.IS_WINDOWS and opencode_bin.suffix.lower() in (".cmd", ".bat"):
         cmd = ["cmd.exe", "/c", *cmd]
+    stop_when_done = infinite_mode and (schedule_meta or {}).get("schedule", {}).get("stop_when_done", False)
     if prompt is not None:
-        if infinite_mode:
+        if stop_when_done:
+            trigger = (
+                f"Work on cycle #{cycle_number} of the scheduled project. Follow the task and completion "
+                "criteria in your instructions. Report the remaining work or confirm verified completion."
+            )
+        elif infinite_mode:
             trigger = (
                 f"Execute Infinite Mode Cycle #{max(1, cycle_number)} described in your instructions. "
                 "Follow .opencode/infinite-mode.md: advance the project with meaningful new features, UI/infrastructure polish, "
@@ -3817,6 +3839,8 @@ def _run_opencode(target_dir: Path, cfg_json: str, api_key: str, execution_mode:
             trigger = "Execute the scheduled task described in your instructions and provide a concise final report."
     else:
         cmd.append("--standalone")
+        if session_id:
+            cmd.extend(["--session", session_id])
 
     label = EXECUTION_MODES[execution_mode]["label"]
     detail = f"{slots} usable local slot{'s' if slots != 1 else ''}" if slots else "cloud only"
@@ -3827,8 +3851,13 @@ def _run_opencode(target_dir: Path, cfg_json: str, api_key: str, execution_mode:
     limit = slots or (2 if execution_mode == "parallel" else 1)
     with tempfile.TemporaryDirectory(prefix="harness-session.") as session:
         instructions = Path(session) / "execution.md"
+        handoff = (
+            "The scheduled run is over. Respond to the owner in normal interactive chat. "
+            "Treat previous automation instructions as history.\n"
+            if session_id and prompt is None else ""
+        )
         instructions.write_text(
-            f"Harness execution mode is {label}. The agent dispatch limit is {limit}.\n",
+            f"Harness execution mode is {label}. The agent dispatch limit is {limit}.\n{handoff}",
             encoding="utf-8",
         )
         config.setdefault("instructions", []).append(str(instructions))
@@ -3837,7 +3866,7 @@ def _run_opencode(target_dir: Path, cfg_json: str, api_key: str, execution_mode:
             sched_name = str(meta.get("name") or "Scheduled Task")
             sched_id = str(meta.get("id") or "manual")
             now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-            if infinite_mode:
+            if infinite_mode and not stop_when_done:
                 inf_file = WORKSPACE / ".opencode" / "infinite-mode.md"
                 if inf_file.is_file() and not inf_file.is_symlink():
                     config.setdefault("instructions", []).append(str(inf_file))
@@ -3851,20 +3880,33 @@ def _run_opencode(target_dir: Path, cfg_json: str, api_key: str, execution_mode:
             if meta.get("agents"):
                 task_lines.append("Only use these selected stack agents: " + ", ".join(meta["agents"]))
             if infinite_mode:
-                task_lines.append(f"- **Cycle:** `#{max(1, cycle_number)}` (continuous until owner stops)")
+                task_lines.append(f"- **Cycle:** `#{max(1, cycle_number)}`")
             task_lines.extend([
                 "",
                 "## Execution Instructions",
                 "",
-                (
+            ])
+            if stop_when_done:
+                task_lines.append(
+                    "Work autonomously toward the owner's stated project goals only. Check the workspace, "
+                    "TASKS.md and prior reports first. Do not add unrelated improvements. "
+                    "If work remains, make progress and describe what is left. If blocked or verification "
+                    "fails, describe the blocker. Do not claim completion just because this cycle ended. "
+                    "Only when ALL requested outcomes are met and verified, summarize the evidence and "
+                    f"end your final reply with this exact line on its own: {PROJECT_COMPLETE}"
+                )
+            elif infinite_mode:
+                task_lines.append(
                     "You are operating in **Infinite Mode (Experimental)** (see `infinite-mode.md`). "
                     "Work autonomously without asking interactive questions. Inspect the repo and `TASKS.md` first, "
                     "never repeat completed work or loop on redundant tests, ship 1-2 meaningful improvements or features "
                     "this cycle, and leave a concise handoff summary for the next cycle."
-                    if infinite_mode
-                    else "Complete the task autonomously within your permissions without asking interactive questions; summarize results clearly."
-                ),
-            ])
+                )
+            else:
+                task_lines.append(
+                    "Complete the task autonomously within your permissions without asking interactive questions. "
+                    "Summarize results clearly."
+                )
             task_lines.append(
                 "Finish under the heading '## Work report' with a short summary of each contributor's changes, files touched, "
                 "verification, unresolved issues and the next useful step. Distinguish plans from completed work."
@@ -3911,17 +3953,27 @@ def _run_opencode(target_dir: Path, cfg_json: str, api_key: str, execution_mode:
                 if (schedule_meta and schedule_meta.get("window_mode") == "open"
                         and schedule_meta.get("run_when", "background") == "background"
                         and sys.stdin.isatty() and sys.stdout.isatty()):
-                    session_id = "ses_" + secrets.token_hex(13)
+                    session_id = session_id or "ses_" + secrets.token_hex(13)
                     ui_cmd = cmd + ["--standalone", "--session", session_id, "--prompt", trigger]
                     return _run_scheduled_ui(ui_cmd, run_cwd, env, session_id, timeout_seconds, log_file, report_tail)
-                return _run_opencode_headless(
-                    [*cmd, "run", "--standalone", trigger],
+                rc = _run_opencode_headless(
+                    [*cmd, "run", "--standalone", *(["--session", session_id] if session_id else []), trigger],
                     run_cwd,
                     env,
                     timeout_seconds=timeout_seconds,
                     log_file=log_file,
                     report_tail=report_tail,
                 )
+                if rc == 0 and stop_when_done and report_tail is not None:
+                    # Streamed logs can contain tool output and quoted instructions.
+                    # Only the root assistant's final response may signal completion.
+                    result = _opencode_ui_result(_opencode_session_db(env), session_id)
+                    if result is None:
+                        raise RuntimeError("Cannot read the final OpenCode response for this cycle.")
+                    rc, message = result
+                    report_tail.clear()
+                    report_tail.append(hsched.redact_output(message))
+                return rc
             finally:
                 if not in_workspace:
                     cleanup_runtime()
@@ -4668,8 +4720,11 @@ def run_scheduled_task(
     in_window: bool = False,
     *,
     launch_token: str = "",
+    chat: bool = False,
 ) -> int:
     """Serialize dispatch until a terminal child owns the run lock and acknowledges."""
+    if chat:
+        return _run_schedule(schedule_id, False, True, True, None, chat=True)
     if dry_run:
         return _run_schedule(schedule_id, dry_run, force, in_window, None)
     with contextlib.ExitStack() as dispatch, contextlib.ExitStack() as run:
@@ -4683,18 +4738,35 @@ def run_scheduled_task(
         if launch_token and (not in_window or not hsched.claim_window_launch(schedule_id, launch_token)):
             hs.notice("ERROR: Invalid or expired terminal launch.", file=sys.stderr)
             return 1
+        if not launch_token and sys.stdout.isatty():
+            dispatch.close()  # The run lock owns this terminal until the chat handoff.
         result = _run_schedule(schedule_id, dry_run, force, in_window, run, launch_token)
-        if launch_token and result and hsched.load_schedule_state().get(schedule_id, {}).get("status") == "queued":
-            hsched.record_run_finish(schedule_id, result, 0, None, "Window launch failed")
+        if launch_token and result:
+            state = hsched.load_schedule_state().get(schedule_id, {})
+            if state.get("launch_token") == launch_token and state.get("status") == "queued":
+                hsched.record_run_finish(schedule_id, result, 0, None, "Window launch failed")
         return result
 
 
 def _run_schedule(schedule_id: str, dry_run: bool, force: bool, in_window: bool,
-                  run: Optional[contextlib.ExitStack], launch_token: str = "") -> int:
+                  run: Optional[contextlib.ExitStack], launch_token: str = "", *, chat: bool = False) -> int:
     schedule = hsched.get_schedule(schedule_id)
     if schedule is None:
         hs.notice(f"ERROR: Schedule '{schedule_id}' not found.", file=sys.stderr)
         return 1
+
+    resume_id = ""
+    if chat:
+        state = hsched.load_schedule_state().get(schedule_id, {})
+        resume_id = state.get("chat_session", "")
+        if (not schedule["approved"] or state.get("status") != "project_complete"
+                or state.get("chat_revision") != schedule["revision"]
+                or not isinstance(resume_id, str) or not re.fullmatch(r"ses_[a-f0-9]{26}", resume_id)):
+            print("No completed chat for this schedule revision.", file=sys.stderr)
+            return 1
+        if not (sys.stdin.isatty() and sys.stdout.isatty()):
+            print("Open a terminal to resume this chat.", file=sys.stderr)
+            return 1
 
     def _resolve_cycle(entry: dict) -> tuple[Path, dict, dict, list[dict], dict]:
         """Resolve one saved revision before choosing the inference lock or starting OpenCode."""
@@ -4731,7 +4803,7 @@ def _run_schedule(schedule_id: str, dry_run: bool, force: bool, in_window: bool,
     if dry_run:
         hs.section(f"Dry Run: {schedule['name']} ({schedule['id']})")
         hs.field("Schedule", hsched.describe_schedule(schedule["schedule"]))
-        if schedule["schedule"].get("kind") == "infinite":
+        if schedule["schedule"].get("kind") == "infinite" and not schedule["schedule"].get("stop_when_done"):
             hs.field("Infinite Prompt", str(WORKSPACE / ".opencode" / "infinite-mode.md"))
         hs.field("Project", str(target_dir))
         hs.field("Trusted", "yes" if trusted else "NO (approval required before unattended run)")
@@ -4827,7 +4899,7 @@ def _run_schedule(schedule_id: str, dry_run: bool, force: bool, in_window: bool,
                 hs.notice("ERROR: Terminal did not start the scheduled run.", file=sys.stderr)
                 return 1
             state = hsched.load_schedule_state().get(schedule_id, {})
-            return 0 if state.get("launch_token") == token and state.get("status") in ("queued", "running", "ok") else 1
+            return 0 if state.get("launch_token") == token and state.get("status") in ("queued", "running", "ok", "project_complete") else 1
         print(f"Could not open a terminal for '{schedule_id}'. Running headlessly.")
 
     if run_when == "session_only" and not force and not hsched.has_active_session():
@@ -4845,7 +4917,7 @@ def _run_schedule(schedule_id: str, dry_run: bool, force: bool, in_window: bool,
         )
         return 0
 
-    log_path = hsched.make_schedule_log_path(schedule_id)
+    log_path = None if chat else hsched.make_schedule_log_path(schedule_id)
     header = "\n".join([
         "=== Harness Scheduled Run ===",
         "History:   tracked",
@@ -4860,25 +4932,30 @@ def _run_schedule(schedule_id: str, dry_run: bool, force: bool, in_window: bool,
         "=" * 29,
         "",
     ])
-    with _open_private_log_append(log_path) as fh:
-        hsched.write_log(fh, hsched.redact_output(header))
+    if log_path is not None:
+        with _open_private_log_append(log_path) as fh:
+            hsched.write_log(fh, hsched.redact_output(header))
     started_monotonic = time.monotonic()
     deadline = started_monotonic + schedule["timeout_minutes"] * 60
-    hsched.record_run_start(schedule_id, os.getpid(), log_path,
-                            status="queued" if route_info["uses_local"] else "running", launch_token=launch_token)
+    if not chat:
+        hsched.record_run_start(schedule_id, os.getpid(), log_path,
+                                status="queued" if route_info["uses_local"] else "running", launch_token=launch_token)
     exit_code = 1
 
     def _log_message(message: str, *, err: bool = False) -> None:
         safe = hsched.redact_output(message)
-        with contextlib.suppress(OSError):
-            with _open_private_log_append(log_path) as fh:
-                hsched.write_log(fh, safe if safe.endswith("\n") else safe + "\n")
+        if log_path is not None:
+            with contextlib.suppress(OSError):
+                with _open_private_log_append(log_path) as fh:
+                    hsched.write_log(fh, safe if safe.endswith("\n") else safe + "\n")
         stream = sys.stderr if err else sys.stdout
         with contextlib.suppress(OSError):
             stream.write(safe if safe.endswith("\n") else safe + "\n")
             stream.flush()
 
     is_infinite = timing.get("kind") == "infinite"
+    completed_session = ""
+    open_chat = None
 
     def _stop_reason(latest: Optional[dict]) -> str:
         if not latest or not latest["approved"] or latest["created_at"] != schedule["created_at"]:
@@ -4948,6 +5025,7 @@ def _run_schedule(schedule_id: str, dry_run: bool, force: bool, in_window: bool,
         infinite_mode: bool = False,
         cycle_number: int = 0,
     ) -> int:
+        nonlocal completed_session, open_chat
         if hs.find_opencode() is None:
             _log_message("ERROR: OpenCode binary not found. Run 'harness setup' to install it.", err=True)
             return 1
@@ -5003,6 +5081,12 @@ def _run_schedule(schedule_id: str, dry_run: bool, force: bool, in_window: bool,
         stack = schedule["stack"]
         if get_all_stacks().get(stack) != original_spec:
             raise RuntimeError(f"Stack '{stack}' changed or was deleted during launch.")
+        interactive = partial(_run_opencode, target_dir, cfg_json, api_key, schedule["exec_mode"], slots,
+                              provider_env=provider_env)
+        if chat:
+            if hsched.get_schedule(schedule_id) != schedule:
+                raise RuntimeError("Schedule changed during chat launch.")
+            return interactive(session_id=resume_id)
         if not _launch_allowed():
             raise RuntimeError("Schedule changed or paused during launch.")
         remaining = cycle_deadline - time.monotonic()
@@ -5017,14 +5101,11 @@ def _run_schedule(schedule_id: str, dry_run: bool, force: bool, in_window: bool,
         # Capture the report even after the rotating run log reaches its size cap.
         report = deque(maxlen=50)
         code = 1
+        until_done = infinite_mode and schedule["schedule"].get("stop_when_done")
+        session_id = "ses_" + secrets.token_hex(13) if until_done else ""
         try:
-            code = _run_opencode(
-                target_dir,
-                cfg_json,
-                api_key,
-                schedule["exec_mode"],
-                slots,
-                provider_env=provider_env,
+            code = interactive(
+                session_id=session_id,
                 prompt=schedule["prompt"],
                 timeout_seconds=remaining,
                 max_steps=int(schedule["max_steps"]),
@@ -5036,6 +5117,10 @@ def _run_schedule(schedule_id: str, dry_run: bool, force: bool, in_window: bool,
                 prev_cycle_summary=history,
                 report_tail=report,
             )
+            if code == 0 and until_done and _project_complete("".join(report)):
+                completed_session = session_id
+                if sys.stdin.isatty() and sys.stdout.isatty():
+                    open_chat = partial(interactive, session_id=session_id)
             return code
         except (KeyboardInterrupt, _ScheduleCancelled):
             code = 130
@@ -5089,6 +5174,13 @@ def _run_schedule(schedule_id: str, dry_run: bool, force: bool, in_window: bool,
             infinite_mode=infinite_mode,
             cycle_number=cycle_number,
         )
+
+    if chat:
+        try:
+            return _execute_body(cycle_deadline=deadline)
+        finally:
+            cleanup_runtime()
+            cleanup_server()
 
     prev_sigterm = None
     cancelled = False
@@ -5147,8 +5239,17 @@ def _run_schedule(schedule_id: str, dry_run: bool, force: bool, in_window: bool,
                 latest = hsched.get_schedule(schedule_id)
                 reason = _stop_reason(latest)
                 if reason:
+                    completed_session, open_chat = "", None
                     _log_message(f"[STOPPED] {reason}")
                     break
+                if completed_session:
+                    if latest == schedule:
+                        _log_message(f"[COMPLETE] {schedule['name']} — the agent reports the project complete.")
+                        if open_chat is None:
+                            _log_message(f"Resume the final session with harness schedule chat {schedule_id}")
+                        break
+                    # A new request saved during this cycle still needs a turn.
+                    completed_session, open_chat = "", None
                 cycle_pause = latest["schedule"]["cycle_pause_seconds"]
                 _log_message(
                     f"=== Infinite Mode: Cycle #{cycle_num} finished (exit {cycle_rc}). "
@@ -5180,7 +5281,10 @@ def _run_schedule(schedule_id: str, dry_run: bool, force: bool, in_window: bool,
             with contextlib.suppress(ValueError, OSError):
                 signal.signal(signal.SIGTERM, prev_sigterm)
         cleanup_runtime()
-        cleanup_server()
+        if cancelled or exit_code != 0:
+            completed_session, open_chat = "", None
+        if open_chat is None:
+            cleanup_server()
         duration_s = time.monotonic() - started_monotonic
         summary = _read_log_tail_redacted(log_path, lines=20)
         hsched.record_run_finish(
@@ -5189,9 +5293,21 @@ def _run_schedule(schedule_id: str, dry_run: bool, force: bool, in_window: bool,
             duration_s,
             log_path,
             summary=summary,
-            status_override="cancelled" if cancelled else None,
+            status_override="project_complete" if completed_session else ("cancelled" if cancelled else None),
+            chat_session=completed_session,
+            chat_revision=schedule["revision"] if completed_session else None,
+            chat_in_terminal=open_chat is not None,
         )
         hsched.prune_schedule_logs()
+
+    if open_chat is not None:
+        # The schedule has finished. Resume without unattended prompts, caps or permissions.
+        if run is not None:
+            run.close()
+        try:
+            return open_chat()
+        finally:
+            cleanup_server()
 
     if timing.get("kind") == "once":
         try:
@@ -7326,7 +7442,7 @@ def _prompt_schedule_timing(existing: Optional[dict] = None) -> Optional[dict]:
     hs.option(3, "Every N minutes (1-1440)")
     hs.option(4, "Once (YYYY-MM-DD at HH:MM)")
     hs.option(5, "Custom 5-field cron expression")
-    hs.option(6, "Infinite Mode [Experimental] (continuous multi-cycle loop until stopped)")
+    hs.option(6, "Infinite Mode [Experimental] (continuous or until project completion)")
     prompt = "Choose [0-6]: " if existing is not None else "Choose [1-6]: "
     choice = _read_prompt(prompt).strip()
     if existing is not None and choice in ("", "0"):
@@ -7353,14 +7469,14 @@ def _prompt_schedule_timing(existing: Optional[dict] = None) -> Optional[dict]:
             expr = _read_prompt("5-field cron (minute hour day month weekday): ").strip()
             return {"kind": "cron", "cron": " ".join(hsched.parse_cron5(expr))}
         if choice == "6":
-            print("\n  [Experimental] Infinite Mode runs continuously across fresh sessions using")
-            print("  .opencode/infinite-mode.md until you click Stop Run or run 'harness schedule stop'.")
+            print("\n  Infinite Mode runs across fresh sessions until stopped or the project is complete.")
+            stop = _confirm("Return to chat when the agent reports the project complete? [y/N]: ")
             raw_pause = _read_prompt(
                 f"Pause between cycles in seconds ({hsched.MIN_CYCLE_PAUSE_SECONDS}-{hsched.MAX_CYCLE_PAUSE_SECONDS}) "
                 f"[{hsched.DEFAULT_CYCLE_PAUSE_SECONDS}]: "
             ).strip()
             pause = int(raw_pause) if raw_pause else hsched.DEFAULT_CYCLE_PAUSE_SECONDS
-            return hsched._validate_schedule_spec({"kind": "infinite", "cycle_pause_seconds": pause})
+            return hsched._validate_schedule_spec({"kind": "infinite", "cycle_pause_seconds": pause, "stop_when_done": stop})
     except ValueError as exc:
         hs.notice(f"ERROR: {exc}")
         hs.pause_enter()

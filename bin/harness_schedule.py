@@ -991,6 +991,7 @@ def _validate_schedule_spec(spec: dict) -> dict:
                 f"cycle_pause_seconds must be between {MIN_CYCLE_PAUSE_SECONDS} and {MAX_CYCLE_PAUSE_SECONDS}."
             )
         out["cycle_pause_seconds"] = pause
+        out["stop_when_done"] = _boolean(spec.get("stop_when_done", False), "stop_when_done")
     return out
 
 
@@ -1154,7 +1155,8 @@ def describe_schedule(spec: dict) -> str:
         return f"Cron: {spec.get('cron', '')}"
     if kind == "infinite":
         pause = int(spec.get("cycle_pause_seconds", DEFAULT_CYCLE_PAUSE_SECONDS))
-        return f"Infinite Mode [Experimental] ({pause}s pause between cycles)"
+        end = "until project completion" if spec.get("stop_when_done") else "until stopped"
+        return f"Infinite Mode [Experimental] ({pause}s pause, {end})"
     return "Unknown"
 
 
@@ -1418,6 +1420,7 @@ def record_run_start(schedule_id: str, pid: int, log_path: Optional[Path], *,
     payload: dict = {
         "status": status,
         "launch_token": launch_token,
+        "chat_session": "",
         "last_started_at": _utc_now_iso(),
         "pid": int(pid),
         "last_log": str(log_path) if log_path is not None else "",
@@ -1448,6 +1451,9 @@ def record_run_finish(
     summary: str = "",
     *,
     status_override: Optional[str] = None,
+    chat_session: str = "",
+    chat_revision: Optional[int] = None,
+    chat_in_terminal: bool = False,
 ) -> None:
     clean_summary = redact_output((summary or "").strip())[-1000:]
     if status_override:
@@ -1467,6 +1473,9 @@ def record_run_finish(
             "last_duration_s": round(float(duration_s), 2),
             "last_log": str(log_path) if log_path is not None else "",
             "last_summary": clean_summary,
+            "chat_session": chat_session,
+            "chat_revision": chat_revision,
+            "chat_in_terminal": chat_in_terminal,
             "pid": None,
         },
     )
@@ -2314,6 +2323,8 @@ def sync_os_scheduler(
 def preview_os_trigger(spec: dict, backend: str = "auto") -> str:
     """Return a short preview of the OS trigger string for GUI/CLI display."""
     if spec.get("kind") == "infinite":
+        if spec.get("stop_when_done"):
+            return "Manual start (return to chat when complete — no OS timer)"
         return "Manual start (continuous until Stop Run — no OS timer)"
     chosen = detect_scheduler_backend(backend)
     try:
@@ -2356,7 +2367,7 @@ def is_once_due_today(spec: dict, now: Optional[datetime] = None) -> bool:
 # Shared CLI (used by both `harness schedule` and `harness-schedule`)
 # ---------------------------------------------------------------------------
 
-def _parse_timing_from_args(args: argparse.Namespace) -> Optional[dict]:
+def _parse_timing_from_args(args: argparse.Namespace, existing: Optional[dict] = None) -> Optional[dict]:
     picks = [
         ("daily", args.daily),
         ("weekly", args.weekly),
@@ -2368,9 +2379,13 @@ def _parse_timing_from_args(args: argparse.Namespace) -> Optional[dict]:
     chosen = [(k, v) for k, v in picks if v is not None]
     if len(chosen) > 1:
         raise ValueError("Specify only one of --daily, --weekly, --every, --once, --cron, or --infinite.")
-    if not chosen:
+    pause = getattr(args, "cycle_pause", None)
+    stop = getattr(args, "stop_when_done", None)
+    if not chosen and pause is None and stop is None:
         return None
-    kind, raw = chosen[0]
+    kind, raw = chosen[0] if chosen else ((existing or {}).get("kind"), None)
+    if kind != "infinite" and (pause is not None or stop is not None):
+        raise ValueError("--cycle-pause and --stop-when-done apply only to Infinite Mode.")
     if kind == "daily":
         return {"kind": "daily", "time": _parse_time_hhmm(raw)}
     if kind == "weekly":
@@ -2388,10 +2403,11 @@ def _parse_timing_from_args(args: argparse.Namespace) -> Optional[dict]:
     if kind == "cron":
         return {"kind": "cron", "cron": " ".join(parse_cron5(raw))}
     if kind == "infinite":
-        pause = getattr(args, "cycle_pause", None)
+        prior = existing or {}
         return {
             "kind": "infinite",
-            "cycle_pause_seconds": DEFAULT_CYCLE_PAUSE_SECONDS if pause is None else int(pause),
+            "cycle_pause_seconds": prior.get("cycle_pause_seconds", DEFAULT_CYCLE_PAUSE_SECONDS) if pause is None else pause,
+            "stop_when_done": prior.get("stop_when_done", False) if stop is None else stop,
         }
     return None
 
@@ -2409,7 +2425,13 @@ def _add_common_flags(p: argparse.ArgumentParser, *, is_edit: bool = False) -> N
         "--infinite",
         action="store_true",
         default=False,
-        help="Experimental: continuous multi-cycle Infinite Mode until stopped (owner-only)",
+        help="Experimental: run repeated cycles until stopped or complete (owner-only)",
+    )
+    p.add_argument(
+        "--stop-when-done",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="End Infinite Mode and return to chat when the agent reports the project complete",
     )
     p.add_argument(
         "--cycle-pause",
@@ -2510,7 +2532,7 @@ def _print_sync_result(res: dict) -> None:
 
 def _public_run_state(state: dict) -> dict:
     # Old summaries may predate the current redaction rules.
-    public = {k: v for k, v in state.items() if k != "launch_token"}
+    public = {k: v for k, v in state.items() if k not in ("launch_token", "chat_session")}
     if public.get("last_summary"):
         public["last_summary"] = redact_output(str(public["last_summary"]))
     return public
@@ -2597,6 +2619,8 @@ def run_schedule_cli(
     sub.add_parser("resume", help="Re-enable OS timers for saved enabled schedules")
 
     if allow_run and not agent_mode:
+        p_chat = sub.add_parser("chat", help="Resume the completed project's final session as normal chat")
+        p_chat.add_argument("id", help="Schedule id")
         p_history = sub.add_parser("history", help="Show the schedule's saved work history")
         p_history.add_argument("id", help="Schedule id")
         p_app = sub.add_parser("approve", help="Approve and enable a pending agent-created schedule")
@@ -2772,12 +2796,7 @@ def run_schedule_cli(
             if args.enable and args.disable:
                 raise ValueError("Cannot pass both --enable and --disable.")
             updated = dict(existing)
-            timing = _parse_timing_from_args(args)
-            if timing is None and getattr(args, "cycle_pause", None) is not None:
-                if existing["schedule"].get("kind") == "infinite":
-                    timing = {"kind": "infinite", "cycle_pause_seconds": int(args.cycle_pause)}
-                else:
-                    raise ValueError("--cycle-pause is only valid with --infinite schedules.")
+            timing = _parse_timing_from_args(args, existing["schedule"])
             if agent_mode and timing is not None and timing["kind"] == "infinite":
                 raise ValueError("Infinite Mode is experimental and owner-only; agents cannot enable infinite schedules.")
             if timing is not None:
@@ -2960,6 +2979,9 @@ def run_schedule_cli(
             ok, msg = stop_scheduled_task(args.id)
             print(msg if ok else f"ERROR: {msg}", file=sys.stdout if ok else sys.stderr)
             return 0 if ok else 1
+
+        if action == "chat" and allow_run and not agent_mode and run_handler is not None:
+            return int(run_handler(args.id, chat=True))
 
         if action == "run" and allow_run:
             if run_handler is None:

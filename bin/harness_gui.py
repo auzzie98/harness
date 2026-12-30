@@ -8,6 +8,7 @@ web server, browser, or Node.js overhead.
 
 from __future__ import annotations
 
+from functools import partial
 import json
 import os
 import re
@@ -2597,7 +2598,7 @@ class HarnessMainWindow(QMainWindow):
         self._settings_snapshot: Optional[dict] = None
         self._llama_snapshot: Optional[dict] = None
         self._sched_entries: list[dict] = []
-        self._sched_state: dict = {}
+        self._sched_state: dict = hsched.load_schedule_state()
         self._sched_next_runs: dict[str, str] = {}
         self._sched_editing_id = ""
         self._sched_original = None
@@ -4939,7 +4940,7 @@ class HarnessMainWindow(QMainWindow):
         self.sched_kind.addItem("Every N minutes", "interval")
         self.sched_kind.addItem("One-time", "once")
         self.sched_kind.addItem("Custom Cron", "cron")
-        self.sched_kind.addItem("Infinite Mode [Experimental] (continuous until stopped)", "infinite")
+        self.sched_kind.addItem("Infinite Mode [Experimental]", "infinite")
         self.sched_kind.currentIndexChanged.connect(self._on_sched_kind_changed)
         self.sched_kind.activated.connect(self._mark_sched_user_modified)
         timing_form.addRow("Frequency:", self.sched_kind)
@@ -5012,10 +5013,16 @@ class HarnessMainWindow(QMainWindow):
         self.sched_cycle_pause.valueChanged.connect(self._mark_sched_user_modified)
         timing_form.addRow(self.sched_cycle_pause_lbl, self.sched_cycle_pause)
 
+        self.sched_stop_when_done = QCheckBox("Stop when the project is complete and return to chat")
+        self.sched_stop_when_done.toggled.connect(self._on_sched_timing_changed)
+        self.sched_stop_when_done.toggled.connect(self._mark_sched_user_modified)
+        timing_form.addRow("", self.sched_stop_when_done)
+
         self.sched_infinite_banner = QLabel(
-            "Infinite Mode (experimental) starts with Run Now and opens a fresh session each cycle. "
-            "Save changes to apply them next cycle without interrupting the current one. "
-            "Use Stop Run or Ctrl+C to cancel. Three consecutive failed cycles stop the run."
+            "Leave unchecked to keep improving the project until you click Stop Run. "
+            "Check it to work toward the goals in your prompt, notify you when the agent reports them complete, "
+            "and open the final session in OpenCode chat. Saved changes apply next cycle. "
+            "Three consecutive failures stop either mode."
         )
         self.sched_infinite_banner.setWordWrap(True)
         self.sched_infinite_banner.setObjectName("bannerWarn")
@@ -5241,7 +5248,8 @@ class HarnessMainWindow(QMainWindow):
                 "time": self.sched_time.time().toString("HH:mm"),
             }
         if kind == "infinite":
-            return {"kind": "infinite", "cycle_pause_seconds": self.sched_cycle_pause.value()}
+            return {"kind": "infinite", "cycle_pause_seconds": self.sched_cycle_pause.value(),
+                    "stop_when_done": self.sched_stop_when_done.isChecked()}
         return {"kind": "cron", "cron": self.sched_cron.text().strip()}
 
     def _sched_current_state(self) -> dict:
@@ -5256,6 +5264,7 @@ class HarnessMainWindow(QMainWindow):
             "date": self.sched_date.date().toString("yyyy-MM-dd"),
             "cron": self.sched_cron.text().strip(),
             "cycle_pause": self.sched_cycle_pause.value(),
+            "stop_when_done": self.sched_stop_when_done.isChecked(),
             "project": self._resolve_sched_project_path(),
             "prompt": self.sched_prompt.toPlainText().replace("\r\n", "\n").replace("\r", "\n").strip(),
             "stack": str(self.sched_stack.currentData() or hsched.DEFAULT_STACK),
@@ -5353,6 +5362,7 @@ class HarnessMainWindow(QMainWindow):
         self.sched_cron.setVisible(show_cron)
         self.sched_cycle_pause_lbl.setVisible(show_infinite)
         self.sched_cycle_pause.setVisible(show_infinite)
+        self.sched_stop_when_done.setVisible(show_infinite)
         self.sched_infinite_banner.setVisible(show_infinite)
 
         self._update_sched_trigger_preview()
@@ -5545,10 +5555,44 @@ class HarnessMainWindow(QMainWindow):
         self._sched_set_combo_data(self.sched_api_profile, prev_profile)
         self.sched_api_profile.blockSignals(False)
 
+    def _read_sched_run_state(self) -> None:
+        previous = self._sched_state
+        self._sched_state = hsched.load_schedule_state()
+        for entry in self._sched_entries:
+            sid = entry["id"]
+            state = self._sched_state.get(sid) or {}
+            if (state.get("status") == "project_complete" and state.get("chat_session")
+                    and state.get("chat_revision") == entry.get("revision")
+                    and state["chat_session"] != (previous.get(sid) or {}).get("chat_session")):
+                QTimer.singleShot(0, partial(self._sched_completion_notice, entry, state))
+
+    def _sched_completion_notice(self, entry: dict, state: dict) -> None:
+        sid = entry["id"]
+        if (self._sched_state.get(sid) or {}).get("chat_session") != state["chat_session"]:
+            return
+        box = QMessageBox(self)
+        box.setWindowTitle("Project complete")
+        box.setTextFormat(Qt.PlainText)
+        box.setText(f"The agent reports that {entry['name']} is complete. Infinite Mode has stopped.")
+        if state.get("chat_in_terminal"):
+            box.setInformativeText("Continue chatting in the OpenCode window.")
+            box.setStandardButtons(QMessageBox.Ok)
+        else:
+            box.setInformativeText(f"Continue in the final OpenCode session now or run harness schedule chat {sid} later.")
+            open_button = box.addButton("Open chat", QMessageBox.AcceptRole)
+            box.addButton("Later", QMessageBox.RejectRole)
+        QApplication.alert(self)
+        box.exec()
+        if not state.get("chat_in_terminal") and box.clickedButton() == open_button:
+            ok, message = spawn_in_terminal(["schedule", "chat", sid])
+            if not ok:
+                QMessageBox.warning(self, "Could not open chat", message)
+
     def _sched_format_last_run_label(self, st: dict) -> str:
         if not st:
             return "No runs recorded yet."
-        parts = [f"Status: {st.get('status', '—')}"]
+        status = str(st.get("status") or "—").replace("project_complete", "Project complete")
+        parts = [f"Status: {status}"]
         when = st.get("last_finished_at") or st.get("last_started_at")
         if when:
             parts.append(str(when))
@@ -5570,6 +5614,7 @@ class HarnessMainWindow(QMainWindow):
             self.sched_date,
             self.sched_cron,
             self.sched_cycle_pause,
+            self.sched_stop_when_done,
             self.sched_project,
             self.sched_prompt,
             self.sched_stack,
@@ -5604,6 +5649,7 @@ class HarnessMainWindow(QMainWindow):
             self.sched_date.setDate(QDate.currentDate())
             self.sched_cron.setText("0 9 * * 1-5")
             self.sched_cycle_pause.setValue(hsched.DEFAULT_CYCLE_PAUSE_SECONDS)
+            self.sched_stop_when_done.setChecked(False)
             if self.sched_project.count() > 0:
                 self.sched_project.setCurrentIndex(0)
             else:
@@ -5639,6 +5685,7 @@ class HarnessMainWindow(QMainWindow):
             parsed_d = QDate.fromString(d_str, "yyyy-MM-dd")
             self.sched_date.setDate(parsed_d if parsed_d.isValid() else QDate.currentDate())
             self.sched_cron.setText(str(spec.get("cron") or ""))
+            self.sched_stop_when_done.setChecked(bool(spec.get("stop_when_done")))
             self.sched_cycle_pause.setValue(
                 int(spec.get("cycle_pause_seconds") or hsched.DEFAULT_CYCLE_PAUSE_SECONDS)
             )
@@ -5738,7 +5785,7 @@ class HarnessMainWindow(QMainWindow):
             self.sched_table.setRowCount(0)
             self.sched_table.blockSignals(False)
             return
-        self._sched_state = hsched.load_schedule_state()
+        self._read_sched_run_state()
         enabled_ids = [s["id"] for s in self._sched_entries if s.get("enabled")]
         self._sched_next_runs = (
             hsched.get_next_runs_systemd(enabled_ids)
@@ -5812,7 +5859,7 @@ class HarnessMainWindow(QMainWindow):
                 when_item.setToolTip(f"{when_text}\nNext run: {nxt}")
             self.sched_table.setItem(row, 2, when_item)
 
-            last_status = str(st.get("status") or "—")
+            last_status = str(st.get("status") or "—").replace("project_complete", "Project complete")
             last_ts = str(st.get("last_finished_at") or st.get("last_started_at") or "")
             last_text = f"{last_status} ({last_ts[:16].replace('T', ' ')})" if last_ts else last_status
             last_item = QTableWidgetItem(last_text)
@@ -6302,7 +6349,7 @@ class HarnessMainWindow(QMainWindow):
 
     def _sched_poll_active(self) -> None:
         proc_running = self.sched_proc is not None and self.sched_proc.state() != QProcess.NotRunning
-        self._sched_state = hsched.load_schedule_state()
+        self._read_sched_run_state()
         any_active = False
         for row, entry in enumerate(self._sched_entries):
             sid = entry["id"]
@@ -6323,7 +6370,7 @@ class HarnessMainWindow(QMainWindow):
             st = self._sched_state.get(sid) or {}
             last_item = self.sched_table.item(row, 3)
             if last_item is not None:
-                last_status = str(st.get("status") or "—")
+                last_status = str(st.get("status") or "—").replace("project_complete", "Project complete")
                 last_ts = str(st.get("last_finished_at") or st.get("last_started_at") or "")
                 last_item.setText(f"{last_status} ({last_ts[:16].replace('T', ' ')})" if last_ts else last_status)
 
