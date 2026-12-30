@@ -5458,7 +5458,7 @@ def update_harness(workspace: Optional[Path] = None, auto_confirm: bool = False)
 
     Works for both standard GitHub installs (fast-forward) and personal installs
     (merges origin/master while preserving local personal branch commits).
-    Refuses to run when uncommitted changes exist and auto-aborts on merge conflicts.
+    Allows untracked custom agents and auto-aborts on merge conflicts.
     """
     repo_dir = (workspace or WORKSPACE).resolve()
     if shutil.which("git") is None:
@@ -5541,17 +5541,14 @@ def update_harness(workspace: Optional[Path] = None, auto_confirm: bool = False)
 
     if behind == 0:
         note = f" ({ahead} local commit(s) ahead of {upstream})" if ahead > 0 else ""
-        if local_origin_dirty:
-            msg = (
-                f"No new commits on {upstream} ({branch} @ {short_sha}){note}, "
-                f"but local origin ({origin_path}) has {len(local_origin_dirty)} uncommitted file(s). "
-                "Commit them in the dev repo first, then re-run Update Harness."
-            )
-            hs.notice(msg)
-            return (False, msg)
         _record_successful_update(repo_dir, upstream)
         msg = f"Harness is already up to date ({branch} @ {short_sha}){note}."
         print(msg)
+        if local_origin_dirty:
+            hs.notice(
+                f"NOTE: Local origin ({origin_path}) has {len(local_origin_dirty)} uncommitted file(s). "
+                "Only committed changes are available to the updater."
+            )
         return (True, msg)
 
     if local_origin_dirty:
@@ -5567,9 +5564,18 @@ def update_harness(workspace: Optional[Path] = None, auto_confirm: bool = False)
     if behind > 15:
         print(f"  ... and {behind - 15} more commit(s)")
 
-    status_res = _run_git(repo_dir, "status", "--porcelain")
-    if status_res.stdout.strip():
-        msg = "Uncommitted local changes detected. Commit or stash them before updating."
+    status_res = _run_git(repo_dir, "status", "--porcelain", "--untracked-files=all")
+    if status_res.returncode != 0:
+        msg = f"Cannot check local changes in {repo_dir}: {status_res.stderr.strip()}"
+        hs.notice(f"ERROR: {msg}")
+        return (False, msg)
+    # Harness creates local agent files. Git still refuses an incoming file at the same path.
+    blockers = [
+        line for line in status_res.stdout.splitlines()
+        if not re.fullmatch(r"\?\? \.opencode/agents/[^/]+\.md", line)
+    ]
+    if blockers:
+        msg = f"Uncommitted changes in {repo_dir}. Commit or stash them before updating:\n" + "\n".join(blockers)
         hs.notice(f"\nWARNING: {msg}")
         return (False, msg)
 
@@ -5596,9 +5602,9 @@ def update_harness(workspace: Optional[Path] = None, auto_confirm: bool = False)
             return (False, "cancelled")
 
     if ahead == 0:
-        merge_res = _run_git(repo_dir, "merge", "--ff-only", upstream)
+        merge_res = _run_git(repo_dir, "merge", "--ff-only", "--no-overwrite-ignore", upstream)
     else:
-        merge_res = _run_git(repo_dir, "merge", "--no-edit", upstream)
+        merge_res = _run_git(repo_dir, "merge", "--no-edit", "--no-overwrite-ignore", upstream)
 
     if merge_res.returncode != 0:
         _run_git(repo_dir, "merge", "--abort")
