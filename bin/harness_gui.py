@@ -7012,8 +7012,8 @@ class HarnessMainWindow(QMainWindow):
         form.setLabelAlignment(Qt.AlignRight)
 
         self.set_interface = QComboBox()
-        self.set_interface.addItem("Terminal Menu (text, default)", "cli")
-        self.set_interface.addItem("Desktop App (windowed)", "frontend")
+        self.set_interface.addItem("Desktop App (windowed, default)", "frontend")
+        self.set_interface.addItem("Terminal Menu (text)", "cli")
         self.set_interface.setToolTip(
             "Choose which interface opens when you launch Harness: the text-based Terminal Menu or this windowed Desktop App."
         )
@@ -7433,7 +7433,7 @@ class HarnessMainWindow(QMainWindow):
 
     def _current_settings_state(self) -> dict:
         return {
-            "interface": self.set_interface.currentData() or "cli",
+            "interface": self.set_interface.currentData() or "frontend",
             "theme": self.set_theme.currentData() or "harness",
             "stack": self.set_stack.currentData() or "team",
             "local_model": self.set_local_model.currentData() or "",

@@ -4662,30 +4662,26 @@ def run_setup_wizard(
         print("  Not needed on this platform.")
 
     # Step 4/5: Optional Desktop GUI (PySide6)
-    section("Step 4/5 — Visual Desktop App (Optional)")
+    section("Step 4/5 — Visual Desktop App (Default)")
     env_cfg = _load_harness_env()
     if not env_cfg.get("INTERFACE") or force:
         install_gui = _ask_yes_no(
-            "Install the visual Desktop App (windowed interface) now? "
-            "(Optional — skip to use the text menu in terminal)",
-            default_yes=False,
+            "Install the visual Desktop App (default windowed interface) now? "
+            "(Say no to use the text menu in terminal)",
+            default_yes=True,
         )
         if install_gui:
             pyside_ok = _setup_desktop_app()
             if not pyside_ok:
-                notice("WARNING: Visual Desktop App could not be set up. Using the terminal text menu as default.")
-            use_gui_default = pyside_ok and _ask_yes_no(
-                "Open the visual Desktop App by default when you launch Harness?",
-                default_yes=True,
-            )
-            chosen_iface = "frontend" if use_gui_default else "cli"
+                notice("WARNING: Visual Desktop App could not be set up. Using the terminal text menu as fallback.")
+            chosen_iface = "frontend" if pyside_ok else "cli"
             _save_harness_env_key("INTERFACE", chosen_iface)
             field("Default mode", "Visual Desktop App" if chosen_iface == "frontend" else "Terminal text menu")
         else:
             _save_harness_env_key("INTERFACE", "cli")
             print("  Using the terminal text menu (you can switch to the visual Desktop App anytime in Settings).")
     else:
-        saved_iface = env_cfg.get("INTERFACE", "cli")
+        saved_iface = env_cfg.get("INTERFACE", "frontend")
         field("Saved mode", {"frontend": "Visual Desktop App", "cli": "Terminal text menu"}.get(saved_iface, saved_iface))
 
     # Step 5/5: Starter / recommended model download (optional)

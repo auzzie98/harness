@@ -415,7 +415,7 @@ def get_compute_mode(cfg: dict[str, str]) -> str:
 
 
 def get_interface(cfg: dict[str, str]) -> str:
-    return "frontend" if (cfg.get("INTERFACE") or "").strip().lower() == "frontend" else "cli"
+    return "cli" if (cfg.get("INTERFACE") or "").strip().lower() == "cli" else "frontend"
 
 
 def is_splash_enabled(cfg: Optional[dict[str, str]] = None) -> bool:
@@ -436,13 +436,13 @@ def _change_interface() -> None:
     hs.section("Interface Mode")
     hs.field("Current", get_interface(cfg))
     print("")
-    hs.option(1, "cli       (terminal menu, default)")
-    hs.option(2, "frontend  (standalone Qt desktop app)")
+    hs.option(1, "frontend  (standalone Qt desktop app, default)")
+    hs.option(2, "cli       (terminal menu)")
     choice = _read_prompt("Choose [1-2]: ").strip()
     if choice not in ("1", "2"):
         hs.notice("WARNING: Invalid selection. No change made.")
         return
-    cfg = update_env_vars({"INTERFACE": "cli" if choice == "1" else "frontend"})
+    cfg = update_env_vars({"INTERFACE": "frontend" if choice == "1" else "cli"})
     hs.notice(f"Interface updated to: {cfg['INTERFACE']}")
     if cfg["INTERFACE"] == "frontend":
         ans = _read_prompt("Launch standalone desktop app now? [Y/n]: ").strip().lower()
