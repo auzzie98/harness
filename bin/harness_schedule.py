@@ -727,6 +727,8 @@ def _report_text(text: str) -> str:
     text = re.sub(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]", "", text)
     # Text-mode runs can include tool output before the final answer.
     report = text.rpartition("\n## Work report\n")[-1]
+    # Some providers return a serialized tool call after the visible message.
+    report = re.split(r"<\|start\|>assistant|<atem:function_calls>|<atem:invoke\b", report, maxsplit=1)[0]
     return redact_output(report).strip()[-REPORT_CHARS:]
 
 
@@ -775,40 +777,60 @@ def _history_data(schedule: dict) -> dict:
     return data
 
 
-def project_tracker(schedule: dict) -> list[dict]:
-    """Agent updates, oldest first, scoped to this project and schedule lifetime."""
-    if not _history_path(schedule["id"]).exists():
-        return []
-    data = _history_data(schedule)
-    updates = data.get("progress", [])
-    if not isinstance(updates, list):
-        raise ValueError("Invalid tracker data.")
-    return [u for u in updates if isinstance(u, dict) and u.get("project") == schedule["project"]
-            and isinstance(u.get("percent"), int) and 0 <= u["percent"] <= 100
-            and isinstance(u.get("note"), str) and isinstance(u.get("time"), str)]
+def tracker_filename(schedule_id: str) -> str:
+    if not VALID_ID_RE.fullmatch(schedule_id):
+        raise ValueError("Invalid schedule ID.")
+    return f"HARNESS-{schedule_id}.md"
 
 
-def record_progress(schedule: dict, percent: int, note: str, *, session: str) -> None:
-    sid = schedule["id"]
-    note = redact_output(" ".join(note.split()))[:600]
-    if not note or _has_control_chars(note) or not 0 <= percent <= 100:
-        raise ValueError("Provide a project percentage from 0 to 100 and a short task update.")
-    with _file_lock(SCHEDULES_FILE):
-        with _file_lock(SCHEDULE_STATE_FILE):
-            current = get_schedule(sid)
-            state = load_schedule_state().get(sid, {})
-            if (not session or state.get("tracker_session") != session or state.get("status") != "running"
-                    or not current or current["created_at"] != schedule["created_at"]
-                    or current["project"] != schedule["project"] or not is_schedule_running(sid)):
-                raise ValueError("No matching active scheduled session.")
-            data = _history_data(schedule)
-            updates = data.setdefault("progress", [])
-            if not isinstance(updates, list):
-                raise ValueError("Invalid tracker data.")
-            updates.append({"project": schedule["project"], "time": _utc_now_iso(),
-                            "cycle": state.get("cycle"), "percent": percent, "note": note})
-            data["progress"] = updates[-200:]
-            _atomic_write(_history_path(sid), json.dumps(data, ensure_ascii=False) + "\n")
+def tracker_draft(prompt: str) -> str:
+    """Preview the saved scope without creating files or claiming work is complete."""
+    tasks = []
+    first_line = ""
+    for line in redact_output(prompt).splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        first_line = first_line or line
+        item = re.match(r"^(?:[-*+]|\d+[.)])\s+(?:\[[ xX]\]\s+)?(.+)$", line)
+        if item:
+            tasks.append(item[1])
+    return "\n".join(f"☐  {task}" for task in (tasks or [first_line]) if task)
+
+
+def project_tracker(schedule: dict) -> tuple[str, int, int]:
+    """Return the ordered Markdown checklist, checked count and task count."""
+    path = Path(schedule["project"]) / tracker_filename(schedule["id"])
+    if path.is_symlink():
+        raise ValueError("The project checklist cannot be a symlink.")
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    except FileNotFoundError:
+        return "", 0, 0
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise ValueError("Invalid project checklist file.")
+        raw = stream.read(65537)
+    if len(raw) > 65536:
+        raise ValueError("The project checklist exceeds 64 KiB.")
+    lines = []
+    done = total = 0
+    fenced = False
+    for line in raw.decode("utf-8", errors="replace").splitlines():
+        if line.lstrip().startswith(("```", "~~~")):
+            fenced = not fenced
+        if fenced:
+            continue
+        match = re.match(r"^(\s*)(?:[-*+]|\d+[.)])\s+\[([ xX])\]\s+(.+)$", line)
+        if match:
+            checked = match[2].lower() == "x"
+            total += 1
+            done += int(checked)
+            lines.append(f"{match[1]}- [{'x' if checked else ' '}] {match[3]}")
+        elif re.match(r"^#{1,6}\s+\S", line):
+            lines.append(line)
+    return redact_output("\n".join(lines)), done, total
 
 
 def record_schedule_work(schedule: dict, cycle: int, agents: tuple, code: int, report: str) -> None:
@@ -836,7 +858,7 @@ def schedule_history(schedule: dict, *, for_agent: bool = False) -> str:
         title = f"{item.get('time')} · {item.get('status')} · {item.get('stack')}{cycle}"
         if isinstance(item.get("agents"), list):
             title += "\nRoster: " + ", ".join(map(str, item["agents"]))
-        report = str(item.get("report", "")) or "(No final report.)"
+        report = _report_text(str(item.get("report", ""))) or "(No final report.)"
         if for_agent and not str(item.get("status")).startswith("completed"):
             report = "Incomplete attempt. Check the workspace for partial changes."
         sections.append(title + "\n" + report)
@@ -1462,7 +1484,6 @@ def record_run_start(schedule_id: str, pid: int, log_path: Optional[Path], *,
         "last_log": str(log_path) if log_path is not None else "",
     }
     payload["cycle"] = cycle
-    payload["tracker_session"] = ""
     if cycle is None:
         payload["finish_requested"] = False
     _update_schedule_state(schedule_id, payload)
@@ -1512,7 +1533,6 @@ def record_run_finish(
             "last_log": str(log_path) if log_path is not None else "",
             "last_summary": clean_summary,
             "finish_requested": False,
-            "tracker_session": "",
             "chat_session": chat_session,
             "chat_revision": chat_revision,
             "chat_in_terminal": chat_in_terminal,
@@ -2595,7 +2615,7 @@ def _print_sync_result(res: dict) -> None:
 
 def _public_run_state(state: dict) -> dict:
     # Old summaries may predate the current redaction rules.
-    public = {k: v for k, v in state.items() if k not in ("launch_token", "chat_session", "tracker_session")}
+    public = {k: v for k, v in state.items() if k not in ("launch_token", "chat_session")}
     if public.get("last_summary"):
         public["last_summary"] = redact_output(str(public["last_summary"]))
     return public
@@ -2649,11 +2669,6 @@ def run_schedule_cli(
     )
     sub = parser.add_subparsers(dest="action")
 
-    if agent_mode:
-        progress = sub.add_parser("progress", help="Record progress on the active scheduled project")
-        progress.add_argument("percent", type=int)
-        progress.add_argument("note")
-
     p_list = sub.add_parser("list", help="List scheduled tasks")
     p_list.add_argument("--json", action="store_true", help="Output JSON")
 
@@ -2687,9 +2702,11 @@ def run_schedule_cli(
     sub.add_parser("resume", help="Re-enable OS timers for saved enabled schedules")
 
     if allow_run and not agent_mode:
-        p_chat = sub.add_parser("chat", help="Resume the completed project's final session as normal chat")
+        p_chat = sub.add_parser("chat", help="Open normal chat with a saved project or its final session")
         p_chat.add_argument("id", help="Schedule id")
-        p_chat.add_argument("--report", action="store_true", help="Start chat with a project status report")
+        chat_mode = p_chat.add_mutually_exclusive_group()
+        chat_mode.add_argument("--project", action="store_true", help="Open a fresh interactive chat with saved schedule context")
+        chat_mode.add_argument("--report", action="store_true", help="Start chat with a project status report")
         p_history = sub.add_parser("history", help="Show the schedule's saved work history")
         p_history.add_argument("id", help="Schedule id")
         p_app = sub.add_parser("approve", help="Approve and enable a pending agent-created schedule")
@@ -2741,13 +2758,6 @@ def run_schedule_cli(
                 raise ValueError(f"'{action}' is owner-only. Agent proposals remain pending owner approval.")
             if allowed_stacks is None:
                 allowed_stacks = {"team", "dual"}
-        if action == "progress" and agent_mode:
-            schedule = get_schedule(os.environ.get("HARNESS_SCHEDULE_RUN_ID", ""))
-            if not schedule or Path(schedule["project"]).resolve() != scope:
-                raise ValueError("Progress updates require the active scheduled project directory.")
-            record_progress(schedule, args.percent, args.note, session=os.environ.get("HARNESS_TRACKER_SESSION", ""))
-            print("Project tracker updated.")
-            return 0
         if action == "list":
             master_on, schedules = _read_store_unlocked()
             state = load_schedule_state()
@@ -3057,7 +3067,7 @@ def run_schedule_cli(
             return 0 if ok else 1
 
         if action == "chat" and allow_run and not agent_mode and run_handler is not None:
-            return int(run_handler(args.id, chat=True, report=args.report))
+            return int(run_handler(args.id, chat=True, report=args.report, project_chat=args.project))
 
         if action == "run" and allow_run:
             if run_handler is None:

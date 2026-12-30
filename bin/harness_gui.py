@@ -5164,10 +5164,14 @@ class HarnessMainWindow(QMainWindow):
         # Keep progress visible above both the logs and the tracker.
         self.sched_progress = QProgressBar()
         self.sched_progress.setRange(0, 100)
-        self.sched_progress.setToolTip("The agent estimates overall project progress after each task.")
+        self.sched_progress.setToolTip("Checked tasks divided by all tasks in the project checklist.")
         self.sched_progress.setAlignment(Qt.AlignCenter)
         ed_layout.addWidget(self.sched_progress)
         self.sched_run_tabs = QTabWidget()
+        self.btn_sched_chat = QPushButton("Open Project Chat")
+        self.btn_sched_chat.setToolTip("Discuss the saved scope in a fresh normal session with this schedule’s agents, models and history.")
+        self.btn_sched_chat.clicked.connect(self._sched_project_chat)
+        self.sched_run_tabs.setCornerWidget(self.btn_sched_chat)
         log_box = QWidget()
         log_layout = QVBoxLayout(log_box)
         log_hdr = QHBoxLayout()
@@ -5193,7 +5197,12 @@ class HarnessMainWindow(QMainWindow):
         self.sched_run_tabs.addTab(log_box, "Last Run && Log")
         self.sched_tracker = QPlainTextEdit()
         self.sched_tracker.setReadOnly(True)
-        self.sched_tracker.setMinimumHeight(140)
+        self.sched_tracker.setMinimumHeight(170)
+        self.sched_tracker.setStyleSheet("font-size: 14px; padding: 8px;")
+        self._tracker_timer = QTimer(self)
+        self._tracker_timer.setInterval(2000)
+        self._tracker_timer.timeout.connect(self._sched_refresh_tracker)
+        self.sched_run_tabs.currentChanged.connect(self._sched_tracker_tab_changed)
         self.sched_run_tabs.addTab(self.sched_tracker, "Project Tracker")
         ed_layout.addWidget(self.sched_run_tabs, 1)
 
@@ -5511,6 +5520,7 @@ class HarnessMainWindow(QMainWindow):
         self.btn_sched_delete.setEnabled(has_existing and not sel_active)
         self.btn_sched_reload_log.setEnabled(has_existing)
         self.btn_sched_history.setEnabled(has_existing)
+        self.btn_sched_chat.setEnabled(has_existing and bool((self._sched_original or {}).get("approved")))
 
     def _sched_refresh_option_combos(self) -> None:
         prev_guard = self._sched_guarding
@@ -6219,34 +6229,52 @@ class HarnessMainWindow(QMainWindow):
         dialog.exec()
         dialog.deleteLater()
 
+    def _sched_project_chat(self) -> None:
+        sid = self._sched_editing_id
+        if not sid:
+            return
+        if self._sched_dirty() and QMessageBox.question(
+            self, "Open Project Chat", "Open chat using the last saved settings? Your edits will stay in the form.",
+            QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Cancel,
+        ) != QMessageBox.Yes:
+            return
+        ok, msg = spawn_in_terminal(["schedule", "chat", sid, "--project"])
+        if not ok:
+            QMessageBox.warning(self, "Open Project Chat", msg)
+
+    def _sched_tracker_tab_changed(self, index: int) -> None:
+        if self.sched_run_tabs.widget(index) == self.sched_tracker:
+            self._sched_refresh_tracker()
+            self._tracker_timer.start()
+        else:
+            self._tracker_timer.stop()
+
     def _sched_refresh_tracker(self) -> None:
         sid = self._sched_editing_id
         entry = next((s for s in self._sched_entries if s["id"] == sid), None)
-        state = self._sched_state.get(sid) or {}
-        percent = None
+        done = total = 0
         text = "Save a schedule to start tracking its project."
         if entry:
+            filename = hsched.tracker_filename(sid)
             try:
-                updates = hsched.project_tracker(entry)
-                lines = []
-                for update in reversed(updates):
-                    cycle = f"  ·  Cycle #{update['cycle']}" if update.get("cycle") else ""
-                    lines.append(f"{update['percent']}%  ·  {update['time']}{cycle}\n{update['note']}")
-                if updates:
-                    percent = updates[-1]["percent"]
-                if state.get("status") == "project_complete" and state.get("chat_revision") == entry["revision"]:
-                    percent = 100
-                text = "\n\n".join(lines) or "Waiting for the agent’s first task update."
-                if not updates:
-                    reports = hsched.schedule_history(entry)
-                    if reports:
-                        text += "\n\nRecent work reports\n" + reports[:3500]
-            except (OSError, ValueError, KeyError, TypeError) as exc:
-                text = f"Cannot read project tracker: {exc}"
-        self.sched_progress.setFormat("Project progress  %p%" if percent is not None else "No estimate yet")
-        self.sched_progress.setValue(percent or 0)
+                checklist, done, total = hsched.project_tracker(entry)
+                text = f"{filename}\n\n"
+                if total:
+                    text += checklist.replace("- [x] ", "☑  ").replace("- [ ] ", "☐  ")
+                else:
+                    text += ("Draft from saved scope · Unverified\n"
+                             "The developer can refine this plan in the project checklist.\n\n"
+                             + hsched.tracker_draft(entry["prompt"]))
+            except (OSError, ValueError) as exc:
+                text = f"Cannot read project checklist: {exc}"
+        self.sched_progress.setFormat(f"{done} of {total} tasks complete  ·  %p%" if total else "No tasks yet")
+        percent = round(100 * done / total) if total else 0
+        self.sched_progress.setValue(min(percent, 99) if done < total else percent)
         if self.sched_tracker.toPlainText() != text:
+            scroll = self.sched_tracker.verticalScrollBar()
+            position = scroll.value()
             self.sched_tracker.setPlainText(text)
+            scroll.setValue(position)
 
     def _sched_reload_log(self) -> None:
         sid = self._sched_editing_id
@@ -6411,7 +6439,8 @@ class HarnessMainWindow(QMainWindow):
     def _sched_poll_active(self) -> None:
         proc_running = self.sched_proc is not None and self.sched_proc.state() != QProcess.NotRunning
         self._read_sched_run_state()
-        self._sched_refresh_tracker()
+        if not self._tracker_timer.isActive():
+            self._sched_refresh_tracker()
         any_active = False
         for row, entry in enumerate(self._sched_entries):
             sid = entry["id"]
