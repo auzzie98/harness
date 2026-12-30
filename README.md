@@ -48,7 +48,7 @@ Harness turns your machine into a structured, least-privilege AI engineering tea
 
 ### Full Desktop & CLI Walkthrough (2m 30s)
 
-https://github.com/user-attachments/assets/6d3b4b2e-2824-4bab-ae10-8f231816c017
+https://github.com/user-attachments/assets/6aed2304-5e5d-4354-acc6-e38dad8a364c
 
 <sub>Configuring a custom coding team in the Desktop GUI, inspecting agent permissions, browsing the model catalog, and handing off to the Terminal CLI.</sub>
 
