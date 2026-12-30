@@ -28,7 +28,7 @@ if str(SCRIPT_DIR) not in sys.path:
 
 try:
     from PySide6.QtCore import QEvent, QPoint, QProcess, QProcessEnvironment, Qt, QThread, Signal
-    from PySide6.QtGui import QIcon, QKeyEvent, QPixmap
+    from PySide6.QtGui import QIcon, QKeyEvent, QPixmap, QTextCursor
     from PySide6.QtWidgets import (
         QApplication,
         QButtonGroup,
@@ -285,6 +285,32 @@ QCheckBox {
 QCheckBox:disabled {
     color: #5f6778;
 }
+QCheckBox::indicator:indeterminate {
+    background-color: #6b4e1d;
+    border: 1px solid #d49b3e;
+    border-radius: 3px;
+}
+QCheckBox[scoped="true"]:disabled {
+    color: #e6c281;
+}
+QFrame#emptyCard {
+    background-color: #14171d;
+    border: 1px solid #2b303b;
+    border-radius: 4px;
+}
+QFrame#starterRow {
+    background-color: #191d25;
+    border: 1px solid #2b303b;
+    border-radius: 4px;
+}
+QFrame#emptyCard QLabel, QFrame#starterRow QLabel {
+    background-color: transparent;
+}
+QPlainTextEdit#cmdPreview {
+    background-color: #14171d;
+    color: #c8d2e3;
+    font-family: monospace;
+}
 QStatusBar {
     background-color: #121419;
     border-top: 1px solid #2b303b;
@@ -507,6 +533,32 @@ QCheckBox::indicator:checked {
     background-color: #5CECC0;
     border-color: #6FF7C7;
 }
+QCheckBox::indicator:indeterminate {
+    background-color: #4A3520;
+    border: 1px solid #E3A052;
+    border-radius: 3px;
+}
+QCheckBox[scoped="true"]:disabled {
+    color: #F0C484;
+}
+QFrame#emptyCard {
+    background-color: #110D22;
+    border: 1px solid #2D2357;
+    border-radius: 4px;
+}
+QFrame#starterRow {
+    background-color: #181332;
+    border: 1px solid #2D2357;
+    border-radius: 4px;
+}
+QFrame#emptyCard QLabel, QFrame#starterRow QLabel {
+    background-color: transparent;
+}
+QPlainTextEdit#cmdPreview {
+    background-color: #110D22;
+    color: #D2CCE8;
+    font-family: monospace;
+}
 QRadioButton::indicator {
     width: 14px;
     height: 14px;
@@ -661,6 +713,29 @@ def _missing_env_denies(rules: list[dict]) -> list[str]:
     return missing
 
 
+UTILITY_ROLES = {"Prompter", "Session Trace", "prompter", "session-trace"}
+
+
+def _format_scoped_resources(resources: list[str]) -> str:
+    """Compact human-readable summary of scoped resource patterns (e.g. 'TASKS.md only')."""
+    cleaned = [r.strip() for r in resources if r and r.strip()]
+    if not cleaned:
+        return "scoped"
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for res in cleaned:
+        base = res[2:] if res.startswith("*/") else res
+        if base in seen:
+            continue
+        seen.add(base)
+        deduped.append(base)
+    if len(deduped) == 1:
+        return f"{deduped[0]} only"
+    if len(deduped) == 2:
+        return f"{deduped[0]}, {deduped[1]} only"
+    return f"{deduped[0]}, {deduped[1]} +{len(deduped) - 2} more"
+
+
 def _parse_agent(path: Path) -> dict:
     text = path.read_text(encoding="utf-8")
     _, lines, _, _, _ = _split_agent(text)
@@ -676,6 +751,10 @@ def _parse_agent(path: Path) -> dict:
     rules = block["rules"] if block else []
     tools = [t for t in [*EDITABLE_TOOLS, "subagent"] if _allows(rules, t)]
     scoped = [t for t in tools if not any(r.get("resource") == "*" for r in _allows(rules, t))]
+    scoped_tool_resources = {
+        t: [str(r.get("resource") or "") for r in _allows(rules, t) if str(r.get("resource") or "")]
+        for t in scoped
+    }
     broad_rules = [
         (str(r.get("action") or ""), str(r.get("resource") or ""))
         for r in rules
@@ -700,6 +779,7 @@ def _parse_agent(path: Path) -> dict:
         "max_tokens": int(tok_s) if tok_s else 4096,
         "tools": tools,
         "scoped_tools": scoped,
+        "scoped_tool_resources": scoped_tool_resources,
         "skills": [r.get("resource", "") for r in _allows(rules, "skill")],
         "broad_rules": broad_rules,
         "hard_rules": hard_rules,
@@ -727,6 +807,7 @@ def load_agents() -> list[dict]:
                     "max_tokens": 4096,
                     "tools": [],
                     "scoped_tools": [],
+                    "scoped_tool_resources": {},
                     "skills": [],
                     "broad_rules": [],
                     "hard_rules": [],
@@ -1659,8 +1740,9 @@ class _ModelDialog(QDialog):
 
 
 class ModelCatalogDialog(_ModelDialog):
-    def __init__(self, parent: QWidget) -> None:
+    def __init__(self, parent: QWidget, initial_model_id: str = "") -> None:
         super().__init__(parent)
+        self._initial_model_id = initial_model_id
         self.setWindowTitle("Browse & Download Models")
         self.setMinimumSize(860, 560)
         self._models: list[dict] = []
@@ -1742,6 +1824,13 @@ class ModelCatalogDialog(_ModelDialog):
         self.search.textChanged.connect(self._apply_filter)
         self.table.itemSelectionChanged.connect(self._show_selected)
         self._refresh()
+        if self._initial_model_id:
+            for row, m in enumerate(self._models):
+                if m.get("id") == self._initial_model_id:
+                    self.table.selectRow(row)
+                    self.table.scrollToItem(self.table.item(row, 0))
+                    self._show_selected()
+                    break
 
     def _selected(self) -> Optional[dict]:
         rows = self.table.selectionModel().selectedRows()
@@ -2426,14 +2515,14 @@ class HarnessMainWindow(QMainWindow):
         self.launch_local_model.setToolTip(
             "Local AI model to run on your PC (used in Local and Hybrid API modes)."
         )
-        self.launch_local_model.currentIndexChanged.connect(self._update_launch_preview)
+        self.launch_local_model.currentIndexChanged.connect(self._on_launch_target_changed)
         form.addRow("Local Model:", self.launch_local_model)
 
         self.launch_api_profile = QComboBox()
         self.launch_api_profile.setToolTip(
             "Saved cloud API provider and key to use (used in Hybrid API and Cloud API modes)."
         )
-        self.launch_api_profile.currentIndexChanged.connect(self._update_launch_preview)
+        self.launch_api_profile.currentIndexChanged.connect(self._on_launch_target_changed)
         form.addRow("API Profile:", self.launch_api_profile)
 
         layout.addWidget(cfg_box)
@@ -2444,25 +2533,28 @@ class HarnessMainWindow(QMainWindow):
 
         cmd_box = QGroupBox("Command Preview")
         cmd_layout = QHBoxLayout(cmd_box)
-        self.launch_cmd_preview = QLineEdit()
+        self.launch_cmd_preview = QPlainTextEdit()
+        self.launch_cmd_preview.setObjectName("cmdPreview")
         self.launch_cmd_preview.setReadOnly(True)
-        self.launch_cmd_preview.setStyleSheet("font-family: monospace;")
+        self.launch_cmd_preview.setLineWrapMode(QPlainTextEdit.WidgetWidth)
+        self.launch_cmd_preview.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.launch_cmd_preview.setFixedHeight(52)
         btn_copy = QPushButton("Copy")
         btn_copy.clicked.connect(self._copy_launch_command)
         cmd_layout.addWidget(self.launch_cmd_preview, 1)
-        cmd_layout.addWidget(btn_copy)
+        cmd_layout.addWidget(btn_copy, 0, Qt.AlignTop)
         layout.addWidget(cmd_box)
 
         actions = QHBoxLayout()
-        btn_launch = QPushButton("Launch Harness in Terminal")
-        btn_launch.setObjectName("primary")
-        btn_launch.clicked.connect(self._launch_session)
+        self.btn_launch = QPushButton("Launch Harness in Terminal")
+        self.btn_launch.setObjectName("primary")
+        self.btn_launch.clicked.connect(self._launch_session)
         btn_open_cli = QPushButton("Switch to Terminal Menu && Exit")
         btn_open_cli.setToolTip("Close this Desktop App and switch back to the text-based Terminal Menu.")
         btn_open_cli.clicked.connect(self._switch_to_cli)
         btn_refresh = QPushButton("Refresh")
         btn_refresh.clicked.connect(self._refresh_all_clicked)
-        actions.addWidget(btn_launch)
+        actions.addWidget(self.btn_launch)
         actions.addWidget(btn_open_cli)
         actions.addStretch(1)
         btn_bug = QPushButton("Copy Bug Report")
@@ -2470,6 +2562,32 @@ class HarnessMainWindow(QMainWindow):
         actions.addWidget(btn_bug)
         actions.addWidget(btn_refresh)
         layout.addLayout(actions)
+
+        self.launch_status_box = QGroupBox("Environment Status && Quick Guide")
+        status_layout = QVBoxLayout(self.launch_status_box)
+        status_layout.setSpacing(6)
+        self.launch_readiness_label = QLabel("")
+        self.launch_readiness_label.setWordWrap(True)
+        self.launch_readiness_label.setObjectName("muted")
+        status_layout.addWidget(self.launch_readiness_label)
+        self.launch_tips_label = QLabel(
+            "• Solo runs 1 main agent (with Prompter & Session Trace utility roles) in Focused mode.\n"
+            "• Dual / Full Team split planning, coding, and review across specialized agents.\n"
+            "• Switch Run Mode between Local (private GGUF models), Hybrid API, or Cloud API at any time."
+        )
+        self.launch_tips_label.setWordWrap(True)
+        self.launch_tips_label.setObjectName("mutedSmall")
+        status_layout.addWidget(self.launch_tips_label)
+        status_actions = QHBoxLayout()
+        self.btn_launch_get_models = QPushButton("Browse / Download Local Models...")
+        self.btn_launch_get_models.clicked.connect(lambda: self._open_model_dialog(ModelCatalogDialog))
+        self.btn_launch_open_models_tab = QPushButton("Open Models && Diagnostics")
+        self.btn_launch_open_models_tab.clicked.connect(lambda: self.tabs.setCurrentIndex(2))
+        status_actions.addWidget(self.btn_launch_get_models)
+        status_actions.addWidget(self.btn_launch_open_models_tab)
+        status_actions.addStretch(1)
+        status_layout.addLayout(status_actions)
+        layout.addWidget(self.launch_status_box)
         layout.addStretch(1)
 
         scroll = QScrollArea()
@@ -2542,6 +2660,11 @@ class HarnessMainWindow(QMainWindow):
         top.addWidget(self.cs_btn_delete)
         vbox.addLayout(top)
 
+        self.cs_routing_note = QLabel("")
+        self.cs_routing_note.setWordWrap(True)
+        self.cs_routing_note.setObjectName("mutedSmall")
+        vbox.addWidget(self.cs_routing_note)
+
         self.cs_rows_scroll = QScrollArea()
         self.cs_rows_scroll.setWidgetResizable(True)
         self.cs_rows_scroll.setMinimumHeight(150)
@@ -2582,19 +2705,63 @@ class HarnessMainWindow(QMainWindow):
         self._cs_id_edited = True
         self._update_launch_preview()
 
+    def _cs_preferred_api_route(self) -> str:
+        selected_pid = str(self.launch_api_profile.currentData() or "").strip()
+        if selected_pid:
+            return f"api:{selected_pid}"
+        active = hc.get_active_api_profile()
+        if active and active.get("id"):
+            return f"api:{active['id']}"
+        profiles = hc.get_saved_api_profiles()
+        if profiles:
+            pid = profiles[0].get("id") or profiles[0].get("name", "")
+            if pid:
+                return f"api:{pid}"
+        return "api:unconfigured"
+
+    def _cs_local_model_label(self) -> str:
+        mid = str(self.launch_local_model.currentData() or "").strip()
+        if mid:
+            text = self.launch_local_model.currentText().strip()
+            return f"Local model: {text}"
+        return "Local model (uses selected Local Model)"
+
+    def _cs_update_routing_note(self) -> None:
+        mode = self.launch_mode.currentData() or "local"
+        if mode == "cloud":
+            self.cs_routing_note.setText(
+                "Cloud API mode: each agent uses the selected API profile below (local model routing is disabled in Cloud mode)."
+            )
+        elif mode == "local":
+            self.cs_routing_note.setText(
+                "Local mode: agents use the selected Local Model above."
+            )
+        else:
+            self.cs_routing_note.setText(
+                "Hybrid API mode: choose Local Model or a saved Cloud API profile per agent."
+            )
+
     def _cs_populate_model_combo(self, combo: QComboBox, selected_route: str = "local") -> None:
+        mode = self.launch_mode.currentData() or "local"
         combo.blockSignals(True)
         combo.clear()
-        combo.addItem("Local model (uses selected Local Model)", "local")
-        for p in hc.get_saved_api_profiles():
-            pid = p.get("id") or p.get("name", "")
-            if not pid:
-                continue
-            combo.addItem(f"API: {p.get('name', pid)} ({p.get('model', '')})", f"api:{pid}")
-        route = selected_route or "local"
+        if mode != "cloud":
+            combo.addItem(self._cs_local_model_label(), "local")
+        if mode != "local":
+            for p in hc.get_saved_api_profiles():
+                pid = p.get("id") or p.get("name", "")
+                if not pid:
+                    continue
+                combo.addItem(f"API: {p.get('name', pid)} ({p.get('model', '')})", f"api:{pid}")
+        if mode == "local":
+            route = "local"
+        elif mode == "cloud":
+            route = selected_route if (selected_route and selected_route != "local") else self._cs_preferred_api_route()
+        else:
+            route = selected_route or "local"
         idx = combo.findData(route)
         if idx < 0 and route == "api:unconfigured":
-            combo.addItem("Cloud API (no profile saved)", route)
+            combo.addItem("Cloud API (inherited from Run Mode — no profile saved)", route)
             idx = combo.findData(route)
         elif idx < 0 and route.startswith("api:"):
             missing_id = route.split(":", 1)[1]
@@ -2604,9 +2771,16 @@ class HarnessMainWindow(QMainWindow):
         combo.blockSignals(False)
 
     def _cs_refresh_row_models(self) -> None:
+        self._cs_update_routing_note()
+        mode = self.launch_mode.currentData() or "local"
+        preferred_api = self._cs_preferred_api_route()
         for row in self._cs_rows:
-            current = row["model_combo"].currentData() or "local"
-            self._cs_populate_model_combo(row["model_combo"], str(current))
+            current = str(row["model_combo"].currentData() or "")
+            if mode == "local":
+                current = "local"
+            elif mode == "cloud" and (not current or current == "local"):
+                current = preferred_api
+            self._cs_populate_model_combo(row["model_combo"], current)
 
     def _cs_clear_rows(self) -> None:
         for row in self._cs_rows:
@@ -2689,7 +2863,10 @@ class HarnessMainWindow(QMainWindow):
         self._cs_refresh_add_combo()
 
     def _cs_default_route_for_new_agent(self) -> str:
-        """Inherit the stack's API route when every existing agent in the stack is API-routed."""
+        """Inherit the active Run Mode or stack's API route for newly added agents."""
+        mode = self.launch_mode.currentData() or "local"
+        if mode == "cloud":
+            return self._cs_preferred_api_route()
         if not self._cs_rows:
             return "local"
         routes = [str(r["model_combo"].currentData() or "local") for r in self._cs_rows]
@@ -2788,10 +2965,19 @@ class HarnessMainWindow(QMainWindow):
         self._cs_clear_rows()
         available = _available_agent_names()
         starter = [a for a in DEFAULT_CUSTOM_TEMPLATE if a in available] or list(DEFAULT_CUSTOM_TEMPLATE)
+        mode = self.launch_mode.currentData() or "local"
+        default_route = self._cs_preferred_api_route() if mode == "cloud" else "local"
         for idx, ag in enumerate(starter):
-            self._cs_add_agent_row(ag, route="local", is_primary=(idx == 0))
+            self._cs_add_agent_row(ag, route=default_route, is_primary=(idx == 0))
+        self._cs_update_routing_note()
+        self._cs_update_routing_note()
         self._cs_sync_row_controls()
         self._cs_snapshot = self._cs_current_state()
+
+    def _on_launch_target_changed(self) -> None:
+        if self.custom_stack_box.isVisible():
+            self._cs_refresh_row_models()
+        self._update_launch_preview()
 
     def _cs_load_saved_stack(self, stack_id: str) -> None:
         spec = hc.get_all_stacks().get(stack_id)
@@ -2832,8 +3018,14 @@ class HarnessMainWindow(QMainWindow):
                 route = "local"
             is_primary = (slug == default_agent) if default_agent in active else (idx == 0)
             self._cs_add_agent_row(slug, route=route, is_primary=is_primary)
+        self._cs_update_routing_note()
         self._cs_sync_row_controls()
         self._cs_snapshot = self._cs_current_state()
+
+    def _on_launch_target_changed(self) -> None:
+        if self.custom_stack_box.isVisible():
+            self._cs_refresh_row_models()
+        self._update_launch_preview()
 
     def _on_cs_builder_changed(self) -> None:
         if self.launch_stack.currentData() == CUSTOM_STACK_SENTINEL:
@@ -2977,30 +3169,41 @@ class HarnessMainWindow(QMainWindow):
         self._last_stack_idx = new_idx
         if sid == CUSTOM_STACK_SENTINEL:
             self.custom_stack_box.show()
+            self.launch_status_box.hide()
             if self._cs_loaded_key != CUSTOM_STACK_SENTINEL:
                 self._cs_load_template()
+            else:
+                self._cs_refresh_row_models()
             self._update_custom_draft_summary()
             self._update_launch_preview()
             return
 
         if sid not in hc.AGENT_STACKS:
             self.custom_stack_box.show()
+            self.launch_status_box.hide()
             if self._cs_loaded_key != sid:
                 self._cs_load_saved_stack(sid)
+            else:
+                self._cs_refresh_row_models()
         else:
             self.custom_stack_box.hide()
+            self.launch_status_box.show()
             self._cs_loaded_key = None
             self._cs_snapshot = None
 
         spec = hc.get_agent_stack_spec(sid)
-        roles = ", ".join(spec["active_agents"])
+        main_roles = [r for r in spec["active_agents"] if r not in UTILITY_ROLES]
+        util_roles = [r for r in spec["active_agents"] if r in UTILITY_ROLES]
+        roles_text = ", ".join(main_roles) if main_roles else ", ".join(spec["active_agents"])
+        if main_roles and util_roles:
+            roles_text += f"  +  {', '.join(util_roles)} (utility roles)"
         run_mode = self.launch_mode.currentData()
-        is_solo = sid == "solo" or len(spec["active_agents"]) <= 1
+        is_solo = sid == "solo" or len(main_roles) <= 1
         execution = "focused" if is_solo else hc.get_execution_mode(self.cfg, sid, run_mode)
         self.launch_execution.setCurrentIndex(self.launch_execution.findData(execution))
         self.launch_execution.setEnabled(not is_solo)
         self.launch_execution.setToolTip(
-            "Solo uses one agent, so it always runs in Focused mode. Switch to a multi-agent stack (Dual or Full Team) for Parallel mode."
+            "Solo uses one main agent, so it always runs in Focused mode. Switch to a multi-agent stack (Dual or Full Team) for Parallel mode."
             if is_solo
             else "Focused runs one AI role at a time for maximum memory; Parallel runs multiple roles simultaneously when your hardware has room."
         )
@@ -3010,7 +3213,7 @@ class HarnessMainWindow(QMainWindow):
         detail = f"{slots} local slot{'s' if slots != 1 else ''}"
         if slots > 1:
             detail += " requested, subject to memory"
-        self.launch_stack_info.setText(f"{roles}  ({label}, {detail})")
+        self.launch_stack_info.setText(f"{roles_text}  ({label}, {detail})")
         self._update_launch_preview()
 
     def _populate_stack_combos(self, launch_id: str, default_id: str) -> None:
@@ -3071,14 +3274,86 @@ class HarnessMainWindow(QMainWindow):
         args.append(mode)
         return args
 
+    @staticmethod
+    def _set_button_role(btn: QPushButton, role: str) -> None:
+        if btn.objectName() != role:
+            btn.setObjectName(role)
+            btn.style().unpolish(btn)
+            btn.style().polish(btn)
+
+    def _update_launch_readiness(self) -> None:
+        if not hasattr(self, "launch_readiness_label"):
+            return
+        proj = self._resolve_launch_project_path()
+        if not proj:
+            proj_status = "Project: not selected"
+        elif Path(proj).is_dir():
+            proj_status = f"Project: ✓ {Path(proj).name}"
+        else:
+            proj_status = f"Project: ⚠ directory not found ({proj})"
+        models_dir = hc.get_models_dir(self.cfg)
+        installed_count = sum(1 for m in hs.LOCAL_MODELS if hs.is_model_installed(m, models_dir))
+        profiles_count = len(hc.get_saved_api_profiles())
+        hw_text = hs.hardware_summary(self.hw_profile) if self.hw_profile else "Not benchmarked yet"
+        mode = self.launch_mode.currentData() or "local"
+        if mode == "cloud":
+            route_status = (
+                f"Routing: Cloud API ({self.launch_api_profile.currentText().strip()})"
+                if profiles_count
+                else "Routing: Cloud API (⚠ no saved API profile)"
+            )
+        elif mode == "local":
+            route_status = (
+                f"Routing: Local ({installed_count} installed model{'s' if installed_count != 1 else ''})"
+                if installed_count
+                else "Routing: Local (⚠ 0 local models installed — download a starter model below)"
+            )
+        else:
+            route_status = (
+                f"Routing: Hybrid API ({installed_count} local model{'s' if installed_count != 1 else ''}, "
+                f"{profiles_count} API profile{'s' if profiles_count != 1 else ''})"
+            )
+        self.launch_readiness_label.setText(
+            f"{proj_status}   ·   {route_status}\nHardware: {hw_text}"
+        )
+        self.btn_launch_get_models.setVisible(installed_count == 0)
+
     def _update_launch_preview(self) -> None:
         mode = self.launch_mode.currentData() or "local"
         self.launch_local_model.setEnabled(mode != "cloud")
+        self.launch_local_model.setToolTip(
+            "Disabled in Cloud API mode — all agents use your saved Cloud API profile."
+            if mode == "cloud"
+            else "Local AI model to run on your PC (used in Local and Hybrid API modes)."
+        )
         self.launch_api_profile.setEnabled(mode != "local")
+        sid = self.launch_stack.currentData() or "team"
+        unsaved_custom = (sid == CUSTOM_STACK_SENTINEL) or (
+            sid not in hc.AGENT_STACKS and self._cs_dirty()
+        )
+        if unsaved_custom:
+            self.btn_launch.setEnabled(False)
+            self._set_button_role(self.btn_launch, "")
+            self.btn_launch.setToolTip(
+                "Save your custom stack first using 'Save Custom Stack' before launching."
+            )
+            self._set_button_role(self.cs_btn_save, "primary")
+        else:
+            self.btn_launch.setEnabled(True)
+            self._set_button_role(self.btn_launch, "primary")
+            self.btn_launch.setToolTip(
+                "Launch Harness in a terminal window with the configuration above."
+            )
+            self._set_button_role(self.cs_btn_save, "")
+
         rendered = _format_cli_command(self._build_launch_args())
-        if self.launch_stack.currentData() == CUSTOM_STACK_SENTINEL:
+        if unsaved_custom:
             rendered += "   # click 'Save Custom Stack' first"
-        self.launch_cmd_preview.setText(rendered)
+        self.launch_cmd_preview.setPlainText(rendered)
+        self.launch_cmd_preview.moveCursor(QTextCursor.Start)
+        self.launch_cmd_preview.verticalScrollBar().setValue(0)
+        self.launch_cmd_preview.horizontalScrollBar().setValue(0)
+        self._update_launch_readiness()
 
     def _copy_launch_command(self) -> None:
         cmd = _format_cli_command(self._build_launch_args())
@@ -3227,13 +3502,16 @@ class HarnessMainWindow(QMainWindow):
         self.agent_table.setSelectionMode(QTableWidget.SingleSelection)
         self.agent_table.setEditTriggers(QTableWidget.NoEditTriggers)
         self.agent_table.setAlternatingRowColors(True)
+        self.agent_table.setWordWrap(True)
+        self.agent_table.setTextElideMode(Qt.ElideNone)
         self.agent_table.verticalHeader().setVisible(False)
+        self.agent_table.verticalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
         for col in range(4):
             self.agent_table.horizontalHeader().setSectionResizeMode(col, QHeaderView.ResizeToContents)
         self.agent_table.horizontalHeader().setSectionResizeMode(4, QHeaderView.Stretch)
         self.agent_table.itemSelectionChanged.connect(self._on_agent_selected)
         left_wrap = QWidget()
-        left_wrap.setMinimumWidth(260)
+        left_wrap.setMinimumWidth(280)
         left_layout = QVBoxLayout(left_wrap)
         left_layout.setContentsMargins(0, 0, 0, 0)
         left_layout.addWidget(self.agent_table)
@@ -3300,19 +3578,41 @@ class HarnessMainWindow(QMainWindow):
         tools_layout = QVBoxLayout(tools_box)
         tools_layout.setSpacing(6)
         self.tool_checks: dict[str, QCheckBox] = {}
+        tools_grid = QGridLayout()
+        tools_grid.setHorizontalSpacing(10)
+        tools_grid.setVerticalSpacing(5)
+        grid_row = 0
         for cat_label, cat_tools in TOOL_CATEGORIES:
-            cat_row = QHBoxLayout()
-            cat_row.setSpacing(10)
             hdr = QLabel(cat_label + ":")
-            hdr.setFixedWidth(112)
+            hdr.setFixedWidth(96)
             hdr.setObjectName("sectionMuted")
-            cat_row.addWidget(hdr)
-            for tool in cat_tools:
-                cb = QCheckBox(tool)
-                self.tool_checks[tool] = cb
-                cat_row.addWidget(cb)
-            cat_row.addStretch(1)
-            tools_layout.addLayout(cat_row)
+            tools_grid.addWidget(hdr, grid_row, 0, Qt.AlignLeft | Qt.AlignTop)
+            if len(cat_tools) > 3 and any(len(t) > 8 for t in cat_tools):
+                # Wrap long tool names (e.g. Web & MCP) into 2 rows so narrow windows never clip
+                sub_grid = QGridLayout()
+                sub_grid.setContentsMargins(0, 0, 0, 0)
+                sub_grid.setHorizontalSpacing(12)
+                sub_grid.setVerticalSpacing(4)
+                for idx, tool in enumerate(cat_tools):
+                    cb = QCheckBox(tool)
+                    self.tool_checks[tool] = cb
+                    sub_grid.addWidget(cb, idx // 2, idx % 2)
+                sub_grid.setColumnStretch(0, 1)
+                sub_grid.setColumnStretch(1, 1)
+                tools_grid.addLayout(sub_grid, grid_row, 1)
+            else:
+                cat_row = QHBoxLayout()
+                cat_row.setContentsMargins(0, 0, 0, 0)
+                cat_row.setSpacing(10)
+                for tool in cat_tools:
+                    cb = QCheckBox(tool)
+                    self.tool_checks[tool] = cb
+                    cat_row.addWidget(cb)
+                cat_row.addStretch(1)
+                tools_grid.addLayout(cat_row, grid_row, 1)
+            grid_row += 1
+        tools_grid.setColumnStretch(1, 1)
+        tools_layout.addLayout(tools_grid)
         self.ag_broad_note = QLabel("")
         self.ag_broad_note.setWordWrap(True)
         self.ag_broad_note.setObjectName("bannerWarn")
@@ -3320,6 +3620,7 @@ class HarnessMainWindow(QMainWindow):
         tools_layout.addWidget(self.ag_broad_note)
         tools_footer = QHBoxLayout()
         self.ag_locked_note = QLabel("")
+        self.ag_locked_note.setWordWrap(True)
         self.ag_locked_note.setObjectName("mutedSmall")
         self.btn_revoke_wildcards = QPushButton("Revoke Wildcard Rules")
         self.btn_revoke_wildcards.setObjectName("danger")
@@ -3335,7 +3636,10 @@ class HarnessMainWindow(QMainWindow):
 
         skills_box = QGroupBox("Skills")
         skills_outer = QVBoxLayout(skills_box)
-        self.skills_layout = QVBoxLayout()
+        skills_outer.setSpacing(6)
+        self.skills_layout = QGridLayout()
+        self.skills_layout.setHorizontalSpacing(14)
+        self.skills_layout.setVerticalSpacing(4)
         skills_outer.addLayout(self.skills_layout)
         skills_footer = QHBoxLayout()
         skills_footer.addStretch(1)
@@ -3345,8 +3649,21 @@ class HarnessMainWindow(QMainWindow):
         skills_outer.addLayout(skills_footer)
         self.skill_checks: dict[str, QCheckBox] = {}
         ed_layout.addWidget(skills_box)
+        ed_layout.addStretch(1)
+
+        settings_scroll = QScrollArea()
+        settings_scroll.setWidgetResizable(True)
+        settings_scroll.setFrameShape(QFrame.NoFrame)
+        settings_scroll.setWidget(editor_wrap)
+
+        settings_page = QWidget()
+        settings_page_layout = QVBoxLayout(settings_page)
+        settings_page_layout.setContentsMargins(0, 0, 0, 0)
+        settings_page_layout.setSpacing(6)
+        settings_page_layout.addWidget(settings_scroll, 1)
 
         ag_btns = QHBoxLayout()
+        ag_btns.setContentsMargins(6, 0, 6, 6)
         self.btn_save_agent = QPushButton("Save Agent")
         self.btn_save_agent.setObjectName("primary")
         self.btn_save_agent.clicked.connect(self._save_selected_agent)
@@ -3356,19 +3673,14 @@ class HarnessMainWindow(QMainWindow):
         ag_btns.addWidget(self.btn_save_agent)
         ag_btns.addWidget(btn_reset)
         ag_btns.addStretch(1)
-        ed_layout.addLayout(ag_btns)
-        ed_layout.addStretch(1)
+        settings_page_layout.addLayout(ag_btns)
+        settings_page.setMinimumWidth(360)
 
-        settings_scroll = QScrollArea()
-        settings_scroll.setWidgetResizable(True)
-        settings_scroll.setFrameShape(QFrame.NoFrame)
-        settings_scroll.setWidget(editor_wrap)
-        settings_scroll.setMinimumWidth(340)
         self.agent_tabs = QTabWidget()
-        self.agent_tabs.addTab(settings_scroll, "Settings")
+        self.agent_tabs.addTab(settings_page, "Settings")
         self.agent_tabs.addTab(self._build_markdown_panel(), "Markdown Files")
         splitter.addWidget(self.agent_tabs)
-        splitter.setSizes([420, 560])
+        splitter.setSizes([430, 560])
         layout.addWidget(splitter)
         return root
 
@@ -3437,14 +3749,38 @@ class HarnessMainWindow(QMainWindow):
 
     def _apply_agent_tools(self, ag: dict) -> None:
         self._revoked_rules.clear()
+        scoped_res = ag.get("scoped_tool_resources") or {}
         if ag["scoped_tools"]:
-            self.ag_locked_note.setText("Scoped rules preserved: " + ", ".join(ag["scoped_tools"]))
+            parts = []
+            for t in ag["scoped_tools"]:
+                summary = _format_scoped_resources(scoped_res.get(t, []))
+                parts.append(f"{t} ({summary})")
+            self.ag_locked_note.setText("Scoped rules preserved (locked): " + ", ".join(parts))
         else:
             self.ag_locked_note.setText("*.env / *.env.* denies are preserved automatically on save.")
 
         for tool, cb in self.tool_checks.items():
-            cb.setChecked(tool in ag["tools"])
-            cb.setEnabled(tool not in ag["scoped_tools"])
+            if tool in ag["scoped_tools"]:
+                resources = scoped_res.get(tool, [])
+                summary = _format_scoped_resources(resources)
+                cb.setTristate(True)
+                cb.setCheckState(Qt.PartiallyChecked)
+                cb.setText(f"{tool} ({summary})")
+                cb.setProperty("scoped", True)
+                cb.setToolTip(
+                    f"Scoped rule (locked): allowed only for {', '.join(resources) or 'specific targets'}. "
+                    "Edit in the Markdown Files tab to change."
+                )
+                cb.setEnabled(False)
+            else:
+                cb.setTristate(False)
+                cb.setText(tool)
+                cb.setProperty("scoped", False)
+                cb.setToolTip("")
+                cb.setChecked(tool in ag["tools"])
+                cb.setEnabled(True)
+            cb.style().unpolish(cb)
+            cb.style().polish(cb)
         self._refresh_broad_rule_banner(ag)
 
     def _apply_agent_skills(self, ag: dict) -> None:
@@ -3483,7 +3819,11 @@ class HarnessMainWindow(QMainWindow):
             bool(self._revoked_rules)
             or abs(self.ag_temp.value() - ag["temperature"]) > 0.005
             or self.ag_tokens.value() != ag["max_tokens"]
-            or any(cb.isChecked() != (t in ag["tools"]) for t, cb in self.tool_checks.items())
+            or any(
+                cb.isChecked() != (t in ag["tools"])
+                for t, cb in self.tool_checks.items()
+                if t not in ag["scoped_tools"]
+            )
             or any(cb.isChecked() != (s in ag["skills"]) for s, cb in self.skill_checks.items())
         )
 
@@ -3755,6 +4095,62 @@ class HarnessMainWindow(QMainWindow):
 
     # ----- Tab 3: Models & Diagnostics -----
 
+    def _build_models_empty_panel(self) -> QFrame:
+        card = QFrame()
+        card.setObjectName("emptyCard")
+        vbox = QVBoxLayout(card)
+        vbox.setContentsMargins(14, 12, 14, 12)
+        vbox.setSpacing(8)
+
+        title = QLabel("No local GGUF models installed yet")
+        title.setObjectName("strongLabel")
+        vbox.addWidget(title)
+
+        sub = QLabel(
+            "Download a starter model below to run Harness privately on your PC, "
+            "or use Cloud API mode on the Launch tab."
+        )
+        sub.setWordWrap(True)
+        sub.setObjectName("muted")
+        vbox.addWidget(sub)
+
+        by_id = {m["id"]: m for m in hs.LOCAL_MODELS}
+        starters = [by_id[mid] for mid in hc.STOCK_STARTER_MODEL_IDS if mid in by_id]
+        if not starters:
+            starters = [m for m in hs.LOCAL_MODELS if m.get("starter")][:3]
+
+        for m in starters:
+            row_frame = QFrame()
+            row_frame.setObjectName("starterRow")
+            row_l = QHBoxLayout(row_frame)
+            row_l.setContentsMargins(10, 7, 10, 7)
+            row_l.setSpacing(10)
+
+            info_col = QVBoxLayout()
+            info_col.setSpacing(2)
+            vram = f"  ·  VRAM {m['vram_hint']}" if m.get("vram_hint") else ""
+            size_s = f"{m['size_gib']:.2f} GiB" if m.get("size_gib") else "unknown size"
+            name_lbl = QLabel(f"{m['label']}  ({size_s}{vram})")
+            name_lbl.setObjectName("strongLabel")
+            blurb = m.get("starter_blurb") or m.get("role") or ""
+            blurb_lbl = QLabel(blurb)
+            blurb_lbl.setWordWrap(True)
+            blurb_lbl.setObjectName("mutedSmall")
+            info_col.addWidget(name_lbl)
+            info_col.addWidget(blurb_lbl)
+
+            btn_dl = QPushButton("Download...")
+            btn_dl.setToolTip(f"Open the model catalog with {m['label']} selected for download.")
+            btn_dl.clicked.connect(
+                lambda _checked=False, mid=m["id"]: self._open_model_catalog(mid)
+            )
+            row_l.addLayout(info_col, 1)
+            row_l.addWidget(btn_dl, 0, Qt.AlignVCenter)
+            vbox.addWidget(row_frame)
+
+        vbox.addStretch(1)
+        return card
+
     def _build_models_tab(self) -> QWidget:
         root = QWidget()
         layout = QVBoxLayout(root)
@@ -3765,6 +4161,8 @@ class HarnessMainWindow(QMainWindow):
         self.hw_label.setStyleSheet("font-family: monospace;")
         layout.addWidget(self.hw_label)
 
+        self.models_stack = QStackedWidget()
+        self.models_empty_panel = self._build_models_empty_panel()
         self.models_table = QTableWidget(0, 5)
         self.models_table.setMinimumHeight(110)
         self.models_table.setHorizontalHeaderLabels(["Model ID", "Label", "Tier", "Size", "Role"])
@@ -3772,7 +4170,9 @@ class HarnessMainWindow(QMainWindow):
         self.models_table.setAlternatingRowColors(True)
         self.models_table.verticalHeader().setVisible(False)
         self.models_table.horizontalHeader().setSectionResizeMode(4, QHeaderView.Stretch)
-        layout.addWidget(self.models_table, 2)
+        self.models_stack.addWidget(self.models_empty_panel)
+        self.models_stack.addWidget(self.models_table)
+        layout.addWidget(self.models_stack, 3)
 
         btn_row = QHBoxLayout()
         btn_doctor = QPushButton("Run Doctor")
@@ -3781,7 +4181,7 @@ class HarnessMainWindow(QMainWindow):
         btn_bench = QPushButton("Run Hardware Bench")
         btn_bench.clicked.connect(lambda: self._run_cli_console(["bench"]))
         btn_catalog = QPushButton("Browse / Download Models")
-        btn_catalog.clicked.connect(lambda: self._open_model_dialog(ModelCatalogDialog))
+        btn_catalog.clicked.connect(lambda: self._open_model_catalog())
         btn_custom = QPushButton("Download Custom Model")
         btn_custom.clicked.connect(lambda: self._open_model_dialog(CustomModelDialog))
         btn_clear = QPushButton("Clear Output")
@@ -3798,9 +4198,20 @@ class HarnessMainWindow(QMainWindow):
         self.console.setReadOnly(True)
         self.console.setMinimumHeight(110)
         self.console.setStyleSheet("font-family: monospace; font-size: 12px;")
-        self.console.setPlaceholderText("Diagnostic output appears here...")
+        self.console.setPlaceholderText(
+            "Diagnostic output appears here.\n\n"
+            "• Run Doctor: verifies llama.cpp, OpenCode, models directory, and saved configs.\n"
+            "• Run Hardware Bench: measures CPU/GPU memory and speed to recommend optimal local models."
+        )
         layout.addWidget(self.console, 2)
         return root
+
+    def _open_model_catalog(self, initial_model_id: str = "") -> None:
+        dlg = ModelCatalogDialog(self, initial_model_id=initial_model_id)
+        dlg.exec()
+        if dlg.changed:
+            self.reload_all()
+        dlg.deleteLater()
 
     def _open_model_dialog(self, dialog_class: type[_ModelDialog]) -> None:
         dlg = dialog_class(self)
@@ -3814,13 +4225,28 @@ class HarnessMainWindow(QMainWindow):
     def _build_local_api_tab(self) -> QWidget:
         content = QWidget()
         layout = QVBoxLayout(content)
+        layout.setSpacing(10)
+
         config = QGroupBox("Server Configuration")
         grid = QGridLayout(config)
+        grid.setHorizontalSpacing(10)
+        grid.setVerticalSpacing(8)
+        grid.setColumnStretch(0, 0)
+        grid.setColumnStretch(1, 2)
+        grid.setColumnStretch(2, 0)
+        grid.setColumnStretch(3, 1)
+
+        def _grid_label(text: str) -> QLabel:
+            lbl = QLabel(text)
+            lbl.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            return lbl
+
         self.api_model = QComboBox()
+        self.api_model.setPlaceholderText("No local GGUF models installed — download in Models & Diagnostics")
         self.api_model.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.api_model.currentIndexChanged.connect(self._prefill_api)
-        grid.addWidget(QLabel("Model"), 0, 0)
-        grid.addWidget(self.api_model, 0, 1, 1, 5)
+        grid.addWidget(_grid_label("Model:"), 0, 0)
+        grid.addWidget(self.api_model, 0, 1, 1, 3)
 
         self.api_bind = QComboBox()
         self.api_bind.addItem("This PC only (127.0.0.1)", "127.0.0.1")
@@ -3835,10 +4261,14 @@ class HarnessMainWindow(QMainWindow):
             "Network port number for the local API server (default 8080). Change only if another app is already using this port."
         )
         self.api_ctx = QSpinBox()
-        self.api_ctx.setRange(1, 2147483647)
+        self.api_ctx.setRange(0, 2147483647)
         self.api_ctx.setSingleStep(1024)
+        self.api_ctx.setSpecialValueText("Auto")
+        self.api_ctx.setValue(0)
+        self.api_ctx.setEnabled(False)
         self.api_ctx.setToolTip(
-            "How much conversation and code the model can remember at once (in tokens). Higher values use more memory; the default is auto-sized for your hardware."
+            "How much conversation and code the model can remember at once (in tokens). "
+            "Auto uses the model-derived default once a local model is selected."
         )
         self.api_compute = QComboBox()
         for label, mode in COMPUTE_MODES:
@@ -3852,17 +4282,31 @@ class HarnessMainWindow(QMainWindow):
         self.api_key.setToolTip(
             "Optional password required by apps connecting to this API. Leave blank if you only use it privately on this PC."
         )
-        for col, (label, field) in enumerate((("Bind Address", self.api_bind), ("Port", self.api_port),
-                                              ("Context Size", self.api_ctx))):
-            grid.addWidget(QLabel(label), 1, col * 2)
-            grid.addWidget(field, 1, col * 2 + 1)
-        grid.addWidget(QLabel("Compute Mode"), 2, 0)
+
+        grid.addWidget(_grid_label("Bind Address:"), 1, 0)
+        grid.addWidget(self.api_bind, 1, 1)
+        grid.addWidget(_grid_label("Port:"), 1, 2)
+        grid.addWidget(self.api_port, 1, 3)
+
+        grid.addWidget(_grid_label("Compute Mode:"), 2, 0)
         grid.addWidget(self.api_compute, 2, 1)
-        grid.addWidget(QLabel("API Key"), 2, 2)
-        grid.addWidget(self.api_key, 2, 3, 1, 3)
+        grid.addWidget(_grid_label("Context Size:"), 2, 2)
+        grid.addWidget(self.api_ctx, 2, 3)
+
+        grid.addWidget(_grid_label("API Key:"), 3, 0)
+        grid.addWidget(self.api_key, 3, 1, 1, 3)
+
+        fit_row = QHBoxLayout()
+        fit_row.setContentsMargins(0, 2, 0, 0)
         self.api_fit = QLabel()
         self.api_fit.setWordWrap(True)
-        grid.addWidget(self.api_fit, 3, 0, 1, 6)
+        self.api_fit.setObjectName("muted")
+        self.btn_api_get_models = QPushButton("Browse / Download Models...")
+        self.btn_api_get_models.clicked.connect(lambda: self._open_model_catalog())
+        self.btn_api_get_models.hide()
+        fit_row.addWidget(self.api_fit, 1)
+        fit_row.addWidget(self.btn_api_get_models)
+        grid.addLayout(fit_row, 4, 0, 1, 4)
         layout.addWidget(config)
 
         actions = QHBoxLayout()
@@ -3881,6 +4325,8 @@ class HarnessMainWindow(QMainWindow):
 
         endpoints = QGroupBox("Live Endpoints")
         urls = QGridLayout(endpoints)
+        urls.setHorizontalSpacing(8)
+        urls.setVerticalSpacing(6)
         self.api_endpoints = {}
         for i, label in enumerate(("Local", "LAN", "QEMU VM", "Model ID")):
             row, col = divmod(i, 2)
@@ -3890,24 +4336,41 @@ class HarnessMainWindow(QMainWindow):
             copy = QPushButton("Copy")
             copy.setEnabled(False)
             copy.clicked.connect(lambda checked=False, f=field: QApplication.clipboard().setText(f.text()))
-            urls.addWidget(QLabel(label), row, col * 3)
+            urls.addWidget(_grid_label(f"{label}:"), row, col * 3)
             urls.addWidget(field, row, col * 3 + 1)
             urls.addWidget(copy, row, col * 3 + 2)
             self.api_endpoints[label] = (field, copy)
+        ep_hint = QLabel(
+            "OpenAI-compatible /v1 server: once live, point any local app, LAN device, or VM client to the URL above."
+        )
+        ep_hint.setWordWrap(True)
+        ep_hint.setObjectName("mutedSmall")
+        urls.addWidget(ep_hint, 2, 0, 1, 6)
         layout.addWidget(endpoints)
 
-        header = QHBoxLayout()
-        header.addWidget(QLabel("Live Server Output"), 1)
+        log_box = QGroupBox("Live Server Output")
+        log_layout = QVBoxLayout(log_box)
+        log_layout.setSpacing(6)
+        log_hdr = QHBoxLayout()
+        log_note = QLabel("llama-server stdout/stderr stream")
+        log_note.setObjectName("mutedSmall")
+        clear = QPushButton("Clear Log")
+        log_hdr.addWidget(log_note, 1)
+        log_hdr.addWidget(clear)
+        log_layout.addLayout(log_hdr)
+
         self.api_log = QPlainTextEdit()
         self.api_log.setReadOnly(True)
-        self.api_log.setMinimumHeight(120)
+        self.api_log.setMinimumHeight(130)
         self.api_log.setMaximumBlockCount(5000)
         self.api_log.setStyleSheet("font-family: monospace; font-size: 12px;")
-        clear = QPushButton("Clear Log")
+        self.api_log.setPlaceholderText(
+            "Server logs will appear here once started.\n\n"
+            "Tip: Download a GGUF model in Models & Diagnostics, select it above, and click Go Live."
+        )
         clear.clicked.connect(self.api_log.clear)
-        header.addWidget(clear)
-        layout.addLayout(header)
-        layout.addWidget(self.api_log, 1)
+        log_layout.addWidget(self.api_log, 1)
+        layout.addWidget(log_box, 1)
 
         self.api_proc = QProcess(self)
         self.api_proc.setProcessChannelMode(QProcess.MergedChannels)
@@ -3923,10 +4386,18 @@ class HarnessMainWindow(QMainWindow):
 
     def _prefill_api(self) -> None:
         model = self.api_models.get(self.api_model.currentData())
-        self.api_button.setEnabled(bool(model))
+        running = self.api_proc.state() != QProcess.NotRunning
+        self.api_button.setEnabled(bool(model) or running)
         if not model:
-            self.api_fit.setText("Download a GGUF model in Models & Diagnostics, then refresh.")
+            self.api_ctx.setValue(0)
+            self.api_ctx.setEnabled(False)
+            self.btn_api_get_models.setVisible(not running)
+            self.api_fit.setText(
+                "No local GGUF models installed. Download a model in Models & Diagnostics, then click Refresh."
+            )
             return
+        self.btn_api_get_models.hide()
+        self.api_ctx.setEnabled(not running)
         mode = hc.get_compute_mode(self.cfg)
         self.api_compute.setCurrentIndex(self.api_compute.findData(mode))
         if self.hw_profile is None:
@@ -3946,11 +4417,14 @@ class HarnessMainWindow(QMainWindow):
         self.api_fit.setText(note + f" · {memory['ram_avail_gib']:.1f} GiB RAM available")
 
     def _set_api_running(self, running: bool) -> None:
-        for widget in (self.api_model, self.api_bind, self.api_port, self.api_ctx, self.api_compute, self.api_key):
+        has_model = bool(self.api_models.get(self.api_model.currentData()))
+        self.api_model.setEnabled((not running) and bool(self.api_models))
+        self.api_ctx.setEnabled((not running) and has_model)
+        for widget in (self.api_bind, self.api_port, self.api_compute, self.api_key):
             widget.setEnabled(not running)
         self.api_button.setText("Stop Server" if running else "Go Live")
         self.api_button.setObjectName("danger" if running else "primary")
-        self.api_button.setEnabled(True)
+        self.api_button.setEnabled(running or has_model)
         self.api_button.style().unpolish(self.api_button)
         self.api_button.style().polish(self.api_button)
 
@@ -3994,7 +4468,7 @@ class HarnessMainWindow(QMainWindow):
                 return
             lan_confirmed = True
         args = ["serve", "--model", model_id, "--host", bind_host,
-                "--port", str(self.api_port.value()), "--ctx-size", str(self.api_ctx.value()),
+                "--port", str(self.api_port.value()), "--ctx-size", str(self.api_ctx.value() or 8192),
                 "--compute", self.api_compute.currentData(), "--gui-stdin"]
         if lan_confirmed:
             args.append("--yes")
@@ -4793,25 +5267,33 @@ class HarnessMainWindow(QMainWindow):
         self.skills = load_skills()
         self.agents = load_agents()
 
-        # Rebuild skill checkboxes cleanly
+        # Rebuild skill checkboxes cleanly in a 2-column grid
         while self.skills_layout.count():
             item = self.skills_layout.takeAt(0)
             if item.widget():
                 item.widget().deleteLater()
         self.skill_checks.clear()
-        for skill in self.skills:
+        for idx, skill in enumerate(self.skills):
             cb = QCheckBox(skill)
             self.skill_checks[skill] = cb
-            self.skills_layout.addWidget(cb)
+            self.skills_layout.addWidget(cb, idx // 2, idx % 2)
+        self.skills_layout.setColumnStretch(0, 1)
+        self.skills_layout.setColumnStretch(1, 1)
 
         self.agent_table.blockSignals(True)
         self.agent_table.setRowCount(len(self.agents))
         for row, ag in enumerate(self.agents):
-            self.agent_table.setItem(row, 0, QTableWidgetItem(ag["name"]))
+            name_item = QTableWidgetItem(ag["name"])
+            name_item.setToolTip(f"{ag['name']} ({ag['path'].name})")
+            self.agent_table.setItem(row, 0, name_item)
             self.agent_table.setItem(row, 1, QTableWidgetItem(ag["mode"]))
             self.agent_table.setItem(row, 2, QTableWidgetItem(f"{ag['temperature']:.2f}"))
             self.agent_table.setItem(row, 3, QTableWidgetItem(str(ag["max_tokens"])))
-            self.agent_table.setItem(row, 4, QTableWidgetItem(", ".join(ag["skills"])))
+            skills_text = ", ".join(ag["skills"])
+            skills_item = QTableWidgetItem(skills_text)
+            skills_item.setToolTip(skills_text or "(no skills attached)")
+            self.agent_table.setItem(row, 4, skills_item)
+        self.agent_table.resizeRowsToContents()
         self.agent_table.clearSelection()
         self.agent_table.blockSignals(False)
         if self.agents:
@@ -4870,6 +5352,7 @@ class HarnessMainWindow(QMainWindow):
             self.models_table.setItem(row, 2, QTableWidgetItem(m.get("tier", "")))
             self.models_table.setItem(row, 3, QTableWidgetItem(f"{m['size_gib']:.2f} GiB"))
             self.models_table.setItem(row, 4, QTableWidgetItem(m.get("role", "")))
+        self.models_stack.setCurrentIndex(1 if installed else 0)
 
         # Hardware
         hw_prof = hw.load_hardware_profile()
@@ -4879,9 +5362,15 @@ class HarnessMainWindow(QMainWindow):
             selected = self.api_model.currentData() or saved_model
             self.api_model.blockSignals(True)
             self.api_model.clear()
-            for mid, model in self.api_models.items():
-                self.api_model.addItem(f"{model['label']} — {mid} ({model['size_gib']:.2f} GiB)", mid)
-            self.api_model.setCurrentIndex(max(0, self.api_model.findData(selected)))
+            if self.api_models:
+                for mid, model in self.api_models.items():
+                    self.api_model.addItem(f"{model['label']} — {mid} ({model['size_gib']:.2f} GiB)", mid)
+                self.api_model.setCurrentIndex(max(0, self.api_model.findData(selected)))
+                self.api_model.setEnabled(True)
+            else:
+                self.api_model.addItem("(no local GGUF models installed — download in Models & Diagnostics)", "")
+                self.api_model.setCurrentIndex(0)
+                self.api_model.setEnabled(False)
             self.api_model.blockSignals(False)
             self._prefill_api()
         self.hw_label.setText(
