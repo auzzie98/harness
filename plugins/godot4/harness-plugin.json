@@ -38,6 +38,11 @@
       "id": "development",
       "path": "skills/godot4-development/SKILL.md",
       "description": "Build, inspect, run, and troubleshoot Godot 4 games using GDScript, scenes, approved Godot MCP tools, and headless execution."
+    },
+    {
+      "id": "prompting",
+      "path": "skills/godot4-prompting/SKILL.md",
+      "description": "Turn rough game ideas, feature requests, or bug reports into strong, copy-pasteable Godot 4 prompts using accurate Godot 4 terminology, scene architecture, and verification."
     }
   ],
   "agents": [
@@ -58,16 +63,38 @@
       ],
       "mcp": ["godot4"],
       "skills": ["development"]
+    },
+    {
+      "id": "prompter",
+      "name": "Godot Prompter",
+      "description": "Godot 4 game-design prompt writer: turns rough game ideas into strong, copy-pasteable Godot 4 prompts with accurate node, physics, UI, and game-feel terminology.",
+      "mode": "primary",
+      "prompt": "agents/godot4-prompter.md",
+      "temperature": 0.3,
+      "max_tokens": 4096,
+      "capabilities": ["read"],
+      "edit_globs": [],
+      "shell_commands": [],
+      "mcp": [],
+      "skills": ["prompting"]
     }
   ],
   "stacks": [
     {
       "id": "godot4",
       "label": "Godot 4",
-      "short_desc": "Godot 4 game development with MCP & headless verification",
+      "short_desc": "Godot 4 Dev + Godot Prompter with MCP & headless verification",
       "default_agent": "dev",
-      "active_agents": ["dev"],
+      "active_agents": ["dev", "prompter", "session-trace"],
       "local_slots": 1
+    },
+    {
+      "id": "godot4-team",
+      "label": "Godot 4 Team",
+      "short_desc": "Chief + Godot 4 Dev + Reviewer + Godot Prompter (optimal Godot multi-agent stack)",
+      "default_agent": "chief-of-staff",
+      "active_agents": ["chief-of-staff", "dev", "reviewer", "prompter", "session-trace"],
+      "local_slots": 2
     }
   ],
   "assets_dir": "assets"

@@ -1670,6 +1670,9 @@ def apply_runtime(config: dict, env: dict, workspace: Optional[Path] = None) -> 
             name = agent["name"] or slug
             if active(name) is None or not (agents_dir / f"{slug}.md").is_file():
                 continue
+            is_prompter = agent["id"] == "prompter" or agent["id"].endswith("-prompter")
+            if is_prompter and agent["mode"] == "primary":
+                continue
             result["roster"].append(f"- Plugin agent `{name}` ({manifest['name']}): {agent['description']}")
             if coordinators and name != config.get("default_agent"):
                 if agent["mode"] != "subagent":
