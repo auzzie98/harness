@@ -3277,6 +3277,8 @@ class HarnessMainWindow(QMainWindow):
             combo.blockSignals(False)
         self._last_stack_idx = self.launch_stack.currentIndex()
         self._on_launch_stack_changed()
+        if hasattr(self, "sched_stack"):
+            self._sched_refresh_option_combos()
 
     def _manage_stacks(self) -> None:
         launch_id = self.launch_stack.currentData() or "team"
@@ -3373,6 +3375,15 @@ class HarnessMainWindow(QMainWindow):
         sid = self.launch_stack.currentData() or "team"
         explicit = "agent_models" in hc.get_all_stacks().get(sid, {})
         self.launch_api_profile.setEnabled(mode != "local" and not explicit)
+        self.launch_api_profile.setToolTip(
+            "Disabled in Local mode — no Cloud API is used."
+            if mode == "local"
+            else (
+                "Managed per-agent by this custom stack below."
+                if explicit
+                else "Saved cloud API provider and key to use (used in Hybrid API and Cloud API modes)."
+            )
+        )
         unsaved_custom = (sid == CUSTOM_STACK_SENTINEL) or (
             sid not in hc.AGENT_STACKS and self._cs_dirty()
         )
@@ -3585,6 +3596,21 @@ class HarnessMainWindow(QMainWindow):
         create_row.addWidget(btn_new_skill)
         create_row.addStretch(1)
         left_layout.addLayout(create_row)
+
+        manage_row = QHBoxLayout()
+        self.btn_delete_agent = QPushButton("Delete Agent")
+        self.btn_delete_agent.setObjectName("danger")
+        self.btn_delete_agent.setEnabled(False)
+        self.btn_delete_agent.clicked.connect(self._delete_selected_agent)
+        self.btn_revert_defaults = QPushButton("Revert Default Agents")
+        self.btn_revert_defaults.setToolTip(
+            "Restore all 10 default agents to stock settings without deleting or altering your custom agents."
+        )
+        self.btn_revert_defaults.clicked.connect(self._revert_default_agents)
+        manage_row.addWidget(self.btn_delete_agent)
+        manage_row.addWidget(self.btn_revert_defaults)
+        manage_row.addStretch(1)
+        left_layout.addLayout(manage_row)
         splitter.addWidget(left_wrap)
 
         editor_wrap = QWidget()
@@ -3858,6 +3884,11 @@ class HarnessMainWindow(QMainWindow):
                 return
         self.shown_agent_id = ag["id"]
         self.btn_save_agent.setEnabled(not ag["error"])
+        protected = hc.is_protected_agent(ag["id"])
+        self.btn_delete_agent.setEnabled(not protected)
+        self.btn_delete_agent.setToolTip(
+            "Core agent cannot be deleted." if protected else f"Delete {ag['path'].name}."
+        )
         self.ag_title.setText(f"{ag['name']}  ({ag['path'].name} · {ag['mode']})")
         self.ag_desc.setText(ag["description"])
         self.ag_temp.setValue(ag["temperature"])
@@ -4054,6 +4085,74 @@ class HarnessMainWindow(QMainWindow):
         if dlg.exec() == QDialog.Accepted:
             self._reload_agents(select_id=dlg.created_id)
             self.status.showMessage(f"Created agent {dlg.created_id}.md", 4000)
+
+    def _delete_selected_agent(self) -> None:
+        ag = self._current_agent()
+        if ag is None:
+            return
+        if hc.is_protected_agent(ag["id"]):
+            QMessageBox.information(
+                self,
+                "Protected Core Agent",
+                f"'{ag['name']}' ({ag['id']}.md) is a protected core agent and cannot be deleted.",
+            )
+            return
+        if not (self._confirm_discard_md() and self._confirm_discard_settings()):
+            return
+        refs = hc.stacks_referencing_agent(ag["id"])
+        extra = ""
+        if refs:
+            extra = "\n\nNote: Referenced by custom stack(s): " + ", ".join(refs)
+        if ag["id"] in hc.STOCK_AGENT_SLUGS:
+            extra += "\n\nYou can restore default agents anytime with 'Revert Default Agents'."
+        reply = QMessageBox.question(
+            self,
+            "Delete Agent",
+            f"Delete agent '{ag['name']}' ({ag['path'].name})?{extra}",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if reply != QMessageBox.Yes:
+            return
+        try:
+            hc.delete_agent(ag["id"])
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, "Delete Agent Failed", str(exc))
+            return
+        self.shown_agent_id = ""
+        self._reload_agents()
+        self.reload_all()
+        self.status.showMessage(f"Deleted agent {ag['id']}.md", 4000)
+
+    def _revert_default_agents(self) -> None:
+        if not (self._confirm_discard_md() and self._confirm_discard_settings()):
+            return
+        reply = QMessageBox.question(
+            self,
+            "Revert Default Agents",
+            "Restore all 10 default agents to their stock definitions?\n\n"
+            "• Deleted default agents will be put back.\n"
+            "• Edits to default agents will be overwritten.\n"
+            "• Your custom agents will NOT be deleted or modified.",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if reply != QMessageBox.Yes:
+            return
+        try:
+            restored, unchanged = hc.revert_default_agents()
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, "Revert Default Agents Failed", str(exc))
+            return
+        self._reload_agents(select_id=self.shown_agent_id)
+        self.reload_all()
+        if restored:
+            msg = f"Restored {len(restored)} default agent(s): {', '.join(restored)}.\n\nCustom agents were untouched."
+            self.status.showMessage(f"Restored {len(restored)} default agent(s).", 5000)
+        else:
+            msg = f"All {len(unchanged)} default agents already match stock defaults."
+            self.status.showMessage(msg, 4000)
+        QMessageBox.information(self, "Revert Default Agents", msg)
 
     def _new_skill(self) -> None:
         if not (self._confirm_discard_md() and self._confirm_discard_settings()):
@@ -4783,7 +4882,7 @@ class HarnessMainWindow(QMainWindow):
         exec_form.setLabelAlignment(Qt.AlignRight)
 
         self.sched_stack = QComboBox()
-        self.sched_stack.currentIndexChanged.connect(self._on_sched_mode_changed)
+        self.sched_stack.currentIndexChanged.connect(self._on_sched_stack_changed)
         self.sched_stack.activated.connect(self._mark_sched_user_modified)
         exec_form.addRow("Agent Stack:", self.sched_stack)
 
@@ -5073,20 +5172,55 @@ class HarnessMainWindow(QMainWindow):
         self._sched_id_edited = True
         self._mark_sched_user_modified()
 
+    def _sched_recommended_mode(self, spec: dict) -> Optional[str]:
+        if "agent_models" not in spec:
+            return None
+        routes = [spec["agent_models"].get(a, "local") for a in spec.get("active_agents", ())]
+        uses_local = any(r == "local" for r in routes)
+        uses_cloud = any(r.startswith("api:") for r in routes)
+        if uses_cloud and not uses_local:
+            return "cloud"
+        if uses_cloud and uses_local:
+            return "api"
+        return "local"
+
+    def _on_sched_stack_changed(self) -> None:
+        if not self._sched_guarding:
+            sid = str(self.sched_stack.currentData() or hsched.DEFAULT_STACK)
+            spec = hc.get_all_stacks().get(sid, {})
+            recommended = self._sched_recommended_mode(spec)
+            cur_mode = str(self.sched_mode.currentData() or hsched.DEFAULT_MODE)
+            if recommended and recommended != cur_mode:
+                res = hc.resolve_effective_routes(spec, cur_mode)
+                if res["conflicts"]:
+                    self.sched_mode.blockSignals(True)
+                    self._sched_set_combo_data(self.sched_mode, recommended)
+                    self.sched_mode.blockSignals(False)
+        self._on_sched_mode_changed()
+
     def _on_sched_mode_changed(self) -> None:
         mode = self.sched_mode.currentData() or "local"
         sid = str(self.sched_stack.currentData() or hsched.DEFAULT_STACK)
         spec = hc.get_all_stacks().get(sid, {})
         main_roles = [r for r in spec.get("active_agents", []) if r not in UTILITY_ROLES]
         is_solo = sid == "solo" or (bool(spec) and len(main_roles) <= 1)
+        explicit = "agent_models" in spec
+        uses_local = (
+            any(spec["agent_models"].get(a, "local") == "local" for a in spec.get("active_agents", ()))
+            if explicit
+            else mode != "cloud"
+        )
 
-        self.sched_local_model.setEnabled(mode != "cloud")
+        self.sched_local_model.setEnabled(mode != "cloud" and uses_local)
         self.sched_local_model.setToolTip(
             "Disabled in Cloud API mode — all agents use your saved Cloud API profile."
             if mode == "cloud"
-            else "Local GGUF model to use (optional override)."
+            else (
+                "Disabled — every agent in this custom stack uses a Cloud API route."
+                if explicit and not uses_local
+                else "Local GGUF model to use (optional override)."
+            )
         )
-        explicit = "agent_models" in spec
         self.sched_api_profile.setEnabled(mode != "local" and not explicit)
         self.sched_api_profile.setToolTip(
             "Disabled in Local mode."
@@ -5137,10 +5271,14 @@ class HarnessMainWindow(QMainWindow):
         self.sched_project.blockSignals(False)
 
         prev_stack = str(self.sched_stack.currentData() or hc.get_agent_stack(self.cfg) or hsched.DEFAULT_STACK)
+        stacks = hc.get_all_stacks()
+        order = ["team", "dual", "solo", *(s for s in stacks if s not in hc.AGENT_STACKS)]
         self.sched_stack.blockSignals(True)
         self.sched_stack.clear()
-        for sid, spec in hc.get_all_stacks().items():
-            self.sched_stack.addItem(f"{spec.get('label', sid)}  ({sid})", sid)
+        for sid in order:
+            spec = stacks[sid]
+            suffix = f"{sid} · custom" if sid not in hc.AGENT_STACKS else sid
+            self.sched_stack.addItem(f"{spec.get('label', sid)}  ({suffix})", sid)
         self._sched_set_combo_data(self.sched_stack, prev_stack)
         self.sched_stack.blockSignals(False)
 
@@ -5652,6 +5790,24 @@ class HarnessMainWindow(QMainWindow):
             QMessageBox.warning(self, "Invalid Schedule", str(exc))
             return
 
+        spec = hc.get_all_stacks().get(validated["stack"], {})
+        if "agent_models" in spec:
+            route_info = hc.resolve_effective_routes(
+                spec,
+                validated["mode"],
+                local_model_id=validated.get("local_model", ""),
+                api_profile_id=validated.get("api_profile", ""),
+            )
+            if route_info["conflicts"]:
+                QMessageBox.warning(
+                    self,
+                    "Stack / Run Mode Conflict",
+                    "This custom stack's per-agent routes conflict with the selected Run Mode:\n\n"
+                    + "\n".join(f"• {c}" for c in route_info["conflicts"])
+                    + "\n\nAdjust Run Mode (Local / Hybrid API / Cloud API) or fix the custom stack's API profiles before saving.",
+                )
+                return
+
         proj_path = Path(validated["project"])
         if not self._sched_maybe_trust_project(proj_path):
             return
@@ -5898,11 +6054,19 @@ class HarnessMainWindow(QMainWindow):
         btn_wipe = QPushButton("Wipe Session Traces")
         btn_wipe.setObjectName("danger")
         btn_wipe.clicked.connect(self._wipe_traces_gui)
+        btn_factory = QPushButton("Factory Reset...")
+        btn_factory.setObjectName("danger")
+        btn_factory.setToolTip(
+            "Reset Harness settings, agents, skills, custom stacks, API profiles, and schedules back to stock defaults. "
+            "Downloaded local models and your project folders are NOT deleted."
+        )
+        btn_factory.clicked.connect(self._factory_reset_gui)
         btn_row.addWidget(btn_save)
         btn_row.addWidget(btn_cli)
         btn_row.addStretch(1)
         btn_row.addWidget(btn_update)
         btn_row.addWidget(btn_wipe)
+        btn_row.addWidget(btn_factory)
         layout.addLayout(btn_row)
         layout.addStretch(1)
 
@@ -6291,6 +6455,9 @@ class HarnessMainWindow(QMainWindow):
     def _on_main_tab_changed(self, new_idx: int) -> None:
         if self._guarding_tab or self._initial_load:
             self._last_tab_idx = new_idx
+        if self.tabs.widget(new_idx) is self.schedules_tab:
+            self._sched_refresh_option_combos()
+            self._on_sched_mode_changed()
             return
         prev = self._last_tab_idx
         prev_widget = self.tabs.widget(prev)
@@ -6309,6 +6476,9 @@ class HarnessMainWindow(QMainWindow):
             self._guarding_tab = False
             return
         self._last_tab_idx = new_idx
+        if self.tabs.widget(new_idx) is self.schedules_tab:
+            self._sched_refresh_option_combos()
+            self._on_sched_mode_changed()
 
     def _save_llama_overrides(self) -> None:
         model_id = self.llama_model.currentData() or ""
@@ -6510,6 +6680,54 @@ class HarnessMainWindow(QMainWindow):
             self.status.showMessage(msg, 5000)
         else:
             QMessageBox.warning(self, "Wipe Traces", msg)
+
+    def _factory_reset_gui(self) -> None:
+        text, ok = QInputDialog.getText(
+            self,
+            "Factory Reset Harness",
+            "Reset Harness back to clean out-of-the-box defaults?\n\n"
+            "WILL BE RESET / REMOVED:\n"
+            "• All 10 default agents & 11 stock skills restored to stock defaults\n"
+            "• Custom agents and custom skills removed\n"
+            "• Settings, custom stacks, saved API profiles, hardware profile,\n"
+            "  trusted projects, custom model entries, and OS schedules cleared\n\n"
+            "WILL BE KEPT SAFE:\n"
+            "• Downloaded local GGUF models (~/AI/models)\n"
+            "• Your coding project folders\n"
+            "• OpenCode session traces\n\n"
+            "Type RESET to confirm:",
+        )
+        if not ok:
+            return
+        if text.strip() != "RESET":
+            QMessageBox.information(self, "Factory Reset Cancelled", "You must type RESET to confirm.")
+            return
+        try:
+            summary = hc.factory_reset()
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, "Factory Reset Failed", str(exc))
+            return
+        self.shown_agent_id = ""
+        self._reload_agents()
+        self.reload_all()
+        if hasattr(self, "_reload_schedules"):
+            self._reload_schedules()
+        details = (
+            f"Restored default agents: {len(summary['restored_agents'])}\n"
+            f"Removed custom agents: {len(summary['removed_custom_agents'])}\n"
+            f"Restored default skills: {len(summary['restored_skills'])}\n"
+            f"Removed custom skills: {len(summary['removed_custom_skills'])}\n"
+            f"Cleared config files: {len(summary['cleared_files'])}\n"
+            f"Cleared schedules: {summary['schedules_cleared']}"
+        )
+        if summary["warnings"]:
+            details += "\n\nWarnings:\n• " + "\n• ".join(summary["warnings"])
+        self.status.showMessage("Factory reset complete.", 5000)
+        QMessageBox.information(
+            self,
+            "Factory Reset Complete",
+            "Harness has been restored to factory defaults.\n\n" + details,
+        )
 
     def _update_harness_gui(self) -> None:
         reply = QMessageBox.question(

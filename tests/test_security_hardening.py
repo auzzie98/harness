@@ -134,7 +134,8 @@ class TestBugReport(TempHome):
             self.assertEqual(cli._main(["bug", "stress-test"]), 0)
         self.assertEqual(victim.read_text(), "keep me")
         self.assertFalse(cli.BUG_REPORT_FILE.is_symlink())
-        self.assertEqual(stat.S_IMODE(cli.BUG_REPORT_FILE.stat().st_mode), 0o600)
+        if os.name != "nt":
+            self.assertEqual(stat.S_IMODE(cli.BUG_REPORT_FILE.stat().st_mode), 0o600)
 
 
 class TestScopedTools(TempHome):
@@ -202,7 +203,8 @@ class TestScopedTools(TempHome):
                                   {"HARNESS_CLOUD_0_API_KEY": "sk-secret-literal-2"})
             self.assertNotIn("sk-secret-literal", json.dumps(seen["env"]))
             self.assertEqual(seen["file"]["providers"]["cloud"]["settings"]["apiKey"], "sk-secret-literal-1")
-            self.assertEqual(seen["mode"], 0o600)
+            if os.name != "nt":
+                self.assertEqual(seen["mode"], 0o600)
             self.assertEqual(seen["env"]["HARNESS_INSTALL_DIR"], str(cli.WORKSPACE))
             content = json.loads(seen["env"]["OPENCODE_CONFIG_CONTENT"])
             self.assertNotIn("env", content["providers"]["cloud"])

@@ -42,10 +42,11 @@ IS_WINDOWS = os.name == "nt"
 IS_MACOS = sys.platform == "darwin"
 IS_LINUX = sys.platform.startswith("linux")
 
+HARNESS_VERSION = "0.1.0-beta.1"
 MIN_SHARD_GGUF_BYTES = 1024**2
 MIN_VALID_GGUF_BYTES = 10 * 1024 * 1024
 DOWNLOAD_CHUNK_BYTES = 1024 * 1024
-USER_AGENT = "harness-installer/1.0"
+USER_AGENT = f"harness-installer/{HARNESS_VERSION}"
 HARNESS_ENV_FILE = Path.home() / ".config" / "opencode" / "cloud-coder.env"
 
 
@@ -2948,6 +2949,7 @@ def find_llama_runtime() -> Optional[tuple[list[str], dict[str, str], str]]:
     home = Path.home()
 
     # Preserve workstation legacy CUDA llama.cpp build path on Linux if present.
+    server_exe = "llama-server.exe" if IS_WINDOWS else "llama-server"
     if IS_LINUX:
         legacy_dir = home / "AI" / "llama.cpp" / "llama-b13605"
         legacy_bin = legacy_dir / "llama-server"
@@ -2961,8 +2963,12 @@ def find_llama_runtime() -> Optional[tuple[list[str], dict[str, str], str]]:
                 ld_parts.append(existing_ld)
             return ([str(legacy_bin)], {"LD_LIBRARY_PATH": ":".join(ld_parts)}, str(legacy_bin))
 
+    managed_llama = _managed_llama_dir()
+    managed_server = managed_llama / server_exe
+    if _is_executable_file(managed_server):
+        return ([str(managed_server)], _llama_lib_env(managed_llama), str(managed_server))
+
     path_str = augmented_env().get("PATH", "")
-    server_exe = "llama-server.exe" if IS_WINDOWS else "llama-server"
     found_server = shutil.which("llama-server", path=path_str)
     if found_server:
         return ([found_server], {}, found_server)
@@ -3022,6 +3028,7 @@ def find_llama_bench() -> Optional[tuple[list[str], dict[str, str], str]]:
             return ([str(p)], {}, f"LLAMA_BENCH_BIN ({p})")
 
     home = Path.home()
+    bench_exe = "llama-bench.exe" if IS_WINDOWS else "llama-bench"
     if IS_LINUX:
         legacy_dir = home / "AI" / "llama.cpp" / "llama-b13605"
         legacy_bin = legacy_dir / "llama-bench"
@@ -3035,8 +3042,12 @@ def find_llama_bench() -> Optional[tuple[list[str], dict[str, str], str]]:
                 ld_parts.append(existing_ld)
             return ([str(legacy_bin)], {"LD_LIBRARY_PATH": ":".join(ld_parts)}, str(legacy_bin))
 
+    managed_llama = _managed_llama_dir()
+    managed_bench = managed_llama / bench_exe
+    if _is_executable_file(managed_bench):
+        return ([str(managed_bench)], _llama_lib_env(managed_llama), str(managed_bench))
+
     path_str = augmented_env().get("PATH", "")
-    bench_exe = "llama-bench.exe" if IS_WINDOWS else "llama-bench"
     found = shutil.which("llama-bench", path=path_str)
     if found:
         return ([found], {}, found)
@@ -3073,6 +3084,22 @@ def _managed_bin_dir() -> Path:
         base = Path(local_app) if local_app else (Path.home() / "AppData" / "Local")
         return base / "Harness" / "bin"
     return Path.home() / ".local" / "bin"
+
+
+def _managed_llama_dir() -> Path:
+    if IS_WINDOWS:
+        local_app = os.environ.get("LOCALAPPDATA")
+        base = Path(local_app) if local_app else (Path.home() / "AppData" / "Local")
+        return base / "Harness" / "llama.cpp"
+    return Path.home() / ".local" / "share" / "harness" / "llama.cpp"
+
+
+def _llama_lib_env(llama_dir: Path) -> dict[str, str]:
+    if IS_WINDOWS:
+        return {}
+    key = "DYLD_LIBRARY_PATH" if IS_MACOS else "LD_LIBRARY_PATH"
+    existing = os.environ.get(key, "")
+    return {key: f"{llama_dir}:{existing}" if existing else str(llama_dir)}
 
 
 def _find_doc_tool(name: str) -> Optional[Path]:
@@ -3199,28 +3226,306 @@ def install_opencode() -> bool:
     ) and find_opencode() is not None
 
 
+# Pinned GitHub release asset sizes and SHA-256 digests so first-run setup can download
+# directly from github.com without hitting unauthenticated api.github.com rate limits.
+_PINNED_RELEASE_ASSETS: dict[tuple[str, str], tuple[dict[str, object], ...]] = {
+    ("anomalyco/opencode", "v2.7.0"): (
+        {"name": "opencode-linux-x64.tar.gz", "size": 131118988, "digest": "sha256:da3079ad0a80fa2c4c751ac5a14e1d6f7877f2529cbc417a039fe563e7171c60"},
+        {"name": "opencode-linux-x64-musl.tar.gz", "size": 130576171, "digest": "sha256:36e0e3b5ab6675c37cbbb5311b46c295526e64d3bff998725e2dffe44f352383"},
+        {"name": "opencode-linux-arm64.tar.gz", "size": 128954484, "digest": "sha256:15ed34ebf68256a86b808ccbd99d32e9ab654186487c06d8199acb662edb498a"},
+        {"name": "opencode-linux-arm64-musl.tar.gz", "size": 127854234, "digest": "sha256:f20b75477ccf5240b260adece64540e8b597f7999ee1ff7c0eee8fa029814202"},
+        {"name": "opencode-windows-x64.zip", "size": 132624136, "digest": "sha256:f4c6984bf4c2a1992ddaba521ffb6d2010928257b625a73c503f7f793c0dd7fa"},
+        {"name": "opencode-windows-arm64.zip", "size": 125300303, "digest": "sha256:72c504b5b96a5bb300c0603dd97d223ebd289a9f48e38c0cd08755eca74b1b71"},
+        {"name": "opencode-darwin-arm64.zip", "size": 115164199, "digest": "sha256:241b846a3008c6b5ca091f50d9cedcfcebd21b298d51e9b83c451bb2821a055c"},
+        {"name": "opencode-darwin-x64.zip", "size": 115427334, "digest": "sha256:d6de7ff9c2d230d1db7b0ef7be6b94c586c6bf88c719b9b2c35be849b8781061"},
+    ),
+    ("astral-sh/uv", "0.14.0"): (
+        {"name": "uv-x86_64-unknown-linux-musl.tar.gz", "size": 19079478, "digest": "sha256:faea6f7a44be208b108a0356a889cad02491e558920276c8622cf8c9d2caca08"},
+        {"name": "uv-aarch64-unknown-linux-musl.tar.gz", "size": 17557357, "digest": "sha256:b2e6fd5c9810c7a510850c23d53b673c46c38cbdf88c20c20a4e2f2fcc6c699c"},
+        {"name": "uv-x86_64-pc-windows-msvc.zip", "size": 15809813, "digest": "sha256:4599e5fcab7f4eb1c1524c2ead0a95f825971b5d32015cdc22477193b4b7e27f"},
+        {"name": "uv-aarch64-pc-windows-msvc.zip", "size": 16033577, "digest": "sha256:8499027486706f43a068b484e8ff22cc2eafe84d9207da46de848832544ff404"},
+        {"name": "uv-aarch64-apple-darwin.tar.gz", "size": 14761448, "digest": "sha256:9f29a3f22aff771cb5695eb5e3f77e359177e6d09ea0278b0aa3928ec6b63fb1"},
+        {"name": "uv-x86_64-apple-darwin.tar.gz", "size": 17705571, "digest": "sha256:07fdb9ee2c47f75a690aa112499a47795d16f4d4c6003e1fb039d129a7f75f45"},
+    ),
+    ("jgm/pandoc", "3.15"): (
+        {"name": "pandoc-3.15-linux-amd64.tar.gz", "size": 38867415, "digest": "sha256:b1b952cf00581713d9141f571b1855bc40fc766061ea97e51bba6f48efa0ddac"},
+        {"name": "pandoc-3.15-linux-arm64.tar.gz", "size": 41672664, "digest": "sha256:715e5137b7594c243c4f5462ebae6d62d9d3f5bfa826f4ae833ade5e40a07052"},
+        {"name": "pandoc-3.15-windows-x86_64.zip", "size": 46261717, "digest": "sha256:e2a4ef90759932b574f4e4afcf624b7f8b9b14cbba8744e86266a9096d351247"},
+        {"name": "pandoc-3.15-arm64-macOS.zip", "size": 46507246, "digest": "sha256:71b87dae3a842e217588afcc2a263562eed7e97c262b15793721d7a687f17903"},
+        {"name": "pandoc-3.15-x86_64-macOS.zip", "size": 30539068, "digest": "sha256:90e0c66d00fb4dd2333c11d26498f57093548a68e58a1d0f5ffe874dd8624ca8"},
+    ),
+    ("typst/typst", "v0.15.1"): (
+        {"name": "typst-x86_64-unknown-linux-musl.tar.xz", "size": 17462992, "digest": "sha256:a6d077d0a95eed5a2eba715b2dae06be954f624ccbf85758a03f389ded33118c"},
+        {"name": "typst-aarch64-unknown-linux-musl.tar.xz", "size": 16216812, "digest": "sha256:5aa8d74a3d906e60ea12a66ac2f37f8eef1b14cbad7182a745e393a10c23dcee"},
+        {"name": "typst-x86_64-pc-windows-msvc.zip", "size": 22463684, "digest": "sha256:19ce3551153c2fe7ee9fa2f95208310c8f4d3209fedb699e0333faf8913f6736"},
+        {"name": "typst-aarch64-pc-windows-msvc.zip", "size": 21246627, "digest": "sha256:4ab28e1b71ec3184d38d580ab797f499b6770d952b6b19167be5cea5c2662e14"},
+        {"name": "typst-aarch64-apple-darwin.tar.xz", "size": 14438168, "digest": "sha256:48f62ed034aa3a7978309579ac6ca00045e2ef0da73114e8af27cfd8e74dc05a"},
+        {"name": "typst-x86_64-apple-darwin.tar.xz", "size": 15635600, "digest": "sha256:7f9fdd9584866245de9a79e0add8f9236fae6f40a8a45e2c4771ccc14db4e0fa"},
+    ),
+    ("ggml-org/llama.cpp", "b13833"): (
+        {"name": "llama-b13833-bin-ubuntu-x64.tar.gz", "size": 24883523, "digest": "sha256:09b8a06413d95152a3b3bdc502b8ed68c91cbf9a54d98b652e225f7edeefa619"},
+        {"name": "llama-b13833-bin-ubuntu-vulkan-x64.tar.gz", "size": 33089796, "digest": "sha256:b3d43f8e7dcee8d7731c7de9540c7a9ade73b1ebc26f75d0d0d0e1d17045b56e"},
+        {"name": "llama-b13833-bin-ubuntu-arm64.tar.gz", "size": 20312613, "digest": "sha256:d6d98856d7c14b41d8952c8d5df5b871be1f03c7a23a442abb43254916284483"},
+        {"name": "llama-b13833-bin-ubuntu-vulkan-arm64.tar.gz", "size": 28507695, "digest": "sha256:1768ecccfce3966d2dc2c0a18caa5ed61ebe6829f25e97e97a0510496e65e7ce"},
+        {"name": "llama-b13833-bin-win-cpu-x64.zip", "size": 27825834, "digest": "sha256:b86e7b5691e792a8ea4686eb2039edab8cb44b50ae84700313e3fd9f7242becf"},
+        {"name": "llama-b13833-bin-win-vulkan-x64.zip", "size": 31243939, "digest": "sha256:221487da2935036c39490834dce89d7c0382c9289fd61bfd08d33a2dc9a90b44"},
+        {"name": "llama-b13833-bin-win-cpu-arm64.zip", "size": 15647390, "digest": "sha256:77bc6c944bc30d7f252ff68cc064e7db4710c80b653188bf498a3f7f7d9b98ec"},
+        {"name": "llama-b13833-bin-win-vulkan-arm64.zip", "size": 20425222, "digest": "sha256:a80716f672a816659ae8c654de3784cb1b40c1b8e74a07869e4a011e79584420"},
+        {"name": "llama-b13833-bin-macos-arm64.tar.gz", "size": 17971697, "digest": "sha256:2547c2bb493cb1bf3488412c5a8e8d0ed6acc32908040e8d41560f6e477ac08d"},
+    ),
+}
+
+LLAMA_CPP_RELEASE_TAG = "b13833"
+_LLAMA_SHARED_LIB_RE = re.compile(
+    r"^(?:lib[A-Za-z0-9._-]+\.(?:so(?:\.[0-9]+)*|dylib)|[A-Za-z0-9._-]+\.dll)$"
+)
+_LLAMA_POSIX_LIB_LINK_RE = re.compile(r"^lib[A-Za-z0-9._-]+\.(?:so(?:\.[0-9]+)*|dylib)$")
+
+
+def _has_vulkan_gpu_runtime() -> bool:
+    """Return True when a compute-capable GPU and Vulkan loader appear available for llama.cpp."""
+    if IS_WINDOWS:
+        sysroot = Path(os.environ.get("SYSTEMROOT") or r"C:\Windows")
+        if not (sysroot / "System32" / "vulkan-1.dll").is_file():
+            return False
+        profile = hhw.load_hardware_profile() or {}
+        if "gpu_has_compute" in profile:
+            return bool(profile["gpu_has_compute"])
+        gpu_name = str(profile.get("gpu_name") or "").strip().lower()
+        gpu_vendor = str(profile.get("gpu_vendor") or "").strip().lower()
+        if gpu_name and gpu_name != "none detected" and gpu_vendor != "none":
+            return True
+        return bool(shutil.which("nvidia-smi") or list((sysroot / "System32").glob("amdvlk*.dll")))
+    if IS_LINUX:
+        import ctypes.util
+        has_loader = bool(ctypes.util.find_library("vulkan")) or any(
+            Path(p).exists() for p in (
+                "/usr/lib/x86_64-linux-gnu/libvulkan.so.1",
+                "/usr/lib/aarch64-linux-gnu/libvulkan.so.1",
+                "/usr/lib64/libvulkan.so.1",
+                "/usr/lib/libvulkan.so.1",
+            )
+        )
+        if not has_loader:
+            return False
+        has_gpu = bool(shutil.which("nvidia-smi")) or bool(list(Path("/dev/dri").glob("renderD*")))
+        return has_gpu
+    return False
+
+
+def _select_llama_cpp_asset(tag: str = LLAMA_CPP_RELEASE_TAG) -> str:
+    arch = "arm64" if platform.machine().lower() in ("arm64", "aarch64") else "x64"
+    if IS_WINDOWS:
+        backend = "vulkan" if _has_vulkan_gpu_runtime() else "cpu"
+        return f"llama-{tag}-bin-win-{backend}-{arch}.zip"
+    if IS_MACOS:
+        return f"llama-{tag}-bin-macos-arm64.tar.gz"
+    if _has_vulkan_gpu_runtime():
+        return f"llama-{tag}-bin-ubuntu-vulkan-{arch}.tar.gz"
+    return f"llama-{tag}-bin-ubuntu-{arch}.tar.gz"
+
+
+def _resolve_release_asset(
+    repo: str,
+    tag: str,
+    asset_matcher: Callable[[str], bool],
+) -> tuple[str, int, str]:
+    """Return (download_url, size, sha256_digest) from pinned manifest or GitHub Releases API."""
+    for pinned in _PINNED_RELEASE_ASSETS.get((repo, tag), ()):
+        name = str(pinned["name"])
+        if asset_matcher(name):
+            url = f"https://github.com/{repo}/releases/download/{tag}/{urllib.parse.quote(name)}"
+            return url, int(pinned["size"]), str(pinned["digest"])
+
+    url = f"https://api.github.com/repos/{repo}/releases/tags/{tag}"
+    headers = {"User-Agent": USER_AGENT, "Accept": "application/vnd.github+json"}
+    req = urllib.request.Request(url, headers=headers)
+    try:
+        with _urlopen(req) as resp:
+            release = json.loads(resp.read(4 * 1024**2))
+    except urllib.error.HTTPError as exc:
+        token = (os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or "").strip()
+        if exc.code != 403 or not token:
+            raise
+        auth_req = urllib.request.Request(url, headers=headers)
+        auth_req.add_unredirected_header("Authorization", f"Bearer {token}")
+        with _urlopen(auth_req) as resp:
+            release = json.loads(resp.read(4 * 1024**2))
+    asset = next((a for a in release["assets"] if asset_matcher(a["name"])), None)
+    if not asset or release["tag_name"] != tag:
+        raise ValueError("No matching release asset for this platform")
+    return str(asset["browser_download_url"]), int(asset["size"]), str(asset.get("digest") or "")
+
+
+def _download_verified_release_archive(
+    download_url: str,
+    size: int,
+    digest: str,
+    archive: Path,
+) -> None:
+    if not 0 < size <= 1024**3 or not re.fullmatch(r"sha256:[a-f0-9]{64}", digest or ""):
+        raise ValueError("Missing or unsafe release size or SHA256")
+    sha = hashlib.sha256()
+    with _urlopen(download_url, timeout=180) as resp, archive.open("xb") as out:
+        _check_binary(resp, size)
+        for chunk in iter(lambda: resp.read(DOWNLOAD_CHUNK_BYTES), b""):
+            if out.tell() + len(chunk) > size:
+                raise ValueError("Oversized release download")
+            out.write(chunk)
+            sha.update(chunk)
+    if archive.stat().st_size != size or "sha256:" + sha.hexdigest() != digest:
+        raise ValueError("Release size or SHA256 mismatch")
+
+
+def _extract_llama_bundle(archive: Path, directory: Path) -> set[str]:
+    """Stream llama-server, llama-bench, and their shared libraries from a verified release archive.
+
+    Only plain regular files matching the required executables or shared libraries are written,
+    plus validated intra-directory POSIX library symlinks pointing strictly to extracted files.
+    """
+    server_exe = "llama-server.exe" if IS_WINDOWS else "llama-server"
+    bench_exe = "llama-bench.exe" if IS_WINDOWS else "llama-bench"
+    wanted_bins = {server_exe, bench_exe}
+    extracted: set[str] = set()
+    pending_links: list[tuple[str, str]] = []
+    total = [0]
+
+    def want_regular(base: str) -> bool:
+        return base in wanted_bins or bool(_LLAMA_SHARED_LIB_RE.fullmatch(base))
+
+    def validate_member(count: int, name: str, regular: bool, symlink: bool, ignorable: bool) -> str:
+        if count > ARCHIVE_MEMBER_LIMIT:
+            raise ValueError("Too many files in archive")
+        _check_member_name(name)
+        if not regular and not symlink and not ignorable:
+            raise ValueError(f"Special file in archive: {name!r}")
+        base = name.replace("\\", "/").rsplit("/", 1)[-1]
+        if regular and want_regular(base):
+            if base in extracted:
+                raise ValueError(f"Duplicate archive entry: {base!r}")
+            return base
+        if not regular and want_regular(base):
+            if symlink and not IS_WINDOWS and _LLAMA_POSIX_LIB_LINK_RE.fullmatch(base):
+                return ""
+            raise ValueError(f"Archive entry is not a regular file: {name!r}")
+        return ""
+
+    with archive.open("rb") as stream:
+        magic = stream.read(6)
+    try:
+        if magic.startswith(b"PK"):
+            with zipfile.ZipFile(archive) as zf:
+                for count, info in enumerate(zf.infolist(), 1):
+                    kind = stat.S_IFMT(info.external_attr >> 16)
+                    regular = not info.is_dir() and kind in (0, stat.S_IFREG)
+                    symlink = kind == stat.S_IFLNK
+                    ignorable = info.is_dir() or symlink
+                    if base := validate_member(count, info.filename, regular, symlink, ignorable):
+                        with zf.open(info) as source:
+                            _write_member(source, directory / base, total)
+                        extracted.add(base)
+        else:
+            opener = gzip.open if magic.startswith(b"\x1f\x8b") else (
+                lzma.open if magic.startswith(b"\xfd7zXZ\x00") else bz2.open if magic.startswith(b"BZh") else open
+            )
+            with opener(archive, "rb") as raw, tarfile.open(
+                    fileobj=_CappedReader(raw, ARCHIVE_TOTAL_LIMIT), mode="r|") as tf:
+                for count, member in enumerate(tf, 1):
+                    symlink = member.issym()
+                    ignorable = member.isdir() or member.islnk() or symlink
+                    if base := validate_member(count, member.name, member.isreg(), symlink, ignorable):
+                        with tf.extractfile(member) as source:
+                            _write_member(source, directory / base, total)
+                        extracted.add(base)
+                    elif symlink and not IS_WINDOWS:
+                        link_base = member.name.replace("\\", "/").rsplit("/", 1)[-1]
+                        target = member.linkname
+                        if _LLAMA_POSIX_LIB_LINK_RE.fullmatch(link_base):
+                            if "/" in target or "\\" in target or ".." in target or not _LLAMA_POSIX_LIB_LINK_RE.fullmatch(target):
+                                raise ValueError(f"Unsafe library symlink target in archive: {target!r}")
+                            pending_links.append((link_base, target))
+    except (zipfile.BadZipFile, tarfile.TarError, lzma.LZMAError, EOFError) as exc:
+        raise ValueError(f"Corrupt or unsafe archive: {exc}") from exc
+
+    if server_exe not in extracted:
+        raise ValueError(f"Archive does not contain: {server_exe}")
+
+    if pending_links:
+        link_map: dict[str, str] = {}
+        for link_base, target in pending_links:
+            if link_base in link_map:
+                raise ValueError(f"Duplicate library symlink in archive: {link_base!r}")
+            link_map[link_base] = target
+        for link_base, target in pending_links:
+            if link_base in extracted:
+                raise ValueError(f"Library symlink collides with regular file: {link_base!r}")
+            cur, seen = target, {link_base}
+            while cur in link_map:
+                if cur in seen:
+                    raise ValueError(f"Cyclic library symlink in archive: {link_base!r}")
+                seen.add(cur)
+                cur = link_map[cur]
+            if cur not in extracted:
+                raise ValueError(f"Dangling library symlink in archive: {link_base!r} -> {target!r}")
+        for link_base, target in pending_links:
+            os.symlink(target, directory / link_base)
+
+    return extracted
+
+
 def install_llama_cpp() -> bool:
     section("Installing llama.cpp (runs local AI models)")
-    script = "install.ps1" if IS_WINDOWS else "install.sh"
-    expected = (
-        "33ad03992b251c6c723186902ff451dc5e2650d029696ad9e0f4186c5e2c67b9" if IS_WINDOWS else
-        "9ff1a7b3e834974ac23800158ef8d0c7742dac84eaa3c7e111fe11c7df10335e"
-    )
+    tag = LLAMA_CPP_RELEASE_TAG
+    asset_name = _select_llama_cpp_asset(tag)
+    print(f"\nInstalling llama.cpp {tag} ({asset_name})...")
     try:
-        with _urlopen(f"https://llama.app/{script}") as resp:
-            data = resp.read(1024 * 1024)
-        if hashlib.sha256(data).hexdigest() != expected:
-            raise ValueError("llama.app installer changed. Update Harness before retrying.")
-        with tempfile.TemporaryDirectory(prefix="harness-llama-") as tmp:
-            path = Path(tmp) / script
-            path.write_bytes(data)
-            cmd = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File"] if IS_WINDOWS else ["sh"]
-            env = _setup_env()
-            env["LLAMA_VERSION"] = "b13719"
-            subprocess.run([*cmd, str(path)], env=env, check=True)
-            return find_llama_runtime() is not None
-    except (OSError, ValueError, http.client.HTTPException, subprocess.CalledProcessError) as exc:
-        notice(f"ERROR: Could not install llama.cpp: {exc}", file=sys.stderr)
+        download_url, size, digest = _resolve_release_asset(
+            "ggml-org/llama.cpp", tag, lambda n: n == asset_name,
+        )
+        install_dir = _managed_llama_dir()
+        if install_dir.is_symlink() or install_dir.parent.is_symlink():
+            raise OSError(f"Refusing symlinked llama.cpp install directory: {install_dir}")
+        install_dir.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=install_dir.parent, prefix=".llama-install-") as tmp:
+            archive = Path(tmp) / "archive"
+            _download_verified_release_archive(download_url, size, digest, archive)
+            staging = Path(tmp) / "staged"
+            staging.mkdir()
+            extracted = _extract_llama_bundle(archive, staging)
+            if not IS_WINDOWS:
+                for exe in ("llama-server", "llama-bench"):
+                    p = staging / exe
+                    if p.is_file():
+                        p.chmod(0o755)
+            install_dir.mkdir(exist_ok=True)
+            if install_dir.is_symlink():
+                raise OSError(f"Refusing symlinked llama.cpp install directory: {install_dir}")
+            staged_items = sorted(staging.iterdir(), key=lambda p: p.name)
+            staged_names = {p.name for p in staged_items}
+            # Pre-validate every target before modifying install_dir so failures leave the prior install intact.
+            for item in staged_items:
+                dest = install_dir / item.name
+                if dest.is_dir() and not dest.is_symlink():
+                    raise OSError(f"Refusing to overwrite directory: {dest}")
+                if not dest.is_symlink():
+                    _check_file(dest)
+            for item in staged_items:
+                dest = install_dir / item.name
+                os.replace(item, dest)
+            # Prune stale files from older releases only after all staged entries are in place.
+            for existing in list(install_dir.iterdir()):
+                if existing.name not in staged_names:
+                    if existing.is_symlink() or existing.is_file():
+                        existing.unlink()
+            print(f"  Installed llama.cpp {tag} ({len(extracted)} files) -> {install_dir}")
+        return find_llama_runtime() is not None
+    except Exception as exc:
+        notice(
+            f"ERROR: Could not install llama.cpp {tag}: {exc}\n"
+            "You can install llama.cpp manually from https://github.com/ggml-org/llama.cpp/releases "
+            "and place llama-server on PATH.",
+            file=sys.stderr,
+        )
         return False
 
 
@@ -3338,31 +3643,13 @@ def _install_github_release_binary(
 ) -> bool:
     """Verify the tagged release archive before extracting named binaries."""
     print(f"\nInstalling {label} {tag}...")
-    url = f"https://api.github.com/repos/{repo}/releases/tags/{tag}"
     try:
-        with _urlopen(urllib.request.Request(url, headers={"User-Agent": USER_AGENT})) as resp:
-            release = json.loads(resp.read(4 * 1024**2))
-        asset = next((a for a in release["assets"] if asset_matcher(a["name"])), None)
-        if not asset or release["tag_name"] != tag:
-            raise ValueError("No matching release asset for this platform")
-        size = asset["size"]
-        digest = asset.get("digest", "")
-        if not 0 < size <= 1024**3 or not re.fullmatch(r"sha256:[a-f0-9]{64}", digest or ""):
-            raise ValueError("Missing or unsafe release size or SHA256")
+        download_url, size, digest = _resolve_release_asset(repo, tag, asset_matcher)
         bin_dir = directory or _managed_bin_dir()
         bin_dir.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=bin_dir) as tmp:
             archive = Path(tmp) / "archive"
-            sha = hashlib.sha256()
-            with _urlopen(asset["browser_download_url"], timeout=120) as resp, archive.open("xb") as out:
-                _check_binary(resp, size)
-                for chunk in iter(lambda: resp.read(DOWNLOAD_CHUNK_BYTES), b""):
-                    if out.tell() + len(chunk) > size:
-                        raise ValueError("Oversized release download")
-                    out.write(chunk)
-                    sha.update(chunk)
-            if archive.stat().st_size != size or "sha256:" + sha.hexdigest() != digest:
-                raise ValueError("Release size or SHA256 mismatch")
+            _download_verified_release_archive(download_url, size, digest, archive)
 
             executables = tuple(n + ".exe" if IS_WINDOWS else n for n in (binary_name, *extra))
             staging = Path(tmp) / "staged"

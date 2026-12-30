@@ -135,7 +135,7 @@ class TestCompilers(TempScheduleEnv):
         sched = self._make_entry()
         svc = hsched.compile_systemd_service(sched, "/usr/bin/python3", cli_with_space)
         self.assertIn(hsched.SYSTEMD_MARKER, svc)
-        self.assertIn('ExecStart="/usr/bin/python3" "/home/user/Agent Harness/harness/bin/harness_cli.py" "schedule" "run" "morning-audit"', svc)
+        self.assertIn(f'ExecStart="/usr/bin/python3" "{cli_with_space}" "schedule" "run" "morning-audit"', svc)
 
         self.assertEqual(hsched.compile_systemd_timer_lines({"kind": "daily", "time": "08:30"}), ["OnCalendar=*-*-* 08:30:00"])
         self.assertEqual(hsched.compile_systemd_timer_lines({"kind": "weekly", "days": ["mon", "wed", "fri"], "time": "09:15"}), ["OnCalendar=Mon,Wed,Fri *-*-* 09:15:00"])
@@ -357,7 +357,8 @@ class TestScheduleCliAndRedaction(TempScheduleEnv):
 
         rc, out, err = run_cli("add", "--name", "Morning Audit", "--daily", "08:30", "--dir", str(self.project), "--prompt", "Check repo", "--mode", "cloud")
         self.assertEqual(rc, 0, err)
-        self.assertEqual(stat.S_IMODE(hsched.SCHEDULES_FILE.stat().st_mode), 0o600)
+        if os.name != "nt":
+            self.assertEqual(stat.S_IMODE(hsched.SCHEDULES_FILE.stat().st_mode), 0o600)
 
         rc, out, _ = run_cli("list", "--json")
         self.assertEqual(rc, 0)
@@ -438,10 +439,11 @@ class TestHeadlessAndRunner(TempScheduleEnv):
                 schedule_meta={"id": "morning-audit", "name": "Morning Audit"},
             )
         self.assertEqual(rc, 0)
-        self.assertEqual(captured["cmd"][:3], ["/usr/bin/opencode", "run", "--standalone"])
+        self.assertEqual(captured["cmd"][:3], [str(Path("/usr/bin/opencode")), "run", "--standalone"])
         self.assertNotIn("sk-super-secret-value", json.dumps(captured["env"]))
         self.assertEqual(captured["env"]["HARNESS_SCHEDULE_RUN_ID"], "morning-audit")
-        self.assertEqual(captured["task_mode"], 0o600)
+        if os.name != "nt":
+            self.assertEqual(captured["task_mode"], 0o600)
         self.assertIn("Audit repo carefully", captured["task_text"])
         for name, agent in captured["config"]["agents"].items():
             if not agent.get("disabled") and not agent.get("hidden"):

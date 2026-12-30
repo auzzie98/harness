@@ -115,6 +115,28 @@ AGENT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 _-]{0,47}$")
 RESERVED_AGENT_NAMES = ("build", "plan", "general", "explore", "compaction")
 STOCK_AGENT_SLUGS = ("chief-of-staff", "developer", "reviewer", "researcher", "writer",
                      "prompter", "solo", "dual-chief", "worker", "session-trace")
+PROTECTED_AGENT_SLUGS = frozenset({
+    "chief-of-staff",
+    "developer",
+    "dual-chief",
+    "researcher",
+    "session-trace",
+    "solo",
+    "writer",
+})
+STOCK_SKILL_SLUGS = (
+    "chief-delegation",
+    "code-review-audit",
+    "dev-implementation",
+    "document-generation",
+    "dual-verification",
+    "dual-worker",
+    "prompt-drafting",
+    "schedule-management",
+    "session-trace-review",
+    "solo-execution",
+    "web-research",
+)
 # Step cap for coordinators so a delegation loop cannot run unbounded.
 COORDINATOR_MAX_STEPS = 50
 FRONTMATTER_RE = re.compile(r"^(---\r?\n)([\s\S]*?)(\r?\n---[ \t]*(?:\r?\n|$))")
@@ -190,11 +212,14 @@ def usage() -> None:
 
     hs.section("Maintenance & Diagnostics")
     print("""  schedule      OS-scheduled tasks: [list|show|add|edit|enable|disable|delete|run|logs|sync|pause|resume]
+  agents        Manage agents: [list|delete <id>|revert-defaults]
   settings      Manage stack, API agents, compute mode, local model, and folders
   doctor        Check environment, hardware profile, and installed models
   bug [msg]     Generate a redacted diagnostic report for GitHub
   update        Check for and apply Harness updates from git
   wipe-traces   Clear saved OpenCode session traces (all or --dir <path>)
+  factory-reset Reset Harness settings, agents, stacks, skills, and schedules to defaults
+  -V, --version Show Harness version
   -h, --help    Show this help message""")
 
     hs.section("Options")
@@ -2521,6 +2546,210 @@ def create_agent(
     return path
 
 
+def is_protected_agent(agent_id: str) -> bool:
+    """Return True if agent_id is a protected core agent that cannot be deleted."""
+    return (agent_id or "").strip().lower() in PROTECTED_AGENT_SLUGS
+
+
+def stacks_referencing_agent(agent_id: str, workspace: Optional[Path] = None) -> list[str]:
+    """Return labels of saved custom stacks that reference agent_id (by slug or display name)."""
+    slug = (agent_id or "").strip().lower()
+    if not slug:
+        return []
+    targets = {slug}
+    try:
+        path = agent_file_path(slug, workspace)
+        if path.is_file() and not path.is_symlink():
+            targets.add(_agent_display_name(path).lower())
+    except ValueError:
+        pass
+    refs: list[str] = []
+    for spec in load_custom_stacks():
+        members = {str(a).strip().lower() for a in spec.get("active_agents", ())}
+        if spec.get("default_agent"):
+            members.add(str(spec["default_agent"]).strip().lower())
+        if targets & members:
+            refs.append(spec.get("label") or spec.get("id") or "custom")
+    return refs
+
+
+def _check_safe_opencode_dir(base: Path, subdir: str) -> Path:
+    opencode_dir = base / ".opencode"
+    target_dir = opencode_dir / subdir
+    if opencode_dir.is_symlink() or target_dir.is_symlink():
+        raise OSError(f"Refusing symlinked directory: {target_dir}")
+    target_dir.mkdir(parents=True, exist_ok=True)
+    if target_dir.is_symlink():
+        raise OSError(f"Refusing symlinked directory: {target_dir}")
+    return target_dir
+
+
+def delete_agent(agent_id: str, workspace: Optional[Path] = None) -> Path:
+    """Delete an agent markdown file unless it is one of the protected core agents."""
+    slug = _require_slug(agent_id, "Agent ID")
+    if is_protected_agent(slug):
+        raise ValueError(f"Core agent '{slug}' is protected and cannot be deleted.")
+    base = workspace or WORKSPACE
+    agents_dir = _check_safe_opencode_dir(base, "agents")
+    path = agents_dir / f"{slug}.md"
+    if path.is_symlink():
+        raise OSError(f"Refusing symlinked agent file: {path}")
+    if not path.is_file():
+        raise FileNotFoundError(f"Agent '{slug}' does not exist.")
+    path.unlink()
+    return path
+
+
+def _load_default_snapshot(rel_path: str, workspace: Optional[Path] = None) -> str:
+    """Load pristine default file text from assets/defaults/ (with git HEAD fallback)."""
+    base = workspace or WORKSPACE
+    bundled = base / "assets" / "defaults" / rel_path
+    if bundled.is_file() and not bundled.is_symlink():
+        return bundled.read_text(encoding="utf-8")
+    if (base / ".git").exists():
+        res = _run_git(base, "show", f"HEAD:.opencode/{rel_path}")
+        if res.returncode == 0 and res.stdout:
+            return res.stdout
+    raise FileNotFoundError(f"Default snapshot missing for {rel_path}")
+
+
+def revert_default_agents(workspace: Optional[Path] = None) -> tuple[list[str], list[str]]:
+    """Restore all 10 stock default agents to pristine defaults without touching custom agents.
+
+    Returns (restored_slugs, unchanged_slugs).
+    """
+    base = workspace or WORKSPACE
+    agents_dir = _check_safe_opencode_dir(base, "agents")
+    restored: list[str] = []
+    unchanged: list[str] = []
+    for slug in STOCK_AGENT_SLUGS:
+        default_text = _load_default_snapshot(f"agents/{slug}.md", base)
+        dest = agents_dir / f"{slug}.md"
+        if dest.is_symlink():
+            raise OSError(f"Refusing symlinked agent file: {dest}")
+        if dest.is_file():
+            try:
+                if dest.read_text(encoding="utf-8") == default_text:
+                    unchanged.append(slug)
+                    continue
+            except OSError:
+                pass
+        _atomic_write(dest, default_text, 0o644)
+        restored.append(slug)
+    return restored, unchanged
+
+
+def _safe_unlink_config(path: Path) -> bool:
+    if not os.path.lexists(path):
+        return False
+    if path.is_dir() and not path.is_symlink():
+        return False
+    path.unlink()
+    return True
+
+
+def factory_reset(workspace: Optional[Path] = None) -> dict:
+    """Reset Harness settings, agents, skills, stacks, API profiles, and schedules to defaults.
+
+    Preserves downloaded local models, user project directories, and OpenCode session traces.
+    """
+    base = workspace or WORKSPACE
+    warnings: list[str] = []
+
+    # 1. Restore all 10 default stock agents and remove any custom agents.
+    restored_agents, _ = revert_default_agents(base)
+    agents_dir = _check_safe_opencode_dir(base, "agents")
+    removed_custom_agents: list[str] = []
+    stock_agent_set = set(STOCK_AGENT_SLUGS)
+    for item in sorted(agents_dir.glob("*.md")):
+        if item.stem not in stock_agent_set:
+            if item.is_symlink() or item.is_file():
+                item.unlink()
+                removed_custom_agents.append(item.stem)
+
+    # 2. Restore stock SKILL.md files and remove any custom skill directories.
+    skills_dir = _check_safe_opencode_dir(base, "skills")
+    restored_skills: list[str] = []
+    stock_skill_set = set(STOCK_SKILL_SLUGS)
+    for slug in STOCK_SKILL_SLUGS:
+        try:
+            default_skill = _load_default_snapshot(f"skills/{slug}/SKILL.md", base)
+        except FileNotFoundError as exc:
+            warnings.append(str(exc))
+            continue
+        skill_dir = skills_dir / slug
+        if skill_dir.is_symlink():
+            raise OSError(f"Refusing symlinked skill directory: {skill_dir}")
+        skill_dir.mkdir(parents=True, exist_ok=True)
+        dest = skill_dir / "SKILL.md"
+        if dest.is_symlink():
+            raise OSError(f"Refusing symlinked skill file: {dest}")
+        if not dest.is_file() or dest.read_text(encoding="utf-8", errors="replace") != default_skill:
+            _atomic_write(dest, default_skill, 0o644)
+            restored_skills.append(slug)
+    removed_custom_skills: list[str] = []
+    for item in sorted(skills_dir.iterdir()):
+        if item.name in stock_skill_set:
+            continue
+        if item.is_symlink() or item.is_file():
+            item.unlink()
+            removed_custom_skills.append(item.name)
+        elif item.is_dir():
+            shutil.rmtree(item)
+            removed_custom_skills.append(item.name)
+
+    # 3. Clear Harness schedules and remove Harness-managed OS timer entries cleanly.
+    schedules_cleared = 0
+    try:
+        if hsched.SCHEDULES_FILE.is_file() and not hsched.SCHEDULES_FILE.is_symlink():
+            try:
+                raw_sched = json.loads(hsched.SCHEDULES_FILE.read_text(encoding="utf-8"))
+                if isinstance(raw_sched, dict) and isinstance(raw_sched.get("schedules"), list):
+                    schedules_cleared = len(raw_sched["schedules"])
+            except Exception:
+                schedules_cleared = 0
+        try:
+            hsched.sync_os_scheduler([], scheduler_enabled=True)
+        except Exception as exc:
+            warnings.append(f"OS schedule sync warning: {exc}")
+        _safe_unlink_config(hsched.SCHEDULES_FILE)
+        _safe_unlink_config(hsched.SCHEDULES_FILE.with_suffix(hsched.SCHEDULES_FILE.suffix + ".lock"))
+        _safe_unlink_config(hsched.SCHEDULE_STATE_FILE)
+        _safe_unlink_config(hsched.SCHEDULE_STATE_FILE.with_suffix(hsched.SCHEDULE_STATE_FILE.suffix + ".lock"))
+    except Exception as exc:
+        warnings.append(f"Could not clear schedules cleanly: {exc}")
+
+    # 4. Clear Harness user config & state files (preserving models, projects, and session traces).
+    cleared_files: list[str] = []
+    config_targets = (
+        ENV_FILE,
+        API_PROFILES_FILE,
+        CUSTOM_PROJECTS_FILE,
+        CUSTOM_STACKS_FILE,
+        LLAMA_OVERRIDES_FILE,
+        TRUSTED_PROJECTS_FILE,
+        UPDATE_CHECK_CACHE_FILE,
+        BUG_REPORT_FILE,
+        hw.HW_PROFILE_FILE,
+        hs.CUSTOM_MODELS_FILE,
+    )
+    for target in config_targets:
+        if _safe_unlink_config(target):
+            cleared_files.append(target.name)
+        lock_file = target.with_suffix(target.suffix + ".lock")
+        _safe_unlink_config(lock_file)
+
+    return {
+        "restored_agents": restored_agents,
+        "removed_custom_agents": removed_custom_agents,
+        "restored_skills": restored_skills,
+        "removed_custom_skills": removed_custom_skills,
+        "cleared_files": cleared_files,
+        "schedules_cleared": schedules_cleared,
+        "warnings": warnings,
+    }
+
+
 def attach_skill_to_agent(agent_path: Path, skill_name: str) -> None:
     """Allow one skill in an agent's permissions, preserving the rest of the file."""
     name = _require_slug(skill_name, "Skill name")
@@ -2832,11 +3061,15 @@ def _stack_config(target_dir: Path, spec: dict, providers: dict, refs: dict[str,
     enabled = set()
     for agent in spec["active_agents"]:
         name = names.get(agent, agent)
-        if spec["id"] not in AGENT_STACKS and name not in available:
-            if name == primary or "agent_models" in spec:
-                raise StackError(f"Stack '{spec['label']}': agent '{agent}' has no agent file.")
-            hs.notice(f"WARNING: Stack '{spec['label']}' skips missing agent: {agent}")
-            continue
+        if name not in available:
+            if spec["id"] not in AGENT_STACKS:
+                if name == primary or "agent_models" in spec:
+                    raise StackError(f"Stack '{spec['label']}': agent '{agent}' has no agent file.")
+                hs.notice(f"WARNING: Stack '{spec['label']}' skips missing agent: {agent}")
+                continue
+            if available and name != primary:
+                hs.notice(f"WARNING: Stack '{spec['label']}' skips missing agent: {agent}")
+                continue
         if name in enabled:
             raise StackError(f"Duplicate agent '{name}' in stack '{spec['label']}'.")
         enabled.add(name)
@@ -2988,8 +3221,12 @@ def _project_trust_surfaces(target_dir: Path) -> list[Path]:
         base_real = base.resolve()
         start = len(found)
         # bin/ impostors of Harness's own tools are listed alongside the config files.
-        found.extend(base / n for n in (*_TRUST_FILES, "bin/harness-doc", "bin/session-trace", "bin/harness-schedule")
-                     if os.path.lexists(base / n))
+        impostor_bins = tuple(
+            f"bin/{tool}{ext}"
+            for tool in ("harness-doc", "session-trace", "harness-schedule")
+            for ext in ("", ".cmd", ".bat", ".exe")
+        )
+        found.extend(base / n for n in (*_TRUST_FILES, *impostor_bins) if os.path.lexists(base / n))
         for tree in _TRUST_TREES:
             top = base / tree
             escaping = not Path(os.path.realpath(top)).is_relative_to(base_real)
@@ -3196,10 +3433,19 @@ def _grant_install_tools(config: dict) -> None:
     doc = str(WORKSPACE / "bin" / "harness-doc")
     trace = str(WORKSPACE / "bin" / "session-trace")
     sched = str(WORKSPACE / "bin" / "harness-schedule")
+    doc_grants = [f"{doc} *"]
+    trace_grants = [trace, f"{trace} *", f"python3 {trace}", f"python3 {trace} *"]
     sched_grants = [sched, f"{sched} *", f"python3 {sched}", f"python3 {sched} *"]
+    if hs.IS_WINDOWS:
+        doc_cmd = str(WORKSPACE / "bin" / "harness-doc.cmd")
+        trace_cmd = str(WORKSPACE / "bin" / "session-trace.cmd")
+        sched_cmd = str(WORKSPACE / "bin" / "harness-schedule.cmd")
+        doc_grants.append(f"{doc_cmd} *")
+        trace_grants.extend([trace_cmd, f"{trace_cmd} *"])
+        sched_grants.extend([sched_cmd, f"{sched_cmd} *"])
     grants = {
-        "writer": [f"{doc} *"],
-        "session-trace": [trace, f"{trace} *", f"python3 {trace}", f"python3 {trace} *"],
+        "writer": doc_grants,
+        "session-trace": trace_grants,
         "chief-of-staff": sched_grants,
         "dual-chief": sched_grants,
         "solo": sched_grants,
@@ -4572,6 +4818,74 @@ def _run_schedule(schedule_id: str, dry_run: bool, force: bool, in_window: bool,
     return int(exit_code)
 
 
+def _handle_agents_command(rest: list[str], assume_yes: bool = False) -> int:
+    args = [a for a in rest if a not in ("-y", "--yes")]
+    yes = assume_yes or ("-y" in rest) or ("--yes" in rest)
+    if not args:
+        if sys.stdin.isatty():
+            manage_agents_menu()
+            return 0
+        args = ["list"]
+    sub = args[0].strip().lower()
+    if sub in ("-h", "--help", "help"):
+        print("Usage: harness agents [list | delete <id> [--yes] | revert-defaults [--yes]]")
+        return 0
+    if sub == "list":
+        agents_dir = WORKSPACE / ".opencode" / "agents"
+        for path in sorted(agents_dir.glob("*.md")) if agents_dir.is_dir() else []:
+            slug = path.stem
+            status = "protected" if is_protected_agent(slug) else (
+                "default" if slug in STOCK_AGENT_SLUGS else "custom"
+            )
+            print(f"{slug:<18}  {_agent_display_name(path):<18}  [{status}]")
+        return 0
+    if sub == "delete":
+        if len(args) != 2:
+            hs.notice("ERROR: Usage: harness agents delete <agent-id> [--yes]", file=sys.stderr)
+            return 1
+        slug = args[1].strip().lower()
+        if is_protected_agent(slug):
+            hs.notice(f"ERROR: Core agent '{slug}' is protected and cannot be deleted.", file=sys.stderr)
+            return 1
+        refs = stacks_referencing_agent(slug)
+        if refs:
+            hs.notice(f"NOTE: Custom stack(s) referencing '{slug}': {', '.join(refs)}", file=sys.stderr)
+        if not yes:
+            if not _confirm(f"Delete agent '{slug}.md'? [y/N]: ", default=False):
+                print("Cancelled." + ("" if sys.stdin.isatty() else " Pass --yes to delete without a terminal."))
+                return 0 if sys.stdin.isatty() else 1
+        try:
+            delete_agent(slug)
+        except (OSError, ValueError) as exc:
+            hs.notice(f"ERROR: {exc}", file=sys.stderr)
+            return 1
+        print(f"Deleted agent '{slug}.md'.")
+        return 0
+    if sub in ("revert-defaults", "revert"):
+        if len(args) != 1:
+            hs.notice("ERROR: Usage: harness agents revert-defaults [--yes]", file=sys.stderr)
+            return 1
+        if not yes:
+            if not _confirm(
+                "Restore all 10 default agents to stock definitions (your custom agents stay untouched)? [y/N]: ",
+                default=False,
+            ):
+                print("Cancelled." + ("" if sys.stdin.isatty() else " Pass --yes to revert without a terminal."))
+                return 0 if sys.stdin.isatty() else 1
+        try:
+            restored, unchanged = revert_default_agents()
+        except (OSError, ValueError) as exc:
+            hs.notice(f"ERROR: {exc}", file=sys.stderr)
+            return 1
+        if restored:
+            print(f"Restored {len(restored)} default agent(s): {', '.join(restored)}.")
+        else:
+            print(f"All {len(unchanged)} default agents already match stock defaults.")
+        return 0
+    hs.notice(f"ERROR: Unknown agents subcommand '{sub}'. Use: list, delete <id>, revert-defaults.", file=sys.stderr)
+    return 1
+
+
 def _handle_schedule_command(rest: list[str], assume_yes: bool = False) -> int:
     sync_cli = WORKSPACE / "bin" / "harness_cli.py"
     allowed = set(get_all_stacks())
@@ -5567,6 +5881,107 @@ def _menu_group(title: str, danger: bool = False) -> None:
     print("\n  " + hs.rgb(hs.display(title), *color, bold=True))
 
 
+def manage_agents_menu() -> None:
+    while True:
+        hs.clear_screen()
+        hs.section("Manage Agents")
+        agents_dir = WORKSPACE / ".opencode" / "agents"
+        files = sorted(agents_dir.glob("*.md")) if agents_dir.is_dir() else []
+        deletable: list[tuple[str, str]] = []
+        for idx, path in enumerate(files, 1):
+            slug = path.stem
+            name = _agent_display_name(path)
+            tag = "[protected]" if is_protected_agent(slug) else (
+                "[default · deletable]" if slug in STOCK_AGENT_SLUGS else "[custom · deletable]"
+            )
+            print(f"  {idx:>2}) {name:<18} ({slug}.md)  {tag}")
+            if not is_protected_agent(slug):
+                deletable.append((slug, name))
+        print("")
+        _menu_key("d", "Delete an agent (custom or non-protected default)")
+        _menu_key("r", "Revert all default agents (keeps your custom agents)")
+        _menu_key("b", "Back")
+        choice = _read_prompt("Choose [d, r, b]: ").strip().lower()
+        if choice == "d":
+            if not deletable:
+                hs.notice("No deletable agents found.")
+                hs.pause_enter()
+                continue
+            slug = _read_prompt("Agent ID to delete (e.g. prompter or custom-slug): ").strip().lower()
+            if not slug:
+                continue
+            if is_protected_agent(slug):
+                hs.notice(f"Core agent '{slug}' is protected and cannot be deleted.")
+                hs.pause_enter()
+                continue
+            refs = stacks_referencing_agent(slug)
+            if refs:
+                hs.notice(f"NOTE: Custom stack(s) referencing '{slug}': {', '.join(refs)}")
+            if not _confirm(f"Delete agent '{slug}.md'? [y/N]: ", default=False):
+                continue
+            try:
+                delete_agent(slug)
+                hs.notice(f"Deleted agent '{slug}.md'.")
+            except (OSError, ValueError) as exc:
+                hs.notice(f"ERROR: {exc}")
+            hs.pause_enter()
+        elif choice == "r":
+            print("\nThis restores all 10 default agents to their stock definitions.")
+            print("Your custom agents will NOT be deleted or modified.")
+            if not _confirm("Revert all default agents now? [y/N]: ", default=False):
+                continue
+            try:
+                restored, unchanged = revert_default_agents()
+                if restored:
+                    hs.notice(f"Restored {len(restored)} default agent(s): {', '.join(restored)}.")
+                else:
+                    hs.notice(f"All {len(unchanged)} default agents already match stock defaults.")
+            except (OSError, ValueError) as exc:
+                hs.notice(f"ERROR: {exc}")
+            hs.pause_enter()
+        elif choice in ("b", "q", "back", "quit"):
+            return
+        else:
+            _invalid_option()
+
+
+def _factory_reset_menu() -> None:
+    hs.clear_screen()
+    hs.section("Factory Reset Harness")
+    print("This resets Harness back to clean out-of-the-box defaults:\n")
+    print("  WILL BE RESET / REMOVED:")
+    print("   - All 10 default agents & 11 stock skills restored to pristine defaults")
+    print("   - Custom agents and custom skills deleted")
+    print("   - Harness settings, custom stacks, saved API profiles, hardware profile,")
+    print("     trusted projects, custom model entries, and OS-scheduled tasks cleared\n")
+    print("  WILL BE KEPT SAFE:")
+    print("   - Downloaded local GGUF models (~/AI/models)")
+    print("   - Your coding project folders")
+    print("   - OpenCode session traces (use Wipe Session Traces separately if needed)\n")
+    confirm_text = _read_prompt("Type RESET to confirm factory reset (or press Enter to cancel): ").strip()
+    if confirm_text != "RESET":
+        print("Factory reset cancelled.")
+        hs.pause_enter()
+        return
+    try:
+        summary = factory_reset()
+    except (OSError, ValueError) as exc:
+        hs.notice(f"ERROR: Factory reset failed: {exc}")
+        hs.pause_enter()
+        return
+    print("\nFactory reset complete:")
+    print(f"  Restored default agents : {len(summary['restored_agents'])}")
+    print(f"  Removed custom agents   : {len(summary['removed_custom_agents'])}")
+    print(f"  Restored default skills : {len(summary['restored_skills'])}")
+    print(f"  Removed custom skills   : {len(summary['removed_custom_skills'])}")
+    print(f"  Cleared config files    : {len(summary['cleared_files'])}")
+    print(f"  Cleared schedules       : {summary['schedules_cleared']}")
+    for warn in summary["warnings"]:
+        hs.notice(f"WARNING: {warn}")
+    print("\nRestart Harness or run 'harness setup' to reconfigure your hardware and preferences.")
+    hs.pause_enter()
+
+
 def settings_menu() -> None:
     while True:
         hs.clear_screen()
@@ -5604,6 +6019,7 @@ def settings_menu() -> None:
         hs.option(3, "Execution mode (Focused / Parallel)")
         hs.option(4, "Saved API agents (add / edit / test / default / delete)")
         hs.option(5, "Default local model")
+        hs.option(15, "Manage agents (delete custom/optional agents or revert defaults)")
 
         _menu_group("Hardware & Runtime")
         hs.option(6, "Compute mode (auto / gpu / combined / cpu)")
@@ -5622,9 +6038,10 @@ def settings_menu() -> None:
 
         _menu_group("Danger Zone", danger=True)
         _menu_key("w", "Wipe session traces (clear OpenCode conversation history)", danger=True)
+        _menu_key("r", "Factory reset (restore default agents, skills, settings, stacks & schedules)", danger=True)
         print("")
         _menu_key("b", "Back")
-        choice = _read_prompt("Choose [1-14, w, b]: ").strip().lower()
+        choice = _read_prompt("Choose [1-15, w, r, b]: ").strip().lower()
         if choice == "1":
             select_agent_stack_menu()
         elif choice == "2":
@@ -5667,8 +6084,12 @@ def settings_menu() -> None:
                 start_background_update_check()
         elif choice == "14":
             update_env_vars({"SHOW_SPLASH": "false" if splash_on else "true"})
+        elif choice == "15":
+            manage_agents_menu()
         elif choice == "w":
             _wipe_session_traces_menu()
+        elif choice == "r":
+            _factory_reset_menu()
         elif choice in ("b", "q", "back", "quit"):
             return
         else:
@@ -6593,7 +7014,8 @@ def _prompt_schedule_stack_and_modes(
     cur_local_model: str = "",
     cur_api_profile: str = "",
 ) -> Optional[tuple[str, str, str, str, str]]:
-    stacks = list(get_all_stacks().keys())
+    all_stacks = get_all_stacks()
+    stacks = list(all_stacks.keys())
     if cur_stack not in stacks:
         hs.notice(f"Saved stack '{cur_stack}' is missing. Choose an available stack to save.")
     raw_stack = _read_prompt(f"Stack ({'/'.join(stacks)}) [{cur_stack}]: ").strip().lower()
@@ -6603,8 +7025,21 @@ def _prompt_schedule_stack_and_modes(
         hs.pause_enter()
         return None
 
-    raw_mode = _read_prompt(f"Run mode (local/api/cloud) [{cur_mode}]: ").strip().lower()
-    mode = cur_mode if not raw_mode else raw_mode
+    spec = all_stacks[stack]
+    default_mode = cur_mode
+    if "agent_models" in spec:
+        routes = [spec["agent_models"].get(a, "local") for a in spec.get("active_agents", ())]
+        uses_local = any(r == "local" for r in routes)
+        uses_cloud = any(r.startswith("api:") for r in routes)
+        if uses_cloud and not uses_local:
+            default_mode = "cloud"
+        elif uses_cloud and uses_local:
+            default_mode = "api"
+        else:
+            default_mode = "local"
+
+    raw_mode = _read_prompt(f"Run mode (local/api/cloud) [{default_mode}]: ").strip().lower()
+    mode = default_mode if not raw_mode else raw_mode
     if mode not in hsched.VALID_MODES:
         hs.notice(f"ERROR: Invalid mode '{mode}'.")
         hs.pause_enter()
@@ -7042,17 +7477,18 @@ def project_menu(cli_local_model: str = "") -> int:
 
 
 def _bug_report_version() -> str:
+    ver = hs.HARNESS_VERSION
     if not (WORKSPACE / ".git").exists():
-        return "unknown"
+        return f"{ver} (no-git)"
     try:
         sha, branch = subprocess.check_output(
             ["git", "rev-parse", "HEAD", "--abbrev-ref", "HEAD"],
             cwd=WORKSPACE, stderr=subprocess.DEVNULL, text=True, timeout=3,
             env=hw.child_env({"GIT_NO_LAZY_FETCH": "1"}),
         ).splitlines()
-        return f"{sha[:7]} ({branch})"
+        return f"{ver} ({sha[:7]}, {branch})"
     except (OSError, subprocess.SubprocessError, ValueError):
-        return "unknown"
+        return f"{ver} (unknown git)"
 
 
 def build_bug_report_markdown(description: str = "", stack_override: str = "") -> str:
@@ -7244,6 +7680,8 @@ def _main(argv: list[str]) -> int:
             i += 1
         elif arg in ("schedule", "schedules") and not cmd:
             return _handle_schedule_command(argv[i + 1:], assume_yes=assume_yes)
+        elif arg in ("agent", "agents") and not cmd:
+            return _handle_agents_command(argv[i + 1:], assume_yes=assume_yes)
         elif arg == "serve" and not cmd:
             parser = argparse.ArgumentParser(
                 prog="harness serve", allow_abbrev=False,
@@ -7318,12 +7756,15 @@ def _main(argv: list[str]) -> int:
             print(f"  Submit at  {ISSUES_URL}\n", file=sys.stderr, flush=True)
             print(report, flush=True)
             return 0
-        elif arg in ("local", "api", "cloud", "setup", "models", "test", "tests", "bench", "test-hw", "hardware", "doctor", "settings", "update", "wipe-traces"):
+        elif arg in ("local", "api", "cloud", "setup", "models", "test", "tests", "bench", "test-hw", "hardware", "doctor", "settings", "update", "wipe-traces", "factory-reset"):
             if cmd:
                 hs.notice(f"ERROR: Unexpected extra command: {arg}", file=sys.stderr)
                 return 1
             cmd = arg
             i += 1
+        elif arg in ("-V", "--version"):
+            print(f"Harness {_bug_report_version()}")
+            return 0
         elif arg in ("-h", "--help"):
             usage()
             return 0
@@ -7397,6 +7838,28 @@ def _main(argv: list[str]) -> int:
     if cmd == "update":
         ok, _msg = update_harness(auto_confirm=assume_yes)
         return 0 if ok else 1
+    if cmd == "factory-reset":
+        if not assume_yes:
+            if not _confirm(
+                "Factory reset Harness (restores default agents/skills, removes custom agents/skills, "
+                "clears settings/stacks/profiles/schedules; keeps downloaded models & projects)? [y/N]: ",
+                default=False,
+            ):
+                print("Cancelled." + ("" if sys.stdin.isatty() else " Pass --yes to factory reset without a terminal."))
+                return 0 if sys.stdin.isatty() else 1
+        try:
+            summary = factory_reset()
+        except (OSError, ValueError) as exc:
+            hs.notice(f"ERROR: Factory reset failed: {exc}", file=sys.stderr)
+            return 1
+        print(
+            f"Factory reset complete: restored {len(summary['restored_agents'])} default agent(s), "
+            f"removed {len(summary['removed_custom_agents'])} custom agent(s), "
+            f"cleared {len(summary['cleared_files'])} config file(s) and {summary['schedules_cleared']} schedule(s)."
+        )
+        for warn in summary["warnings"]:
+            hs.notice(f"WARNING: {warn}", file=sys.stderr)
+        return 0
     if cmd == "wipe-traces":
         if blank_dir_flag:
             hs.notice(f"ERROR: {blank_dir_flag} requires a non-blank directory path.", file=sys.stderr)
