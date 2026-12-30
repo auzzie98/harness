@@ -1665,6 +1665,9 @@ def apply_runtime(config: dict, env: dict, workspace: Optional[Path] = None) -> 
         if solo is not None:
             for skill in manifest["skills"]:
                 grant(solo, "skill", _skill_slug(pid, skill["id"]))
+        rt_env = entry.get("runtime_env") or {}
+        rt_pairs = ", ".join(f"{k}=`{v}`" for k, v in rt_env.items() if v)
+        rt_note = f" (installed runtime: {rt_pairs})" if rt_pairs else ""
         for agent in manifest["agents"]:
             slug = _agent_slug(pid, agent["id"])
             name = agent["name"] or slug
@@ -1673,7 +1676,9 @@ def apply_runtime(config: dict, env: dict, workspace: Optional[Path] = None) -> 
             is_prompter = agent["id"] == "prompter" or agent["id"].endswith("-prompter")
             if is_prompter and agent["mode"] == "primary":
                 continue
-            result["roster"].append(f"- Plugin agent `{name}` ({manifest['name']}): {agent['description']}")
+            result["roster"].append(
+                f"- Plugin agent `{name}` ({manifest['name']}): {agent['description']}{rt_note}"
+            )
             if coordinators and name != config.get("default_agent"):
                 if agent["mode"] != "subagent":
                     agents[name]["mode"] = "subagent"
