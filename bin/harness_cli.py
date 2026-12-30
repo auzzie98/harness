@@ -455,7 +455,7 @@ def run_frontend() -> bool:
         return False
     # Exit code 42 means the user explicitly clicked "Switch to CLI & Exit"
     if rc == 42:
-        if not sys.stdin.isatty() and _relaunch_in_terminal(["--cli"]):
+        if not sys.stdin.isatty() and _relaunch_in_terminal(["--cli", "--no-splash"]):
             return True
         return False
     return rc == 0
@@ -5898,6 +5898,7 @@ def _main(argv: list[str]) -> int:
         if plain and not force_cli and get_interface(cfg) == "frontend":
             if run_frontend():
                 return 0
+            skip_splash = True
         if not sys.stdin.isatty():
             splash_geo = None
             if plain and not skip_splash and is_splash_enabled(cfg):

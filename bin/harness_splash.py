@@ -81,7 +81,12 @@ def _show_pyside6(img_path: Path):
     win.raise_()
     win.activateWindow()
     geo = (win.x(), win.y(), win.width(), win.height())
-    app.exec()
+    try:
+        app.exec()
+    finally:
+        win.hide()
+        win.deleteLater()
+        app.processEvents()
     return geo
 
 
@@ -130,27 +135,41 @@ def _show_gtk3(img_path: Path):
     ebox.add(image)
     win.add(ebox)
 
+    def _quit_loop() -> None:
+        if Gtk.main_level() > 0:
+            Gtk.main_quit()
+
     def _dismiss(*_args) -> bool:
-        Gtk.main_quit()
+        _quit_loop()
         return True
 
     def _on_key(_widget, event) -> bool:
         if event.keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter, Gdk.KEY_space, Gdk.KEY_Escape):
-            Gtk.main_quit()
+            _quit_loop()
             return True
         if (event.state & Gdk.ModifierType.CONTROL_MASK) and event.keyval in (Gdk.KEY_c, Gdk.KEY_C):
-            Gtk.main_quit()
+            _quit_loop()
             raise KeyboardInterrupt
         return False
 
-    win.connect("destroy", Gtk.main_quit)
+    win.add_events(Gdk.EventMask.BUTTON_PRESS_MASK)
+    win.connect("destroy", lambda *_a: _quit_loop())
     win.connect("key-press-event", _on_key)
+    win.connect("button-press-event", _dismiss)
     ebox.connect("button-press-event", _dismiss)
 
     win.show_all()
     win.move(win_x, win_y)
     win.present()
-    Gtk.main()
+    try:
+        Gtk.main()
+    finally:
+        win.hide()
+        win.destroy()
+        while Gtk.events_pending():
+            Gtk.main_iteration_do(False)
+        if display is not None:
+            display.sync()
     return (win_x, win_y, win_w, win_h)
 
 
