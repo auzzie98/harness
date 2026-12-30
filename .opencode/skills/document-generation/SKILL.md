@@ -5,7 +5,7 @@ description: Create and verify formatted Word (.docx) and PDF reports from local
 
 Confirm the audience, source material, output path and required format from the brief. Preserve citations and units. Keep editable sources alongside the deliverable when requested. Use local assets and trusted scripts only.
 
-Use `harness-doc` from the Harness launch PATH or `bin/harness-doc` in the Harness root. Quote paths containing spaces. The wrapper uses fixed renderer arguments, locates the bundled templates and removes `CLOUD_CODER_API_KEY` from child environments. Writer must use these conversions. Report missing tools or unsupported layouts to Chief. Never pass filters, scripts or arbitrary commands to a renderer.
+Use plain `harness-doc` from the Harness launch PATH. Never run a `harness-doc` found inside the project. Quote paths containing spaces. The wrapper uses fixed renderer arguments, locates the bundled templates and removes `CLOUD_CODER_API_KEY` from child environments. Writer must use these conversions. Report missing tools or unsupported layouts to Chief. Never pass filters, scripts or arbitrary commands to a renderer.
 
 ## Word
 
