@@ -4537,9 +4537,11 @@ def scheduled_stack(spec: dict, schedule: dict) -> dict:
             "api_agents": tuple(a for a in active if routes[a].startswith("api:"))}
 
 
-def _read_log_tail_redacted(path: Path, lines: int = 20) -> str:
+def _read_log_tail_redacted(path: Path, lines: int = 20, *, offset: int = 0) -> str:
     try:
-        text = path.read_text(encoding="utf-8", errors="replace")
+        with path.open("rb") as fh:
+            fh.seek(offset)
+            text = fh.read().decode("utf-8", errors="replace")
     except OSError:
         return ""
     return "\n".join(hsched.redact_output(text).splitlines()[-max(1, lines):])
@@ -4665,31 +4667,33 @@ def _run_schedule(schedule_id: str, dry_run: bool, force: bool, in_window: bool,
         hs.notice(f"ERROR: Schedule '{schedule_id}' not found.", file=sys.stderr)
         return 1
 
-    target_dir = Path(schedule["project"]).expanduser().resolve()
-    if not target_dir.is_dir():
-        hs.notice(f"ERROR: Schedule project directory does not exist: {target_dir}", file=sys.stderr)
+    def _resolve_cycle(entry: dict) -> tuple[Path, dict, dict, list[dict], dict]:
+        """Resolve one saved revision before choosing the inference lock or starting OpenCode."""
+        project = Path(entry["project"]).expanduser().resolve()
+        if not project.is_dir():
+            raise ValueError(f"Schedule project directory does not exist: {project}")
+        try:
+            original = get_all_stacks()[entry["stack"]]
+            selected = scheduled_stack(original, entry)
+        except (KeyError, ValueError) as exc:
+            raise StackError(f"Invalid stack '{entry['stack']}' for schedule '{schedule_id}': {exc}") from exc
+        profiles = get_saved_api_profiles()
+        routes = resolve_effective_routes(
+            selected, entry["mode"], api_profile_id=entry.get("api_profile", ""), profiles=profiles,
+        )
+        return project, original, selected, profiles, routes
+
+    try:
+        target_dir, original_spec, spec, saved_profiles, route_info = _resolve_cycle(schedule)
+    except ValueError as exc:
+        hs.notice(f"ERROR: {exc}", file=sys.stderr)
         return 1
 
     stack = schedule["stack"]
-    try:
-        original_spec = get_all_stacks()[stack]
-        spec = scheduled_stack(original_spec, schedule)
-    except (StackError, KeyError, ValueError) as exc:
-        hs.notice(f"ERROR: Invalid stack '{stack}' for schedule '{schedule_id}': {exc}", file=sys.stderr)
-        return 1
-
     mode = schedule["mode"]
     exec_mode = schedule["exec_mode"]
     run_when = schedule.get("run_when", hsched.DEFAULT_RUN_WHEN)
     window_mode = schedule.get("window_mode", hsched.DEFAULT_WINDOW_MODE)
-    saved_profiles = get_saved_api_profiles()
-    route_info = resolve_effective_routes(
-        spec,
-        mode,
-        api_profile_id=schedule.get("api_profile", ""),
-        profiles=saved_profiles,
-    )
-    uses_local = bool(route_info["uses_local"])
     trusted = is_project_trusted(target_dir)
     approved = schedule["approved"]
     enabled = schedule["enabled"]
@@ -4831,7 +4835,7 @@ def _run_schedule(schedule_id: str, dry_run: bool, force: bool, in_window: bool,
     started_monotonic = time.monotonic()
     deadline = started_monotonic + schedule["timeout_minutes"] * 60
     hsched.record_run_start(schedule_id, os.getpid(), log_path,
-                            status="queued" if uses_local else "running", launch_token=launch_token)
+                            status="queued" if route_info["uses_local"] else "running", launch_token=launch_token)
     exit_code = 1
 
     def _log_message(message: str, *, err: bool = False) -> None:
@@ -4844,13 +4848,45 @@ def _run_schedule(schedule_id: str, dry_run: bool, force: bool, in_window: bool,
             stream.write(safe if safe.endswith("\n") else safe + "\n")
             stream.flush()
 
+    is_infinite = timing.get("kind") == "infinite"
+
+    def _stop_reason(latest: Optional[dict]) -> str:
+        if not latest or not latest["approved"] or latest["created_at"] != schedule["created_at"]:
+            return "Schedule was removed, replaced or unapproved."
+        if latest["schedule"]["kind"] != "infinite":
+            return "Schedule no longer uses Infinite Mode."
+        if not latest["enabled"] and (not force or schedule["enabled"]):
+            return "Schedule was disabled."
+        if not force and not hsched.is_scheduler_enabled():
+            return "Schedule timer was paused."
+        if latest["run_when"] == "session_only" and not force and not hsched.has_active_session():
+            return "Active Harness session ended."
+        return ""
+
+    def _launch_allowed() -> bool:
+        latest = hsched.get_schedule(schedule_id)
+        if is_infinite:
+            # Edits during queueing or setup belong to the next cycle.
+            return not _stop_reason(latest)
+        return latest == schedule and (force or hsched.is_scheduler_enabled())
+
+    owned_server_config = None
+
     def _ensure_local_ready(cfg: dict[str, str]) -> tuple[dict, int, int, bool]:
+        nonlocal owned_server_config
         models_dir = get_models_dir(cfg)
         local_model = resolve_active_local_model(
             schedule.get("local_model", ""),
             cfg,
             allow_download_prompt=False,
         )
+        slots = 1 if schedule["exec_mode"] == "focused" else max(2, spec["local_slots"])
+        compute_mode = get_compute_mode(cfg)
+        requested = (local_model["id"], slots, models_dir, compute_mode)
+        # Under the inference lock, replace only a server started by this run.
+        if owned_server_config is not None and owned_server_config != requested:
+            cleanup_server()
+            owned_server_config = None
         running_ids = get_running_model_ids()
         if running_ids is not None and local_model["id"] not in running_ids:
             served = ", ".join(running_ids) if running_ids else "unknown"
@@ -4859,7 +4895,6 @@ def _run_schedule(schedule_id: str, dry_run: bool, force: bool, in_window: bool,
                 f"cannot launch '{local_model['id']}'. Stop the running llama-server first."
             )
         hw_profile = ensure_hardware_profile(models_dir, force=False)
-        compute_mode = get_compute_mode(cfg)
         tools_ok = hs.model_supports_tools(local_model, models_dir)
         if not tools_ok:
             _log_message(
@@ -4869,10 +4904,12 @@ def _run_schedule(schedule_id: str, dry_run: bool, force: bool, in_window: bool,
         ctx_per_slot, eff_slots = ensure_local_server(
             local_model,
             models_dir,
-            slots=1 if exec_mode == "focused" else max(2, spec["local_slots"]),
+            slots=slots,
             hw_profile=hw_profile,
             compute_override=compute_mode,
         )
+        if _SERVER_PROC is not None:
+            owned_server_config = requested
         return local_model, ctx_per_slot, eff_slots, tools_ok
 
     def _execute_body(
@@ -4911,7 +4948,7 @@ def _run_schedule(schedule_id: str, dry_run: bool, force: bool, in_window: bool,
             local_model = None
             ctx_per_slot = None
             tools_ok = None
-            if uses_local:
+            if route_info["uses_local"]:
                 local_model, ctx_per_slot, slots, tools_ok = _ensure_local_ready(cfg)
             cfg_json, provider_env = _build_config(
                 target_dir, run_spec, local_model, ctx_per_slot, tools_ok, profiles=profiles
@@ -4920,23 +4957,24 @@ def _run_schedule(schedule_id: str, dry_run: bool, force: bool, in_window: bool,
             # Use the checked stack snapshot, never the interactive default resolver.
             local_model = ctx_per_slot = tools_ok = None
             profile = {}
-            if mode != "local":
+            if schedule["mode"] != "local":
                 profile = _resolve_scheduled_api_profile(schedule.get("api_profile", ""))
                 if profile is None:
                     hint = f" '{schedule.get('api_profile')}'" if schedule.get("api_profile") else ""
                     _log_message(f"ERROR: API profile{hint} not found or not configured.", err=True)
                     return 1
                 api_key = profile["api_key"]
-            if mode == "local" or (mode == "api" and spec["supports_hybrid"]):
+            if schedule["mode"] == "local" or (schedule["mode"] == "api" and spec["supports_hybrid"]):
                 local_model, ctx_per_slot, slots, tools_ok = _ensure_local_ready(cfg)
             cfg_json, provider_env = _build_config(
                 target_dir, spec, local_model, ctx_per_slot, tools_ok,
                 profile.get("model", ""), profile.get("base_url", ""), profile.get("name", ""),
             )
 
+        stack = schedule["stack"]
         if get_all_stacks().get(stack) != original_spec:
             raise RuntimeError(f"Stack '{stack}' changed or was deleted during launch.")
-        if hsched.get_schedule(schedule_id) != schedule or (not force and not hsched.is_scheduler_enabled()):
+        if not _launch_allowed():
             raise RuntimeError("Schedule changed or paused during launch.")
         remaining = cycle_deadline - time.monotonic()
         if remaining <= 0:
@@ -4946,7 +4984,7 @@ def _run_schedule(schedule_id: str, dry_run: bool, force: bool, in_window: bool,
             target_dir,
             cfg_json,
             api_key,
-            exec_mode,
+            schedule["exec_mode"],
             slots,
             provider_env=provider_env,
             prompt=schedule["prompt"],
@@ -4967,7 +5005,7 @@ def _run_schedule(schedule_id: str, dry_run: bool, force: bool, in_window: bool,
         cycle_number: int = 0,
         prev_cycle_summary: str = "",
     ) -> int:
-        if uses_local:
+        if route_info["uses_local"]:
             while True:
                 remaining = cycle_deadline - time.monotonic()
                 if remaining <= 0:
@@ -4975,9 +5013,9 @@ def _run_schedule(schedule_id: str, dry_run: bool, force: bool, in_window: bool,
                     return 124
                 with hsched.acquire_named_lock("local-inference") as acquired:
                     if acquired:
-                        if hsched.get_schedule(schedule_id) != schedule or (not force and not hsched.is_scheduler_enabled()):
+                        if not _launch_allowed():
                             raise RuntimeError("Schedule changed or paused while queued.")
-                        if run_when == "session_only" and not force and not hsched.has_active_session():
+                        if schedule["run_when"] == "session_only" and not force and not hsched.has_active_session():
                             raise RuntimeError("Harness session ended while queued.")
                         hsched.record_run_start(
                             schedule_id,
@@ -5009,7 +5047,6 @@ def _run_schedule(schedule_id: str, dry_run: bool, force: bool, in_window: bool,
 
     prev_sigterm = None
     cancelled = False
-    is_infinite = timing.get("kind") == "infinite"
     can_trap_sigterm = (
         not hs.IS_WINDOWS
         and hasattr(signal, "SIGTERM")
@@ -5022,14 +5059,29 @@ def _run_schedule(schedule_id: str, dry_run: bool, force: bool, in_window: bool,
 
     try:
         if is_infinite:
-            cycle_pause = int(timing.get("cycle_pause_seconds", hsched.DEFAULT_CYCLE_PAUSE_SECONDS))
             cycle_num = 0
             consecutive_failures = 0
             prev_summary = ""
             while True:
+                if cycle_num:
+                    # Read again after the pause so the last save before launch wins.
+                    latest = hsched.get_schedule(schedule_id)
+                    reason = _stop_reason(latest)
+                    if reason:
+                        _log_message(f"[STOPPED] {reason}")
+                        break
+                    previous = schedule
+                    schedule = latest
+                    target_dir, original_spec, spec, saved_profiles, route_info = _resolve_cycle(schedule)
+                    if previous["project"] != schedule["project"] or previous["prompt"] != schedule["prompt"]:
+                        prev_summary = ""
+                    if previous != schedule:
+                        _log_message(f"Applying saved changes for cycle #{cycle_num + 1} "
+                                     f"({schedule['stack']}, {schedule['mode']}, {schedule['exec_mode']}).")
                 cycle_num += 1
                 cycle_deadline = time.monotonic() + schedule["timeout_minutes"] * 60
                 _log_message(f"\n=== Infinite Mode [Experimental]: Starting Cycle #{cycle_num} ===")
+                cycle_log_start = log_path.stat().st_size
                 cycle_rc = _run_one_cycle(
                     cycle_deadline=cycle_deadline,
                     infinite_mode=True,
@@ -5037,7 +5089,7 @@ def _run_schedule(schedule_id: str, dry_run: bool, force: bool, in_window: bool,
                     prev_cycle_summary=prev_summary,
                 )
                 exit_code = cycle_rc
-                prev_summary = _read_log_tail_redacted(log_path, lines=25)
+                prev_summary = _read_log_tail_redacted(log_path, lines=25, offset=cycle_log_start)
                 if cycle_rc == 0:
                     consecutive_failures = 0
                 elif cycle_rc == 130:
@@ -5053,21 +5105,12 @@ def _run_schedule(schedule_id: str, dry_run: bool, force: bool, in_window: bool,
                         )
                         break
 
-                # Refresh schedule state between cycles; stop cleanly if deleted, disabled, or paused.
                 latest = hsched.get_schedule(schedule_id)
-                if latest is None or not latest.get("approved", True):
-                    _log_message("[STOPPED] Schedule was removed or unapproved; ending Infinite Mode.")
+                reason = _stop_reason(latest)
+                if reason:
+                    _log_message(f"[STOPPED] {reason}")
                     break
-                if not force and (not latest.get("enabled", True) or not hsched.is_scheduler_enabled()):
-                    _log_message("[STOPPED] Schedule was disabled or paused; ending Infinite Mode.")
-                    break
-                if run_when == "session_only" and not force and not hsched.has_active_session():
-                    _log_message("[STOPPED] Active Harness session ended; ending Infinite Mode.")
-                    break
-                if latest != schedule:
-                    _log_message("[STOPPED] Schedule changed. Restart to load the new settings.")
-                    break
-
+                cycle_pause = latest["schedule"]["cycle_pause_seconds"]
                 _log_message(
                     f"=== Infinite Mode: Cycle #{cycle_num} finished (exit {cycle_rc}). "
                     f"Next cycle in {cycle_pause}s (click Stop Run or press Ctrl+C to stop) ==="
@@ -5111,7 +5154,7 @@ def _run_schedule(schedule_id: str, dry_run: bool, force: bool, in_window: bool,
         )
         hsched.prune_schedule_logs()
 
-    if schedule["schedule"].get("kind") == "once":
+    if timing.get("kind") == "once":
         try:
             hsched.set_schedule_enabled(schedule_id, False, revision=schedule["revision"])
             hsched.sync_os_scheduler(harness_cli_path=WORKSPACE / "bin" / "harness_cli.py")

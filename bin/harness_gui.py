@@ -5013,10 +5013,9 @@ class HarnessMainWindow(QMainWindow):
         timing_form.addRow(self.sched_cycle_pause_lbl, self.sched_cycle_pause)
 
         self.sched_infinite_banner = QLabel(
-            "Experimental: Infinite Mode runs continuously across fresh sessions using .opencode/infinite-mode.md "
-            "(guiding Chief to ship features, polish UI/infrastructure, and stay unique without looping on redundant tests) "
-            "until you click Stop Run or press Ctrl+C. Start manually with Run Now (no OS timer is registered); "
-            "auto-halts after 3 consecutive failed cycles."
+            "Infinite Mode (experimental) starts with Run Now and opens a fresh session each cycle. "
+            "Save changes to apply them next cycle without interrupting the current one. "
+            "Use Stop Run or Ctrl+C to cancel. Three consecutive failed cycles stop the run."
         )
         self.sched_infinite_banner.setWordWrap(True)
         self.sched_infinite_banner.setObjectName("bannerWarn")
@@ -6076,7 +6075,13 @@ class HarnessMainWindow(QMainWindow):
         self._reload_schedules(select_id=saved["id"], preserve_dirty=False)
         warnings = sync_res.get("warnings") or []
         if saved["schedule"]["kind"] == "infinite":
-            msg = f"Saved '{saved['name']}'. Click Run Now to start Infinite Mode."
+            if self._sched_is_active(saved["id"]):
+                if existing and existing["enabled"] and not saved["enabled"]:
+                    msg = "Schedule disabled. Infinite Mode will stop after the current cycle."
+                else:
+                    msg = "Saved. The current cycle will finish with its original settings. Changes apply next cycle."
+            else:
+                msg = f"Saved '{saved['name']}'. Click Run Now to start Infinite Mode."
         else:
             label = hsched.backend_label(sync_res["backend"])
             msg = f"Saved '{saved['name']}' and synced to {label}."
