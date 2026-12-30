@@ -2218,7 +2218,7 @@ class _UpdateCheckThread(QThread):
 
 
 class _SplashPage(QWidget):
-    """Full-window startup splash screen dismissed by Enter/Return/Space or button click."""
+    """Full-window startup splash screen dismissed by Enter/Return/Space/Escape or click."""
 
     def __init__(self, image_path: Path, on_dismiss, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
@@ -2226,15 +2226,17 @@ class _SplashPage(QWidget):
         self._pixmap = QPixmap(str(image_path)) if image_path.is_file() else QPixmap()
         self.setObjectName("splashPage")
         self.setFocusPolicy(Qt.StrongFocus)
+        self.setCursor(Qt.PointingHandCursor)
         self.setStyleSheet("QWidget#splashPage { background-color: #0B0918; }")
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(24, 24, 24, 28)
-        layout.setSpacing(18)
+        layout.setContentsMargins(24, 24, 24, 24)
+        layout.setSpacing(0)
 
         self.image_label = QLabel()
         self.image_label.setAlignment(Qt.AlignCenter)
         self.image_label.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self.image_label.setCursor(Qt.PointingHandCursor)
         self.image_label.setStyleSheet("background-color: transparent;")
         if self._pixmap.isNull():
             self.image_label.setText("HARNESS")
@@ -2242,20 +2244,6 @@ class _SplashPage(QWidget):
                 "background-color: transparent; color: #5CECC0; font-size: 42px; font-weight: 700;"
             )
         layout.addWidget(self.image_label, 1)
-
-        btn_row = QHBoxLayout()
-        btn_row.addStretch(1)
-        self.launch_btn = QPushButton("Launch Harness  [Enter]")
-        self.launch_btn.setObjectName("primary")
-        self.launch_btn.setCursor(Qt.PointingHandCursor)
-        self.launch_btn.setMinimumHeight(38)
-        self.launch_btn.setMinimumWidth(220)
-        self.launch_btn.setAutoDefault(True)
-        self.launch_btn.setDefault(True)
-        self.launch_btn.clicked.connect(self._on_dismiss)
-        btn_row.addWidget(self.launch_btn)
-        btn_row.addStretch(1)
-        layout.addLayout(btn_row)
 
     def _update_pixmap(self) -> None:
         if self._pixmap.isNull():
@@ -2273,8 +2261,15 @@ class _SplashPage(QWidget):
         super().showEvent(event)
         self._update_pixmap()
 
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.LeftButton:
+            self._on_dismiss()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
     def keyPressEvent(self, event: QKeyEvent) -> None:
-        if event.key() in (Qt.Key_Return, Qt.Key_Enter, Qt.Key_Space):
+        if event.key() in (Qt.Key_Return, Qt.Key_Enter, Qt.Key_Space, Qt.Key_Escape):
             self._on_dismiss()
             event.accept()
             return
