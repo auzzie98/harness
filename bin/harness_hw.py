@@ -2789,10 +2789,20 @@ def recommend_models(
                 evaluated,
                 "5-Large",
                 2,
-                ("qwen4-35b", "qwen3-coder-30b-a3b", "gemma-4-26b-a4b", "gpt-oss-20b", "devstral-small-2-24b"),
+                ("qwen4-35b", "qwen3.5-35b-a3b", "qwen3-coder-30b-a3b", "gemma-4-26b-a4b", "gpt-oss-20b", "devstral-small-2-24b"),
                 seen,
             ),
             "Powerhouse",
+        )
+        _add(
+            _pick_from_tier(
+                evaluated,
+                "6-XL",
+                1,
+                ("qwen3-coder-next-80b", "llama-3.3-70b", "nemotron-super-49b", "qwen2.5-72b"),
+                seen,
+            ),
+            "Workstation",
         )
 
     # Top up if any tier had fewer matches than desired.

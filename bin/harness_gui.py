@@ -2019,8 +2019,8 @@ class CustomModelDialog(_ModelDialog):
         size = info["size_gib"]
         published = _clean_sha(info.get("sha256"))
         if not self._tier_edited:
-            key = next((k for limit, k in ((2.0, "1-Tiny"), (3.2, "2-Small"), (6.0, "3-Medium"), (11.0, "4-Mid"))
-                        if size <= limit), "5-Large")
+            key = next((k for limit, k in ((2.0, "1-Tiny"), (3.2, "2-Small"), (6.0, "3-Medium"), (11.0, "4-Mid"), (24.0, "5-Large"))
+                        if size <= limit), "6-XL")
             self.tier.setCurrentIndex(max(0, self.tier.findData(key)))
         if not self._sha_edited:
             self.sha.setText(published)

@@ -195,6 +195,7 @@ TIER_LABELS = {
     "3-Medium": "Medium (7B–8.2B)",
     "4-Mid": "Mid (9B–16B)",
     "5-Large": "Large (20B–35B)",
+    "6-XL": "XL (36B+)",
 }
 
 CUSTOM_MODELS_FILE = Path.home() / ".config" / "opencode" / "custom-models.json"
@@ -1289,6 +1290,169 @@ BUILTIN_LOCAL_MODELS: list[dict] = [
         "size_gib": 34.75,
         "vram_hint": "~37 GiB (or GPU+RAM)",
         "starter_blurb": "Qwen4 35B MoE (3B active) · Harness default workstation model",
+    },
+    {
+        "id": "qwen3.5-35b-a3b",
+        "label": "Qwen3.5-35B-A3B Q4",
+        "kind": "gguf",
+        "rel_path": "Qwen3.5-35B-A3B-UD-Q4_K_XL/Qwen3.5-35B-A3B-UD-Q4_K_XL.gguf",
+        "single_launcher": None,
+        "parallel_launcher": None,
+        "single_ctx": 131072,
+        "parallel_ctx": 65536,
+        "params_b": 34.7,
+        "active_b": 3.0,
+        "tier": "5-Large",
+        "role": "Fast MoE general & coding (3B active)",
+        "speed": "Fast",
+        "reasoning": "Excellent",
+        "orch": "Excellent",
+        "review": "Very Good",
+        "tools": True,
+        "extra_flags": ["--top-p", "0.95", "--top-k", "20", "--min-p", "0.0", "--repeat-penalty", "1.0"],
+        "starter": False,
+        "hf_repo": "unsloth/Qwen3.5-35B-A3B-GGUF",
+        "hf_fallback_repos": [],
+        "hf_file": "Qwen3.5-35B-A3B-UD-Q4_K_XL.gguf",
+        "size_gib": 20.71,
+        "vram_hint": "~24 GiB (or GPU+RAM)",
+        "starter_blurb": "Qwen3.5 35B MoE (3B active) · 128K ctx · fast workstation decode",
+    },
+    # --- Tier 6: XL (36B+) ---
+    {
+        "id": "nemotron-super-49b",
+        "label": "Nemotron-Super-49B Q4",
+        "kind": "gguf",
+        "rel_path": "Llama-3_3-Nemotron-Super-49B-v1-Q4_K_M/Llama-3_3-Nemotron-Super-49B-v1-Q4_K_M.gguf",
+        "single_launcher": None,
+        "parallel_launcher": None,
+        "single_ctx": 65536,
+        "parallel_ctx": 32768,
+        "params_b": 49.9,
+        "active_b": 49.9,
+        "tier": "6-XL",
+        "role": "NVIDIA 49B reasoning & analysis",
+        "speed": "Slow",
+        "reasoning": "Excellent",
+        "orch": "No Tools",
+        "review": "Excellent",
+        "tools": False,
+        "extra_flags": ["--top-p", "0.95", "--min-p", "0.0"],
+        "starter": False,
+        "hf_repo": "unsloth/Llama-3_3-Nemotron-Super-49B-v1-GGUF",
+        "hf_fallback_repos": [],
+        "hf_file": "Llama-3_3-Nemotron-Super-49B-v1-Q4_K_M.gguf",
+        "size_gib": 28.14,
+        "vram_hint": "~32 GiB (or GPU+RAM)",
+        "starter_blurb": "NVIDIA Nemotron Super 49B · strong reasoning on 32–48 GB systems",
+    },
+    {
+        "id": "llama-3.3-70b",
+        "label": "Llama-3.3-70B Instruct Q4",
+        "kind": "gguf",
+        "rel_path": "Llama-3.3-70B-Instruct-Q4_K_M/Llama-3.3-70B-Instruct-Q4_K_M.gguf",
+        "single_launcher": None,
+        "parallel_launcher": None,
+        "single_ctx": 65536,
+        "parallel_ctx": 32768,
+        "params_b": 70.6,
+        "active_b": 70.6,
+        "tier": "6-XL",
+        "role": "Flagship dense 70B general & tools",
+        "speed": "Slow",
+        "reasoning": "Excellent",
+        "orch": "Excellent",
+        "review": "Excellent",
+        "tools": True,
+        "extra_flags": ["--top-p", "0.9", "--repeat-penalty", "1.05"],
+        "starter": False,
+        "hf_repo": "unsloth/Llama-3.3-70B-Instruct-GGUF",
+        "hf_fallback_repos": ["bartowski/Llama-3.3-70B-Instruct-GGUF"],
+        "hf_file": "Llama-3.3-70B-Instruct-Q4_K_M.gguf",
+        "size_gib": 39.60,
+        "vram_hint": "~44 GiB (or GPU+RAM)",
+        "starter_blurb": "Meta Llama 3.3 70B Instruct · mainstream dense flagship",
+    },
+    {
+        "id": "deepseek-r1-llama-70b",
+        "label": "DeepSeek-R1-Llama-70B Q4",
+        "kind": "gguf",
+        "rel_path": "DeepSeek-R1-Distill-Llama-70B-Q4_K_M/DeepSeek-R1-Distill-Llama-70B-Q4_K_M.gguf",
+        "single_launcher": None,
+        "parallel_launcher": None,
+        "single_ctx": 65536,
+        "parallel_ctx": 32768,
+        "params_b": 70.6,
+        "active_b": 70.6,
+        "tier": "6-XL",
+        "role": "Heavyweight 70B deep reasoning",
+        "speed": "Slow",
+        "reasoning": "Excellent",
+        "orch": "No Tools",
+        "review": "Excellent",
+        "tools": False,
+        "extra_flags": ["--top-p", "0.95", "--min-p", "0.0"],
+        "starter": False,
+        "hf_repo": "unsloth/DeepSeek-R1-Distill-Llama-70B-GGUF",
+        "hf_fallback_repos": ["bartowski/DeepSeek-R1-Distill-Llama-70B-GGUF"],
+        "hf_file": "DeepSeek-R1-Distill-Llama-70B-Q4_K_M.gguf",
+        "size_gib": 39.60,
+        "vram_hint": "~44 GiB (or GPU+RAM)",
+        "starter_blurb": "DeepSeek-R1 70B distill · top-tier offline reasoning & debugging",
+    },
+    {
+        "id": "qwen2.5-72b",
+        "label": "Qwen2.5-72B Instruct Q4",
+        "kind": "gguf",
+        "rel_path": "Qwen2.5-72B-Instruct-Q4_K_M/Qwen2.5-72B-Instruct-Q4_K_M.gguf",
+        "single_launcher": None,
+        "parallel_launcher": None,
+        "single_ctx": 32768,
+        "parallel_ctx": 16384,
+        "params_b": 72.7,
+        "active_b": 72.7,
+        "tier": "6-XL",
+        "role": "Dense 72B coding, review & synthesis",
+        "speed": "Slow",
+        "reasoning": "Excellent",
+        "orch": "Excellent",
+        "review": "Excellent",
+        "tools": True,
+        "extra_flags": ["--top-p", "0.95", "--min-p", "0.01"],
+        "starter": False,
+        "hf_repo": "bartowski/Qwen2.5-72B-Instruct-GGUF",
+        "hf_fallback_repos": [],
+        "hf_file": "Qwen2.5-72B-Instruct-Q4_K_M.gguf",
+        "size_gib": 44.16,
+        "vram_hint": "~48 GiB (or GPU+RAM)",
+        "starter_blurb": "Alibaba Qwen2.5 72B Instruct · proven dense all-rounder",
+    },
+    {
+        "id": "qwen3-coder-next-80b",
+        "label": "Qwen3-Coder-Next (80B-A3B) Q4",
+        "kind": "gguf",
+        "rel_path": "Qwen3-Coder-Next-UD-Q4_K_XL/Qwen3-Coder-Next-UD-Q4_K_XL.gguf",
+        "single_launcher": None,
+        "parallel_launcher": None,
+        "single_ctx": 131072,
+        "parallel_ctx": 65536,
+        "params_b": 79.7,
+        "active_b": 3.0,
+        "tier": "6-XL",
+        "role": "Flagship 80B MoE coder (3B active)",
+        "speed": "Fast",
+        "reasoning": "Excellent",
+        "orch": "Excellent",
+        "review": "Excellent",
+        "tools": True,
+        "extra_flags": ["--top-p", "0.95", "--top-k", "20", "--min-p", "0.0", "--repeat-penalty", "1.0"],
+        "starter": False,
+        "hf_repo": "unsloth/Qwen3-Coder-Next-GGUF",
+        "hf_fallback_repos": [],
+        "hf_file": "Qwen3-Coder-Next-UD-Q4_K_XL.gguf",
+        "size_gib": 46.20,
+        "vram_hint": "~50 GiB (or GPU+RAM)",
+        "starter_blurb": "Qwen3-Coder-Next 80B MoE (3B active) · fast flagship local coder",
     },
 ]
 
@@ -3225,6 +3389,7 @@ def run_model_installer_menu(
         "3": "3-Medium",
         "4": "4-Mid",
         "5": "5-Large",
+        "6": "6-XL",
     }
     tier_to_num = {v: k for k, v in tab_to_tier.items()}
 
@@ -3267,15 +3432,15 @@ def run_model_installer_menu(
             field("Hardware", hardware_summary(profile))
         field("Save folder", models_dir)
         avail = _width()
-        if avail >= 112:
-            print("\n  [a] All  [r] Recommended  |  [t1] Tiny 1-2.3B  [t2] Small 3-4.5B  [t3] Med 7-8.2B  [t4] Mid 9-16B  [t5] Large 20-35B\n")
-        elif avail >= 76:
+        if avail >= 128:
+            print("\n  [a] All  [r] Recommended  |  [t1] Tiny 1-2.3B  [t2] Small 3-4.5B  [t3] Med 7-8.2B  [t4] Mid 9-16B  [t5] Large 20-35B  [t6] XL 36B+\n")
+        elif avail >= 88:
             print("\n  [a] All   [r] Recommended")
-            print("  [t1] Tiny 1-2.3B  [t2] Small 3-4.5B  [t3] Med 7-8.2B  [t4] Mid 9-16B  [t5] Large 20-35B\n")
+            print("  [t1] Tiny 1-2.3B  [t2] Small 3-4.5B  [t3] Med 7-8.2B  [t4] Mid 9-16B  [t5] Large 20-35B  [t6] XL 36B+\n")
         else:
             print("\n  [a] All        [r] Recommended")
             print("  [t1] Tiny 1-2.3B   [t2] Small 3-4.5B   [t3] Med 7-8.2B")
-            print("  [t4] Mid 9-16B   [t5] Large 20-35B\n")
+            print("  [t4] Mid 9-16B   [t5] Large 20-35B   [t6] XL 36B+\n")
 
         eval_map: dict[str, dict] = {}
         rows: list[dict] = []
@@ -3370,7 +3535,7 @@ def run_model_installer_menu(
                 speed_val = r["speed_full"] if use_full_speed else r["speed_short"]
                 catalog.row(r["idx"], r["label"], r["size"], r["status"], r["mode"], speed_val, r["role"])
 
-        print("\n  Type a number to download (e.g. 2 or 1,3), a filter (a/r/t1-t5 or search word),")
+        print("\n  Type a number to download (e.g. 2 or 1,3), a filter (a/r/t1-t6 or search word),")
         print("  or 's' to go back.")
         try:
             raw = read_prompt("Choice: ").strip().lower()
@@ -3383,7 +3548,7 @@ def run_model_installer_menu(
             search_query = ""
             active_tab = raw
             continue
-        if raw in ("t1", "t2", "t3", "t4", "t5"):
+        if raw in ("t1", "t2", "t3", "t4", "t5", "t6"):
             search_query = ""
             active_tab = raw[1]
             continue
