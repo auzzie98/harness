@@ -1,0 +1,74 @@
+{
+  "schema": 1,
+  "id": "godot4",
+  "name": "Godot 4 Game Dev",
+  "version": "1.0.0",
+  "description": "Build, inspect, and run Godot 4 games with GDScript, starter CC0 assets, and Godot MCP.",
+  "author": "Harness",
+  "license": "MIT",
+  "platforms": ["linux", "windows", "darwin"],
+  "requires": [
+    { "kind": "binary", "name": "node", "min_version": "18" },
+    { "kind": "godot4", "env_var": "GODOT_PATH", "fallback_version": "4.5.1" }
+  ],
+  "secrets": [],
+  "mcp": [
+    {
+      "id": "godot4",
+      "runner": "npx",
+      "package": "@coding-solo/godot-mcp@0.1.1",
+      "args": [],
+      "env": { "GODOT_PATH": "${runtime:GODOT_PATH}" },
+      "tools": [
+        "get_godot_version",
+        "get_project_info",
+        "list_projects",
+        "create_scene",
+        "add_node",
+        "load_sprite",
+        "save_scene",
+        "run_project",
+        "get_debug_output",
+        "stop_project"
+      ]
+    }
+  ],
+  "skills": [
+    {
+      "id": "development",
+      "path": "skills/godot4-development/SKILL.md",
+      "description": "Build, inspect, run, and troubleshoot Godot 4 games using GDScript, scenes, approved Godot MCP tools, and headless execution."
+    }
+  ],
+  "agents": [
+    {
+      "id": "dev",
+      "name": "plg-godot4-dev",
+      "description": "Godot 4 game development engineer: builds playable 2D/3D games with GDScript, scenes, starter assets, Godot MCP, and headless verification.",
+      "mode": "primary",
+      "prompt": "agents/godot4-dev.md",
+      "temperature": 0.4,
+      "max_tokens": 8192,
+      "capabilities": ["read", "edit", "shell"],
+      "edit_globs": ["project.godot", "*.gd", "*.tscn", "*.tres", "*.gdshader", "*.svg", "*.cfg", "*.json", "*.md"],
+      "shell_commands": [
+        "godot4 --headless --path . --import",
+        "godot4 --headless --path . --quit-after 120",
+        "godot4 --version"
+      ],
+      "mcp": ["godot4"],
+      "skills": ["development"]
+    }
+  ],
+  "stacks": [
+    {
+      "id": "godot4",
+      "label": "Godot 4",
+      "short_desc": "Godot 4 game development with MCP & headless verification",
+      "default_agent": "dev",
+      "active_agents": ["dev"],
+      "local_slots": 1
+    }
+  ],
+  "assets_dir": "assets"
+}

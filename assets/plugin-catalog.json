@@ -1,0 +1,14 @@
+{
+  "schema": 1,
+  "plugins": [
+    {
+      "id": "godot4",
+      "name": "Godot 4",
+      "description": "Godot 4 game development agents, skills, and MCP tools.",
+      "platforms": ["linux", "windows", "darwin"],
+      "repo": "auzzie98/harness-plugin-godot4",
+      "ref": "main",
+      "local_fallback": "plugins/godot4"
+    }
+  ]
+}

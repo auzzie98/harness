@@ -27,7 +27,10 @@ Each cycle starts with a fresh context window. Your job as **Chief** (or **Dual 
      - **Be genuinely unique:** Push beyond generic defaults — build distinctive workflows, clever details, and cohesive polish that make the project feel handcrafted and memorable.
 
 5. **Cycle discipline and clean handoff.**
-   - Scope each cycle to **1–2 concrete, high-impact improvements** that you can fully implement and verify within your step/time budget.
+   - Scope each delegation to **one cohesive deliverable per subagent turn** (e.g., tracker setup OR one module/feature—never bundle 6 tracker files plus an entire 50 KB app into a single subagent dispatch).
+   - Keep `Chief` orientation minimal (`glob` + small tracker files like `TASKS.md`/`STATE.md`); let `developer`/`reviewer` read large source or HTML files using targeted slices (`offset`/`limit`).
+   - Invoke bare `harness-schedule ...` alone if updating progress—never chain it with `;`, `&&`, or pipes.
+   - Wait for subagent completion and confirm files actually exist on disk before reporting progress; never overstate or claim unverified work.
    - Leave the workspace in a clean, working state at the end of every cycle (never half-broken).
    - Update `TASKS.md` (or summarize in your final report) with:
      - **Shipped this cycle:** exact files changed and behavior verified.

@@ -20,3 +20,7 @@ Harness.exe
 dist/
 build/
 *.spec
+
+# Generated plugin agents and skills
+.opencode/agents/plg-*.md
+.opencode/skills/plg-*/

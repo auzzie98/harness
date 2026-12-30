@@ -9,10 +9,12 @@ import json
 import os
 from pathlib import Path
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import unittest
 from unittest import mock
 import urllib.error
@@ -729,8 +731,154 @@ class TestCustomStackScheduling(unittest.TestCase):
                     )
                 self.assertEqual(rc2, 0)
                 self.assertIn(str(cli.WORKSPACE / ".opencode" / "infinite-mode.md"), captured["cfg"]["instructions"])
+                self.assertIn("--agent", captured["cmd"])
+                self.assertEqual(captured["cmd"][captured["cmd"].index("--agent") + 1], "Chief")
                 self.assertIn("Cycle:** `#3`", captured["task_md"])
                 self.assertIn("Shipped interactive graph view", captured["task_md"])
+
+    def test_opencode_ui_result_waits_for_active_subagents_and_detects_build_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "opencode.db"
+            conn = sqlite3.connect(db)
+            conn.executescript(
+                """
+                CREATE TABLE session_v2 (
+                    id TEXT PRIMARY KEY,
+                    parent_id TEXT,
+                    time_created INTEGER NOT NULL,
+                    time_updated INTEGER NOT NULL
+                );
+                CREATE TABLE session_message (
+                    id TEXT PRIMARY KEY,
+                    session_id TEXT NOT NULL,
+                    type TEXT NOT NULL,
+                    seq INTEGER NOT NULL,
+                    time_created INTEGER NOT NULL,
+                    time_updated INTEGER NOT NULL,
+                    data TEXT NOT NULL
+                );
+                CREATE TABLE session_part (
+                    message_id TEXT NOT NULL,
+                    session_id TEXT NOT NULL,
+                    ordinal INTEGER NOT NULL,
+                    type TEXT NOT NULL,
+                    data TEXT NOT NULL
+                );
+                """
+            )
+            now_ms = int(time.time() * 1000)
+            # Parent Chief went idle while child developer is still running (no idle row yet).
+            conn.execute("INSERT INTO session_v2 VALUES ('ses_root', NULL, ?, ?)", (now_ms - 5000, now_ms - 2000))
+            conn.execute("INSERT INTO session_v2 VALUES ('ses_child', 'ses_root', ?, ?)", (now_ms - 3000, now_ms - 1000))
+            conn.execute(
+                "INSERT INTO session_message VALUES ('m1', 'ses_root', 'assistant', 1, ?, ?, ?)",
+                (now_ms - 4000, now_ms - 2100, json.dumps({"agent": "Chief"})),
+            )
+            conn.execute(
+                "INSERT INTO session_part VALUES ('m1', 'ses_root', 0, 'text', ?)",
+                (json.dumps({"text": "Dispatched developer."}),),
+            )
+            conn.execute(
+                "INSERT INTO session_message VALUES ('m2', 'ses_root', 'idle', 2, ?, ?, ?)",
+                (now_ms - 2000, now_ms - 2000, json.dumps({"time": {"created": now_ms - 2000}, "outcome": "succeeded"})),
+            )
+            conn.execute(
+                "INSERT INTO session_message VALUES ('c1', 'ses_child', 'assistant', 1, ?, ?, ?)",
+                (now_ms - 2500, now_ms - 1000, json.dumps({"agent": "developer"})),
+            )
+            conn.commit()
+
+            # Must NOT end cycle while child subagent is still running!
+            self.assertIsNone(cli._opencode_ui_result(db, "ses_root", expected_agent="Chief"))
+
+            # Child just finished after parent's idle -> still within 5s wake-up grace window.
+            conn.execute(
+                "INSERT INTO session_message VALUES ('c2', 'ses_child', 'idle', 2, ?, ?, ?)",
+                (now_ms, now_ms, json.dumps({"time": {"created": now_ms}, "outcome": "succeeded"})),
+            )
+            conn.commit()
+            self.assertIsNone(cli._opencode_ui_result(db, "ses_root", expected_agent="Chief"))
+
+            # Parent wakes up, writes synthesis, and goes idle AFTER child finished -> now complete!
+            conn.execute(
+                "INSERT INTO session_message VALUES ('m3', 'ses_root', 'assistant', 3, ?, ?, ?)",
+                (now_ms + 100, now_ms + 500, json.dumps({"agent": "Chief"})),
+            )
+            conn.execute(
+                "INSERT INTO session_part VALUES ('m3', 'ses_root', 0, 'text', ?)",
+                (json.dumps({"text": "All work verified."}),),
+            )
+            conn.execute(
+                "INSERT INTO session_message VALUES ('m4', 'ses_root', 'idle', 4, ?, ?, ?)",
+                (now_ms + 600, now_ms + 600, json.dumps({"time": {"created": now_ms + 600}, "outcome": "succeeded"})),
+            )
+            conn.commit()
+            self.assertEqual(
+                cli._opencode_ui_result(db, "ses_root", expected_agent="Chief"),
+                (0, "All work verified."),
+            )
+
+            # Startup race where prompt landed on fallback 'build' instead of 'Chief' is detected.
+            conn.execute("INSERT INTO session_v2 VALUES ('ses_race', NULL, ?, ?)", (now_ms, now_ms))
+            conn.execute(
+                "INSERT INTO session_message VALUES ('r1', 'ses_race', 'assistant', 1, ?, ?, ?)",
+                (now_ms, now_ms, json.dumps({"agent": "build"})),
+            )
+            conn.execute(
+                "INSERT INTO session_message VALUES ('r2', 'ses_race', 'idle', 2, ?, ?, ?)",
+                (now_ms + 10, now_ms + 10, json.dumps({"time": {"created": now_ms + 10}, "outcome": "succeeded"})),
+            )
+
+            # Startup race that fails on fallback 'build' (e.g. OpenCode free-limit on opencode/big-pickle)
+            # must still return _BUILD_FALLBACK_RC so the caller retries instead of failing the cycle.
+            conn.execute("INSERT INTO session_v2 VALUES ('ses_race_fail', NULL, ?, ?)", (now_ms, now_ms))
+            conn.execute(
+                "INSERT INTO session_message VALUES ('rf1', 'ses_race_fail', 'assistant', 1, ?, ?, ?)",
+                (now_ms, now_ms, json.dumps({"agent": "build"})),
+            )
+            conn.execute(
+                "INSERT INTO session_message VALUES ('rf2', 'ses_race_fail', 'idle', 2, ?, ?, ?)",
+                (
+                    now_ms + 10,
+                    now_ms + 10,
+                    json.dumps({
+                        "time": {"created": now_ms + 10},
+                        "outcome": "failed",
+                        "error": {"type": "provider.free-limit", "message": "Free usage limit reached."},
+                    }),
+                ),
+            )
+
+            # A genuine failure on the expected agent must still return exit code 1.
+            conn.execute("INSERT INTO session_v2 VALUES ('ses_chief_fail', NULL, ?, ?)", (now_ms, now_ms))
+            conn.execute(
+                "INSERT INTO session_message VALUES ('cf1', 'ses_chief_fail', 'assistant', 1, ?, ?, ?)",
+                (now_ms, now_ms, json.dumps({"agent": "Chief"})),
+            )
+            conn.execute(
+                "INSERT INTO session_message VALUES ('cf2', 'ses_chief_fail', 'idle', 2, ?, ?, ?)",
+                (
+                    now_ms + 10,
+                    now_ms + 10,
+                    json.dumps({
+                        "time": {"created": now_ms + 10},
+                        "outcome": "failed",
+                        "error": {"message": "Upstream provider error"},
+                    }),
+                ),
+            )
+            conn.commit()
+            conn.close()
+            res = cli._opencode_ui_result(db, "ses_race", expected_agent="Chief")
+            self.assertIsNotNone(res)
+            self.assertEqual(res[0], cli._BUILD_FALLBACK_RC)
+
+            res_fail = cli._opencode_ui_result(db, "ses_race_fail", expected_agent="Chief")
+            self.assertIsNotNone(res_fail)
+            self.assertEqual(res_fail[0], cli._BUILD_FALLBACK_RC)
+
+            res_chief = cli._opencode_ui_result(db, "ses_chief_fail", expected_agent="Chief")
+            self.assertEqual(res_chief, (1, "OpenCode failed: Upstream provider error"))
 
 
 if __name__ == "__main__":

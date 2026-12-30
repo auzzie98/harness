@@ -30,7 +30,7 @@ if str(SCRIPT_DIR) not in sys.path:
 _QT_ERROR = ""
 try:
     from PySide6.QtCore import QDate, QEvent, QPoint, QProcess, QProcessEnvironment, Qt, QThread, QTime, QTimer, Signal
-    from PySide6.QtGui import QIcon, QKeyEvent, QPixmap, QTextCursor
+    from PySide6.QtGui import QColor, QIcon, QKeyEvent, QPixmap, QTextCursor
     from PySide6.QtWidgets import (
         QApplication,
         QButtonGroup,
@@ -83,6 +83,7 @@ except (ImportError, OSError) as _qt_exc:
 
 import harness_cli as hc  # noqa: E402
 import harness_hw as hw  # noqa: E402
+import harness_plugins as hp  # noqa: E402
 import harness_schedule as hsched  # noqa: E402
 import harness_setup as hs  # noqa: E402
 from harness_cli import format_rule as _format_rule  # noqa: E402
@@ -1622,6 +1623,177 @@ class ScheduleAgentsDialog(QDialog):
     def selection(self) -> dict:
         return {name: {"route": source.currentData(), "model": model.currentText().strip()}
                 for name, (check, source, model, _) in self.rows.items() if check.isChecked()}
+
+
+class _PluginOperationThread(QThread):
+    progress = Signal(int, str)
+    log_line = Signal(str)
+    finished_result = Signal(bool, str, dict)
+
+    def __init__(self, op: str, source: str, local: bool = False) -> None:
+        super().__init__()
+        self.op = op
+        self.source = source
+        self.local = local
+        self._cancel = threading.Event()
+
+    def cancel(self) -> None:
+        self._cancel.set()
+
+    def _on_progress(self, fraction: float, message: str) -> None:
+        self.progress.emit(int(round(fraction * 100)), message)
+
+    def run(self) -> None:
+        try:
+            if self.op == "doctor":
+                result = hp.doctor(self.source, log=self.log_line.emit)
+                count = len(result["problems"])
+                message = "MCP check passed." if result["ok"] else f"MCP check found {count} problem(s)."
+                self.finished_result.emit(result["ok"], message, result)
+                return
+            callbacks = dict(progress=self._on_progress, log=self.log_line.emit, cancel=self._cancel)
+            if self.op == "install":
+                result = hp.install(self.source, local=self.local, **callbacks)
+            elif self.op == "update":
+                result = hp.update(self.source, **callbacks)
+            else:
+                raise ValueError(f"Unknown plugin operation: {self.op}")
+            self.finished_result.emit(True, f"{self.op.title()} complete: {result['name']}", result)
+        except Exception as exc:
+            self.finished_result.emit(False, str(exc) or type(exc).__name__, {})
+
+
+def _plugin_source_text(plugin: dict) -> str:
+    source = plugin["source"]
+    location = source.get("path") or source.get("repo") or plugin["id"]
+    ref = source.get("commit") or source.get("ref")
+    if ref:
+        location += f"@{ref}"
+    if source.get("origin") == "local" and source.get("type") == "catalog":
+        location += " (bundled copy)"
+    return location
+
+
+def _plugin_contents(plugin: dict) -> str:
+    agents = ", ".join(a["name"] or a["slug"] for a in plugin["agents"])
+    skills = ", ".join(s["slug"] for s in plugin["skills"])
+    stacks = ", ".join(s["label"] for s in plugin["stacks"])
+    return f"Agents: {agents or '—'}\nSkills: {skills or '—'}\nStacks: {stacks or '—'}"
+
+
+class _PluginPreviewThread(QThread):
+    def __init__(self, source: str) -> None:
+        super().__init__()
+        self.source = source
+        self.preview = {}
+        self.error = ""
+
+    def run(self) -> None:
+        try:
+            self.preview = hp.resolve_source_preview(self.source)
+        except Exception as exc:
+            self.error = str(exc) or type(exc).__name__
+
+
+class PluginSourceDialog(QDialog):
+    def __init__(self, parent: QWidget) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Install from GitHub…")
+        self.resize(600, 440)
+        self.source = ""
+        self.local = False
+        self._worker = None
+        self._closing = False
+        layout = QVBoxLayout(self)
+        row = QHBoxLayout()
+        self.input = QLineEdit()
+        self.input.setPlaceholderText("owner/repo[@ref], https://github.com/owner/repo or local folder")
+        row.addWidget(self.input, 1)
+        browse = QPushButton("Browse folder…")
+        browse.clicked.connect(self._browse)
+        row.addWidget(browse)
+        layout.addLayout(row)
+        self.inspect = QPushButton("Inspect / Preview")
+        self.inspect.setDefault(True)
+        self.inspect.clicked.connect(self._inspect)
+        layout.addWidget(self.inspect)
+        self.warning = QLabel("Unverified external source")
+        self.warning.setObjectName("bannerWarn")
+        layout.addWidget(self.warning)
+        self.details = QPlainTextEdit()
+        self.details.setReadOnly(True)
+        layout.addWidget(self.details)
+        buttons = QDialogButtonBox(QDialogButtonBox.Cancel)
+        self.install = buttons.addButton("Install", QDialogButtonBox.AcceptRole)
+        self.install.setObjectName("primary")
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        self.input.textChanged.connect(self._invalidate)
+        self._invalidate()
+
+    def _browse(self) -> None:
+        folder = QFileDialog.getExistingDirectory(self, "Select plugin folder")
+        if folder:
+            self.input.setText(folder)
+
+    def _invalidate(self) -> None:
+        self.source = ""
+        self.local = False
+        self.install.setEnabled(False)
+        self.warning.hide()
+        self.details.clear()
+        self.inspect.setEnabled(self._worker is None and bool(self.input.text().strip()))
+
+    def _inspect(self) -> None:
+        self._invalidate()
+        self.inspect.setEnabled(False)
+        self.details.setPlainText("Inspecting source…")
+        self._worker = _PluginPreviewThread(self.input.text().strip())
+        self._worker.finished.connect(self._show_preview)
+        self._worker.start()
+
+    def _show_preview(self) -> None:
+        worker = self._worker
+        self._worker = None
+        if self._closing:
+            self.reject()
+            return
+        self.inspect.setEnabled(bool(self.input.text().strip()))
+        if worker.source != self.input.text().strip():
+            return
+        if worker.error:
+            self.details.setPlainText(worker.error)
+            return
+        plugin = worker.preview
+        self.local = plugin["source"]["type"] == "local"
+        self.source = plugin["source"]["path"] if self.local else worker.source
+        self.warning.setVisible(not plugin["curated"])
+        lines = [f"{plugin['name']}  {plugin['version']}", plugin["description"],
+                 f"Source: {_plugin_source_text(plugin)}", "", _plugin_contents(plugin), "", "Capabilities:"]
+        for agent in plugin["agents"]:
+            grants = ", ".join(agent["capabilities"]) or "none"
+            lines.append(f"  {agent['name'] or agent['slug']}: {grants}")
+            for key, label in (("edit_globs", "Edit"), ("shell_commands", "Shell"), ("mcp", "MCP")):
+                if agent[key]:
+                    lines.append(f"    {label}: {', '.join(agent[key])}")
+        lines.append("\nMCP packages:")
+        for server in plugin["mcp"]:
+            lines.append(f"  {server['id']} ({server['runner']}): {server['package']}")
+        if not plugin["mcp"]:
+            lines.append("  None")
+        if plugin["installed"]:
+            lines.append("\nAlready installed. Use Update in Settings.")
+        self.details.setPlainText("\n".join(lines))
+        self.install.setEnabled(not plugin["installed"])
+
+    def reject(self) -> None:
+        if self._worker is not None:
+            self.details.setPlainText("Waiting for inspection to finish before closing…")
+            self.setEnabled(False)
+            self._closing = True
+            return
+        super().reject()
 
 
 class _ModelDownloadThread(QThread):
@@ -3411,6 +3583,15 @@ class HarnessMainWindow(QMainWindow):
 
     def _populate_stack_combos(self, launch_id: str, default_id: str) -> None:
         stacks = hc.get_all_stacks()
+        if launch_id == self._cs_loaded_key and launch_id != CUSTOM_STACK_SENTINEL:
+            if self._cs_dirty() and launch_id not in stacks:
+                # Keep an in-progress draft when its plugin stack disappears.
+                launch_id = self._cs_loaded_key = CUSTOM_STACK_SENTINEL
+                self._cs_loaded_spec = None
+                self._cs_editing_id = ""
+                self.cs_btn_delete.setEnabled(False)
+            elif not self._cs_dirty() and stacks.get(launch_id) != self._cs_loaded_spec:
+                self._cs_loaded_key = None
         order = ["team", "dual", "solo", *(s for s in stacks if s not in hc.AGENT_STACKS)]
         for combo, selected in ((self.launch_stack, launch_id), (self.set_stack, default_id)):
             combo.blockSignals(True)
@@ -6483,7 +6664,270 @@ class HarnessMainWindow(QMainWindow):
         self.settings_tabs = QTabWidget()
         self.settings_tabs.addTab(self._build_general_settings_subtab(), "General")
         self.settings_tabs.addTab(self._build_llama_settings_subtab(), "Advanced llama.cpp")
+        self.settings_tabs.addTab(self._build_plugins_subtab(), "Plugins")
         return self.settings_tabs
+
+    def _build_plugins_subtab(self) -> QWidget:
+        self._plugin_thread = None
+        self._visible_plugins = []
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        header = QHBoxLayout()
+        title = QLabel("Plugins")
+        title.setObjectName("strongLabel")
+        header.addWidget(title, 1)
+        self.plugin_external = QPushButton("Install from GitHub…")
+        self.plugin_external.clicked.connect(self._install_plugin_source)
+        header.addWidget(self.plugin_external)
+        self.plugin_refresh = QPushButton("Refresh")
+        self.plugin_refresh.clicked.connect(self._on_plugins_changed)
+        header.addWidget(self.plugin_refresh)
+        layout.addLayout(header)
+
+        filters = QHBoxLayout()
+        self.plugin_search = QLineEdit()
+        self.plugin_search.setPlaceholderText("Search plugins…")
+        self.plugin_search.textChanged.connect(self._filter_plugins)
+        filters.addWidget(self.plugin_search, 1)
+        self.plugin_filter = QComboBox()
+        self.plugin_filter.addItems(["All", "Installed", "Available", "Enabled", "Disabled"])
+        self.plugin_filter.currentIndexChanged.connect(self._filter_plugins)
+        filters.addWidget(self.plugin_filter)
+        layout.addLayout(filters)
+
+        split = QSplitter(Qt.Horizontal)
+        self.plugin_table = QTableWidget(0, 4)
+        self.plugin_table.setHorizontalHeaderLabels(["Plugin", "Status", "Version", "MCP"])
+        self.plugin_table.setSelectionBehavior(QTableWidget.SelectRows)
+        self.plugin_table.setSelectionMode(QTableWidget.SingleSelection)
+        self.plugin_table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.plugin_table.verticalHeader().hide()
+        columns = self.plugin_table.horizontalHeader()
+        columns.setSectionResizeMode(QHeaderView.ResizeToContents)
+        columns.setSectionResizeMode(0, QHeaderView.Stretch)
+        self.plugin_table.itemSelectionChanged.connect(self._show_plugin_details)
+        split.addWidget(self.plugin_table)
+
+        box = QGroupBox("Plugin details")
+        details = QVBoxLayout(box)
+        heading = QHBoxLayout()
+        self.plugin_name = QLabel()
+        self.plugin_name.setTextFormat(Qt.PlainText)
+        self.plugin_name.setWordWrap(True)
+        self.plugin_name.setObjectName("strongLabel")
+        heading.addWidget(self.plugin_name, 1)
+        self.plugin_badge = QLabel()
+        self.plugin_badge.setObjectName("banner")
+        heading.addWidget(self.plugin_badge)
+        details.addLayout(heading)
+        self.plugin_details = QPlainTextEdit()
+        self.plugin_details.setReadOnly(True)
+        details.addWidget(self.plugin_details)
+        actions = QGridLayout()
+        self.plugin_actions = {}
+        for op, label, row, col in (
+            ("install", "Install", 0, 0), ("toggle", "Enable", 0, 0),
+            ("update", "Update", 0, 1), ("doctor", "Check MCP", 1, 0),
+            ("uninstall", "Uninstall", 1, 1),
+        ):
+            button = QPushButton(label)
+            if op in ("install", "uninstall"):
+                button.setObjectName("primary" if op == "install" else "danger")
+            button.clicked.connect(lambda checked=False, action=op: self._plugin_action(action))
+            actions.addWidget(button, row, col)
+            self.plugin_actions[op] = button
+        details.addLayout(actions)
+        split.addWidget(box)
+        split.setSizes([460, 500])
+        layout.addWidget(split, 3)
+
+        log_row = QHBoxLayout()
+        log_row.addWidget(QLabel("Live Installation Log"))
+        self.plugin_progress = QProgressBar()
+        self.plugin_progress.hide()
+        log_row.addWidget(self.plugin_progress, 1)
+        self.plugin_cancel = QPushButton("Cancel")
+        self.plugin_cancel.clicked.connect(self._cancel_plugin)
+        self.plugin_cancel.hide()
+        log_row.addWidget(self.plugin_cancel)
+        clear = QPushButton("Clear")
+        log_row.addWidget(clear)
+        layout.addLayout(log_row)
+        self.plugin_log = QPlainTextEdit()
+        self.plugin_log.setReadOnly(True)
+        self.plugin_log.setMaximumBlockCount(3000)
+        self.plugin_log.setStyleSheet("font-family: monospace; font-size: 12px;")
+        clear.clicked.connect(self.plugin_log.clear)
+        layout.addWidget(self.plugin_log, 1)
+        self._refresh_plugins()
+        return page
+
+    def _refresh_plugins(self) -> None:
+        try:
+            self._plugins = hp.list_plugins()
+        except (OSError, hp.PluginError) as exc:
+            self._plugins = []
+            self.plugin_log.appendPlainText(f"Could not load plugins: {exc}")
+        self._filter_plugins()
+
+    def _selected_plugin(self) -> Optional[dict]:
+        rows = self.plugin_table.selectionModel().selectedRows()
+        return self._visible_plugins[rows[0].row()] if rows else None
+
+    def _filter_plugins(self) -> None:
+        selected = self._selected_plugin()
+        query = self.plugin_search.text().strip().casefold()
+        status = self.plugin_filter.currentText()
+        visible = []
+        for plugin in self._plugins:
+            if query not in " ".join(plugin[k] for k in ("id", "name", "description")).casefold():
+                continue
+            states = ("Available",)
+            if plugin["installed"]:
+                states = ("Installed", "Enabled" if plugin["enabled"] else "Disabled")
+            if status == "All" or status in states:
+                visible.append(plugin)
+
+        table = self.plugin_table
+        table.blockSignals(True)
+        self._visible_plugins = visible
+        table.setRowCount(len(visible))
+        colors = {"Enabled": "#46b982", "Ready": "#46b982", "Available": "#649ce8",
+                  "Disabled": "#9099ac", "Unchecked": "#9099ac", "Missing dependency": "#dd983e",
+                  "Error": "#ed6868", "Failed": "#ed6868"}
+        current = 0
+        for row, plugin in enumerate(visible):
+            if selected and plugin["id"] == selected["id"]:
+                current = row
+            for col, key in enumerate(("name", "status", "version", "mcp_status")):
+                value = plugin[key] or "—"
+                item = QTableWidgetItem(value)
+                item.setToolTip(plugin["id"] if col == 0 else value)
+                if col in (1, 3) and value in colors:
+                    item.setForeground(QColor(colors[value]))
+                table.setItem(row, col, item)
+        if visible:
+            table.selectRow(current)
+        table.blockSignals(False)
+        self._show_plugin_details()
+
+    def _show_plugin_details(self) -> None:
+        plugin = self._selected_plugin()
+        self.plugin_badge.setVisible(bool(plugin))
+        for op, button in self.plugin_actions.items():
+            button.setVisible(bool(plugin) and plugin["installed"] == (op != "install"))
+            button.setEnabled(self._plugin_thread is None)
+        if not plugin:
+            self.plugin_name.setText("No plugins to display")
+            self.plugin_details.clear()
+            return
+        self.plugin_name.setText(plugin["name"])
+        curated = plugin["curated"] and plugin["source"].get("type") == "catalog"
+        self.plugin_badge.setText("Curated" if curated else "Custom")
+        self.plugin_actions["toggle"].setText("Disable" if plugin["enabled"] else "Enable")
+        lines = [plugin["description"], "", f"Source: {_plugin_source_text(plugin)}", _plugin_contents(plugin)]
+        if plugin["error"]:
+            lines.append(f"Error: {plugin['error']}")
+        if not plugin["mcp"]:
+            lines.append("MCP: —")
+        for server in plugin["mcp"]:
+            lines.append(f"MCP: {server['server_key']} ({server['status']})")
+            lines.append("Discovered tools: " + (", ".join(server["discovered_tools"]) or "—"))
+            if server["error"]:
+                lines.append(server["error"])
+        self.plugin_details.setPlainText("\n".join(lines))
+
+    def _install_plugin_source(self) -> None:
+        dialog = PluginSourceDialog(self)
+        if dialog.exec() == QDialog.Accepted:
+            self._start_plugin_operation("install", dialog.source, dialog.local)
+        dialog.deleteLater()
+
+    def _plugin_action(self, op: str) -> None:
+        plugin = self._selected_plugin()
+        if not plugin or self._plugin_thread is not None:
+            return
+        pid = plugin["id"]
+        if op in ("install", "update", "doctor"):
+            self._start_plugin_operation(op, pid)
+            return
+        if op == "toggle":
+            op = "disable" if plugin["enabled"] else "enable"
+        if op == "uninstall":
+            prompt = QMessageBox(QMessageBox.Question, "Uninstall Plugin", "", QMessageBox.Yes | QMessageBox.No, self)
+            prompt.setTextFormat(Qt.PlainText)
+            prompt.setText(f"Uninstall {plugin['name']} ({pid})? This removes the following:\n\n{_plugin_contents(plugin)}")
+            prompt.setDefaultButton(QMessageBox.No)
+            if prompt.exec() != QMessageBox.Yes:
+                return
+        try:
+            result = {"enable": hp.enable, "disable": hp.disable, "uninstall": hp.uninstall}[op](pid)
+        except (hp.PluginError, OSError) as exc:
+            self.plugin_log.appendPlainText(f"{op.title()} failed: {exc}")
+            return
+        self.plugin_log.appendPlainText(f"{op.title()} complete: {pid}")
+        if result.get("backup_dir"):
+            self.plugin_log.appendPlainText(f"Modified files backed up to {result['backup_dir']}")
+        self._on_plugins_changed()
+
+    def _start_plugin_operation(self, op: str, source: str, local: bool = False) -> None:
+        if self._plugin_thread is not None:
+            return
+        worker = _PluginOperationThread(op, source, local)
+        self._plugin_thread = worker
+        self.plugin_refresh.setEnabled(False)
+        self.plugin_external.setEnabled(False)
+        self._show_plugin_details()
+        self.plugin_log.appendPlainText(f"{op.title()}: {source}")
+        self.plugin_progress.setRange(0, 0 if op == "doctor" else 100)
+        self.plugin_progress.setFormat("%p%")
+        self.plugin_progress.setValue(0)
+        self.plugin_progress.show()
+        self.plugin_cancel.setEnabled(op != "doctor")
+        self.plugin_cancel.setVisible(op != "doctor")
+        worker.progress.connect(self._plugin_progress_changed)
+        worker.log_line.connect(self.plugin_log.appendPlainText)
+        worker.finished_result.connect(self._plugin_result)
+        worker.finished.connect(self._plugin_finished)
+        worker.start()
+
+    def _plugin_progress_changed(self, percent: int, message: str) -> None:
+        self.plugin_progress.setValue(percent)
+        if self.plugin_progress.format() != message + " — %p%":
+            self.plugin_log.appendPlainText(message)
+            self.plugin_progress.setFormat(message + " — %p%")
+
+    def _cancel_plugin(self) -> None:
+        if self._plugin_thread is not None:
+            self._plugin_thread.cancel()
+            self.plugin_cancel.setEnabled(False)
+            self.plugin_log.appendPlainText("Cancellation requested…")
+
+    def _plugin_result(self, ok: bool, message: str, result: dict) -> None:
+        self.plugin_log.appendPlainText(message)
+        if not ok:
+            self.status.showMessage(message, 6000)
+
+    def _plugin_finished(self) -> None:
+        self._plugin_thread.deleteLater()
+        self._plugin_thread = None
+        self.plugin_refresh.setEnabled(True)
+        self.plugin_external.setEnabled(True)
+        self.plugin_progress.hide()
+        self.plugin_cancel.hide()
+        self._on_plugins_changed()
+
+    def _on_plugins_changed(self) -> None:
+        launch_id = self.launch_stack.currentData() or "team"
+        default_id = self.set_stack.currentData() or "team"
+        pending_agent = self.cs_add_combo.currentData()
+        self._reload_agents(preserve_edits=True)
+        self._cs_refresh_add_combo()
+        self._populate_stack_combos(launch_id, default_id)
+        index = self.cs_add_combo.findData(pending_agent)
+        if index >= 0:
+            self.cs_add_combo.setCurrentIndex(index)
+        self._refresh_plugins()
 
     def _build_general_settings_subtab(self) -> QWidget:
         content = QWidget()
@@ -7168,6 +7612,12 @@ class HarnessMainWindow(QMainWindow):
         thread.start()
 
     def closeEvent(self, event) -> None:
+        if self._plugin_thread is not None:
+            self.switch_to_cli_requested = False
+            event.ignore()
+            QMessageBox.warning(self, "Plugin operation in progress",
+                                "Please wait for the plugin operation to finish before closing Harness.")
+            return
         if self._confirm_discard_all_unsaved():
             if self.api_proc.state() != QProcess.NotRunning:
                 self._stop_api()
@@ -7191,6 +7641,9 @@ class HarnessMainWindow(QMainWindow):
             event.ignore()
 
     def _switch_to_cli(self) -> None:
+        if self._plugin_thread is not None:
+            self.status.showMessage("Wait for the plugin operation to finish before switching to CLI.", 5000)
+            return
         if not self._confirm_discard_all_unsaved():
             return
         try:
@@ -7281,10 +7734,16 @@ class HarnessMainWindow(QMainWindow):
 
     # ----- Data reload -----
 
-    def _reload_agents(self, select_id: Optional[str] = None) -> None:
+    def _reload_agents(self, select_id: Optional[str] = None, *, preserve_edits: bool = False) -> None:
         select_id = select_id or self.shown_agent_id
+        keep_form = preserve_edits and self._settings_dirty()
+        agents = load_agents()
+        if keep_form and not any(a["id"] == select_id for a in agents):
+            self.plugin_log.appendPlainText("Agent removed while editing. Resolve your edits before refreshing agents.")
+            return
+        pending_skills = {s: cb.isChecked() for s, cb in self.skill_checks.items()} if keep_form else {}
         self.skills = load_skills()
-        self.agents = load_agents()
+        self.agents = agents
 
         # Rebuild skill checkboxes cleanly in a 2-column grid
         while self.skills_layout.count():
@@ -7318,8 +7777,14 @@ class HarnessMainWindow(QMainWindow):
         if self.agents:
             self._select_agent_row(select_id or "")
             # Keep any unsaved editor buffer when the selection did not actually move.
-            self.shown_agent_id = self._current_agent()["id"]
-            self._on_agent_selected()
+            agent = self._current_agent()
+            self.shown_agent_id = agent["id"]
+            if keep_form:
+                for skill, cb in self.skill_checks.items():
+                    cb.setChecked(pending_skills.get(skill, skill in agent["skills"]))
+                self._refresh_md_list(agent)
+            else:
+                self._on_agent_selected()
 
     def reload_all(self) -> None:
         self.cfg = hc.load_env_vars()
