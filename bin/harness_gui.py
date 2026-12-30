@@ -5021,7 +5021,8 @@ class HarnessMainWindow(QMainWindow):
         self.sched_infinite_banner = QLabel(
             "Leave unchecked to keep improving the project until you click Stop Run. "
             "Check it to work toward the goals in your prompt, notify you when the agent reports them complete, "
-            "and open the final session in OpenCode chat. Saved changes apply next cycle. "
+            "and open the final session in OpenCode chat. Stop After This Run finishes the current "
+            "cycle and opens a status report in chat. Saved changes apply next cycle. "
             "Three consecutive failures stop either mode."
         )
         self.sched_infinite_banner.setWordWrap(True)
@@ -5137,6 +5138,9 @@ class HarnessMainWindow(QMainWindow):
         self.btn_sched_save.clicked.connect(self._sched_save_clicked)
         self.btn_sched_run = QPushButton("Run Now")
         self.btn_sched_run.clicked.connect(self._sched_run_clicked)
+        self.btn_sched_finish = QPushButton("Stop After This Run")
+        self.btn_sched_finish.setToolTip("Finish the current Infinite Mode cycle, then open normal chat with a status report.")
+        self.btn_sched_finish.clicked.connect(self._sched_finish_clicked)
         self.btn_sched_stop = QPushButton("Stop Run")
         self.btn_sched_stop.setObjectName("danger")
         self.btn_sched_stop.setToolTip("Cancel this scheduled task if it is currently running.")
@@ -5147,6 +5151,7 @@ class HarnessMainWindow(QMainWindow):
         self.btn_sched_delete.clicked.connect(self._sched_delete_clicked)
         action_row.addWidget(self.btn_sched_save)
         action_row.addWidget(self.btn_sched_run)
+        action_row.addWidget(self.btn_sched_finish)
         action_row.addWidget(self.btn_sched_stop)
         action_row.addStretch(1)
         action_row.addWidget(self.btn_sched_delete)
@@ -5156,8 +5161,14 @@ class HarnessMainWindow(QMainWindow):
         self._sched_poll_timer.setInterval(2000)
         self._sched_poll_timer.timeout.connect(self._sched_poll_active)
 
-        # Last Run & Log
-        log_box = QGroupBox("Last Run && Log")
+        # Keep progress visible above both the logs and the tracker.
+        self.sched_progress = QProgressBar()
+        self.sched_progress.setRange(0, 100)
+        self.sched_progress.setToolTip("The agent estimates overall project progress after each task.")
+        self.sched_progress.setAlignment(Qt.AlignCenter)
+        ed_layout.addWidget(self.sched_progress)
+        self.sched_run_tabs = QTabWidget()
+        log_box = QWidget()
         log_layout = QVBoxLayout(log_box)
         log_hdr = QHBoxLayout()
         self.sched_last_run_label = QLabel("No runs recorded yet.")
@@ -5179,7 +5190,12 @@ class HarnessMainWindow(QMainWindow):
         self.sched_log_view.setMinimumHeight(140)
         self.sched_log_view.setStyleSheet("font-family: monospace; font-size: 12px;")
         log_layout.addWidget(self.sched_log_view, 1)
-        ed_layout.addWidget(log_box, 1)
+        self.sched_run_tabs.addTab(log_box, "Last Run && Log")
+        self.sched_tracker = QPlainTextEdit()
+        self.sched_tracker.setReadOnly(True)
+        self.sched_tracker.setMinimumHeight(140)
+        self.sched_run_tabs.addTab(self.sched_tracker, "Project Tracker")
+        ed_layout.addWidget(self.sched_run_tabs, 1)
 
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
@@ -5487,6 +5503,11 @@ class HarnessMainWindow(QMainWindow):
         sel_active = has_existing and self._sched_is_active(self._sched_editing_id)
         self.btn_sched_run.setEnabled(has_existing and not proc_running and not sel_active)
         self.btn_sched_stop.setEnabled(sel_active)
+        state = self._sched_state.get(self._sched_editing_id) or {}
+        finishing = sel_active and state.get("finish_requested")
+        self.btn_sched_finish.setVisible(self.sched_kind.currentData() == "infinite")
+        self.btn_sched_finish.setEnabled(bool(sel_active and state.get("cycle") and not finishing))
+        self.btn_sched_finish.setText("Finishing…" if finishing else "Stop After This Run")
         self.btn_sched_delete.setEnabled(has_existing and not sel_active)
         self.btn_sched_reload_log.setEnabled(has_existing)
         self.btn_sched_history.setEnabled(has_existing)
@@ -5561,7 +5582,7 @@ class HarnessMainWindow(QMainWindow):
         for entry in self._sched_entries:
             sid = entry["id"]
             state = self._sched_state.get(sid) or {}
-            if (state.get("status") == "project_complete" and state.get("chat_session")
+            if (state.get("status") in ("project_complete", "cycle_finished") and state.get("chat_session")
                     and state.get("chat_revision") == entry.get("revision")
                     and state["chat_session"] != (previous.get(sid) or {}).get("chat_session")):
                 QTimer.singleShot(0, partial(self._sched_completion_notice, entry, state))
@@ -5570,29 +5591,26 @@ class HarnessMainWindow(QMainWindow):
         sid = entry["id"]
         if (self._sched_state.get(sid) or {}).get("chat_session") != state["chat_session"]:
             return
-        box = QMessageBox(self)
-        box.setWindowTitle("Project complete")
-        box.setTextFormat(Qt.PlainText)
-        box.setText(f"The agent reports that {entry['name']} is complete. Infinite Mode has stopped.")
-        if state.get("chat_in_terminal"):
-            box.setInformativeText("Continue chatting in the OpenCode window.")
-            box.setStandardButtons(QMessageBox.Ok)
-        else:
-            box.setInformativeText(f"Continue in the final OpenCode session now or run harness schedule chat {sid} later.")
-            open_button = box.addButton("Open chat", QMessageBox.AcceptRole)
-            box.addButton("Later", QMessageBox.RejectRole)
+        title = "Project complete" if state["status"] == "project_complete" else "Cycle finished"
         QApplication.alert(self)
-        box.exec()
-        if not state.get("chat_in_terminal") and box.clickedButton() == open_button:
-            ok, message = spawn_in_terminal(["schedule", "chat", sid])
-            if not ok:
-                QMessageBox.warning(self, "Could not open chat", message)
+        self.status.showMessage(f"{title} — {entry['name']}. Opening the status report in OpenCode.", 15000)
+
+    @staticmethod
+    def _sched_status_text(st: dict) -> str:
+        if st.get("finish_requested"):
+            return "Stopping after this run"
+        status = str(st.get("status") or "—")
+        return {"project_complete": "Project complete", "cycle_finished": "Cycle finished"}.get(status, status)
 
     def _sched_format_last_run_label(self, st: dict) -> str:
         if not st:
             return "No runs recorded yet."
-        status = str(st.get("status") or "—").replace("project_complete", "Project complete")
+        status = self._sched_status_text(st)
         parts = [f"Status: {status}"]
+        if st.get("status") in ("launching", "queued", "running"):
+            if st.get("cycle"):
+                parts.append(f"Cycle #{st['cycle']}")
+            return "  •  ".join(parts)
         when = st.get("last_finished_at") or st.get("last_started_at")
         if when:
             parts.append(str(when))
@@ -5727,6 +5745,7 @@ class HarnessMainWindow(QMainWindow):
         self._sched_snapshot = self._sched_current_state()
         self._sched_user_modified = False
         self._sched_guarding = False
+        self._sched_refresh_tracker()
         if reload_log:
             self._sched_reload_log()
         self._update_sched_dirty_ui()
@@ -5786,6 +5805,8 @@ class HarnessMainWindow(QMainWindow):
             self.sched_table.blockSignals(False)
             return
         self._read_sched_run_state()
+        if was_dirty:
+            self._sched_refresh_tracker()
         enabled_ids = [s["id"] for s in self._sched_entries if s.get("enabled")]
         self._sched_next_runs = (
             hsched.get_next_runs_systemd(enabled_ids)
@@ -5836,6 +5857,8 @@ class HarnessMainWindow(QMainWindow):
             if is_active:
                 cycle = st.get("cycle")
                 status_text = f"Running (cycle #{cycle})..." if cycle else "Running..."
+                if st.get("finish_requested"):
+                    status_text = "Finishing…"
             elif not entry.get("approved", True):
                 status_text = "Pending approval"
             elif entry.get("enabled"):
@@ -5859,7 +5882,7 @@ class HarnessMainWindow(QMainWindow):
                 when_item.setToolTip(f"{when_text}\nNext run: {nxt}")
             self.sched_table.setItem(row, 2, when_item)
 
-            last_status = str(st.get("status") or "—").replace("project_complete", "Project complete")
+            last_status = self._sched_status_text(st)
             last_ts = str(st.get("last_finished_at") or st.get("last_started_at") or "")
             last_text = f"{last_status} ({last_ts[:16].replace('T', ' ')})" if last_ts else last_status
             last_item = QTableWidgetItem(last_text)
@@ -6196,6 +6219,35 @@ class HarnessMainWindow(QMainWindow):
         dialog.exec()
         dialog.deleteLater()
 
+    def _sched_refresh_tracker(self) -> None:
+        sid = self._sched_editing_id
+        entry = next((s for s in self._sched_entries if s["id"] == sid), None)
+        state = self._sched_state.get(sid) or {}
+        percent = None
+        text = "Save a schedule to start tracking its project."
+        if entry:
+            try:
+                updates = hsched.project_tracker(entry)
+                lines = []
+                for update in reversed(updates):
+                    cycle = f"  ·  Cycle #{update['cycle']}" if update.get("cycle") else ""
+                    lines.append(f"{update['percent']}%  ·  {update['time']}{cycle}\n{update['note']}")
+                if updates:
+                    percent = updates[-1]["percent"]
+                if state.get("status") == "project_complete" and state.get("chat_revision") == entry["revision"]:
+                    percent = 100
+                text = "\n\n".join(lines) or "Waiting for the agent’s first task update."
+                if not updates:
+                    reports = hsched.schedule_history(entry)
+                    if reports:
+                        text += "\n\nRecent work reports\n" + reports[:3500]
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                text = f"Cannot read project tracker: {exc}"
+        self.sched_progress.setFormat("Project progress  %p%" if percent is not None else "No estimate yet")
+        self.sched_progress.setValue(percent or 0)
+        if self.sched_tracker.toPlainText() != text:
+            self.sched_tracker.setPlainText(text)
+
     def _sched_reload_log(self) -> None:
         sid = self._sched_editing_id
         if not sid:
@@ -6310,6 +6362,15 @@ class HarnessMainWindow(QMainWindow):
             f"Opening agent window for '{sid}'..." if use_visible_window else f"Running scheduled task '{sid}'..."
         )
 
+    def _sched_finish_clicked(self) -> None:
+        try:
+            hsched.request_cycle_finish(self._sched_editing_id)
+        except (OSError, ValueError) as exc:
+            self.status.showMessage(str(exc), 5000)
+        else:
+            self.status.showMessage("Finishing this cycle, then opening the status report in chat.", 8000)
+        self._sched_poll_active()
+
     def _sched_stop_clicked(self) -> None:
         sid = self._sched_editing_id
         if not sid:
@@ -6350,6 +6411,7 @@ class HarnessMainWindow(QMainWindow):
     def _sched_poll_active(self) -> None:
         proc_running = self.sched_proc is not None and self.sched_proc.state() != QProcess.NotRunning
         self._read_sched_run_state()
+        self._sched_refresh_tracker()
         any_active = False
         for row, entry in enumerate(self._sched_entries):
             sid = entry["id"]
@@ -6359,8 +6421,10 @@ class HarnessMainWindow(QMainWindow):
             item = self.sched_table.item(row, 1)
             if item is not None:
                 if active:
-                    cycle = (self._sched_state.get(sid) or {}).get("cycle")
-                    item.setText(f"Running (cycle #{cycle})..." if cycle else "Running...")
+                    current = self._sched_state.get(sid) or {}
+                    cycle = current.get("cycle")
+                    label = f"Running (cycle #{cycle})..." if cycle else "Running..."
+                    item.setText("Finishing…" if current.get("finish_requested") else label)
                 elif not entry.get("approved", True):
                     item.setText("Pending approval")
                 elif entry.get("enabled"):
@@ -6370,7 +6434,7 @@ class HarnessMainWindow(QMainWindow):
             st = self._sched_state.get(sid) or {}
             last_item = self.sched_table.item(row, 3)
             if last_item is not None:
-                last_status = str(st.get("status") or "—").replace("project_complete", "Project complete")
+                last_status = self._sched_status_text(st)
                 last_ts = str(st.get("last_finished_at") or st.get("last_started_at") or "")
                 last_item.setText(f"{last_status} ({last_ts[:16].replace('T', ' ')})" if last_ts else last_status)
 

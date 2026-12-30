@@ -758,20 +758,57 @@ def _legacy_reports(schedule: dict) -> list[dict]:
     return records[-HISTORY_LIMIT:]
 
 
-def _history_records(schedule: dict) -> list[dict]:
+def _history_data(schedule: dict) -> dict:
     path = _history_path(schedule["id"])
     if path.is_symlink():
         raise ValueError("Refusing a symlinked work history.")
     if not path.exists():
-        return _legacy_reports(schedule)
+        return {"created_at": schedule["created_at"], "records": _legacy_reports(schedule)}
     if not path.is_file() or path.stat().st_nlink != 1:
         raise ValueError("Invalid work history file.")
     data = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(data, dict) or not isinstance(data.get("records"), list):
         raise ValueError("Invalid schedule work history.")
     if data.get("created_at") != schedule["created_at"]:
+        return {"created_at": schedule["created_at"], "records": []}
+    data["records"] = [r for r in data["records"] if isinstance(r, dict)]
+    return data
+
+
+def project_tracker(schedule: dict) -> list[dict]:
+    """Agent updates, oldest first, scoped to this project and schedule lifetime."""
+    if not _history_path(schedule["id"]).exists():
         return []
-    return [r for r in data["records"] if isinstance(r, dict)]
+    data = _history_data(schedule)
+    updates = data.get("progress", [])
+    if not isinstance(updates, list):
+        raise ValueError("Invalid tracker data.")
+    return [u for u in updates if isinstance(u, dict) and u.get("project") == schedule["project"]
+            and isinstance(u.get("percent"), int) and 0 <= u["percent"] <= 100
+            and isinstance(u.get("note"), str) and isinstance(u.get("time"), str)]
+
+
+def record_progress(schedule: dict, percent: int, note: str, *, session: str) -> None:
+    sid = schedule["id"]
+    note = redact_output(" ".join(note.split()))[:600]
+    if not note or _has_control_chars(note) or not 0 <= percent <= 100:
+        raise ValueError("Provide a project percentage from 0 to 100 and a short task update.")
+    with _file_lock(SCHEDULES_FILE):
+        with _file_lock(SCHEDULE_STATE_FILE):
+            current = get_schedule(sid)
+            state = load_schedule_state().get(sid, {})
+            if (not session or state.get("tracker_session") != session or state.get("status") != "running"
+                    or not current or current["created_at"] != schedule["created_at"]
+                    or current["project"] != schedule["project"] or not is_schedule_running(sid)):
+                raise ValueError("No matching active scheduled session.")
+            data = _history_data(schedule)
+            updates = data.setdefault("progress", [])
+            if not isinstance(updates, list):
+                raise ValueError("Invalid tracker data.")
+            updates.append({"project": schedule["project"], "time": _utc_now_iso(),
+                            "cycle": state.get("cycle"), "percent": percent, "note": note})
+            data["progress"] = updates[-200:]
+            _atomic_write(_history_path(sid), json.dumps(data, ensure_ascii=False) + "\n")
 
 
 def record_schedule_work(schedule: dict, cycle: int, agents: tuple, code: int, report: str) -> None:
@@ -783,15 +820,14 @@ def record_schedule_work(schedule: dict, cycle: int, agents: tuple, code: int, r
         current = get_schedule(schedule["id"])
         if not current or current["created_at"] != schedule["created_at"]:
             return
-        records = _history_records(schedule)
-        records.append(record)
-        payload = {"created_at": schedule["created_at"], "records": records[-HISTORY_LIMIT:]}
+        payload = _history_data(schedule)
+        payload["records"] = (payload["records"] + [record])[-HISTORY_LIMIT:]
         _atomic_write(_history_path(schedule["id"]), json.dumps(payload, ensure_ascii=False) + "\n")
 
 
 def schedule_history(schedule: dict, *, for_agent: bool = False) -> str:
     """Newest first. Keep failed attempts from burying the last useful handoff."""
-    records = [r for r in reversed(_history_records(schedule)) if r.get("project") == schedule["project"]]
+    records = [r for r in reversed(_history_data(schedule)["records"]) if r.get("project") == schedule["project"]]
     if for_agent:
         records = [r for i, r in enumerate(records) if i == 0 or str(r.get("status")).startswith("completed")][:6]
     sections = []
@@ -1425,8 +1461,10 @@ def record_run_start(schedule_id: str, pid: int, log_path: Optional[Path], *,
         "pid": int(pid),
         "last_log": str(log_path) if log_path is not None else "",
     }
-    if cycle is not None:
-        payload["cycle"] = int(cycle)
+    payload["cycle"] = cycle
+    payload["tracker_session"] = ""
+    if cycle is None:
+        payload["finish_requested"] = False
     _update_schedule_state(schedule_id, payload)
 
 
@@ -1473,6 +1511,8 @@ def record_run_finish(
             "last_duration_s": round(float(duration_s), 2),
             "last_log": str(log_path) if log_path is not None else "",
             "last_summary": clean_summary,
+            "finish_requested": False,
+            "tracker_session": "",
             "chat_session": chat_session,
             "chat_revision": chat_revision,
             "chat_in_terminal": chat_in_terminal,
@@ -1551,6 +1591,29 @@ def is_schedule_running(schedule_id: str) -> bool:
         return False
     pid = st.get("pid")
     return isinstance(pid, int) and _pid_matches_schedule_runner(pid, schedule_id)
+
+
+def request_cycle_finish(schedule_id: str) -> None:
+    """Leave the active turn alone. The runner checks this flag before starting another."""
+    with _file_lock(SCHEDULE_STATE_FILE):
+        state = load_schedule_state().get(schedule_id, {})
+        if not state.get("cycle") or not is_schedule_running(schedule_id):
+            raise ValueError("No active Infinite Mode cycle.")
+        _update_schedule_state(schedule_id, {"finish_requested": True})
+
+
+def finish_requested(schedule_id: str) -> bool:
+    state = load_schedule_state().get(schedule_id, {})
+    return state.get("pid") == os.getpid() and bool(state.get("finish_requested"))
+
+
+def advance_cycle(schedule_id: str, cycle: int) -> bool:
+    """Serialize a new cycle boundary with the owner's finish request."""
+    with _file_lock(SCHEDULE_STATE_FILE):
+        if finish_requested(schedule_id):
+            return False
+        _update_schedule_state(schedule_id, {"cycle": cycle})
+        return True
 
 
 def stop_scheduled_task(schedule_id: str, *, wait_seconds: float = 3.0) -> tuple[bool, str]:
@@ -2532,7 +2595,7 @@ def _print_sync_result(res: dict) -> None:
 
 def _public_run_state(state: dict) -> dict:
     # Old summaries may predate the current redaction rules.
-    public = {k: v for k, v in state.items() if k not in ("launch_token", "chat_session")}
+    public = {k: v for k, v in state.items() if k not in ("launch_token", "chat_session", "tracker_session")}
     if public.get("last_summary"):
         public["last_summary"] = redact_output(str(public["last_summary"]))
     return public
@@ -2586,6 +2649,11 @@ def run_schedule_cli(
     )
     sub = parser.add_subparsers(dest="action")
 
+    if agent_mode:
+        progress = sub.add_parser("progress", help="Record progress on the active scheduled project")
+        progress.add_argument("percent", type=int)
+        progress.add_argument("note")
+
     p_list = sub.add_parser("list", help="List scheduled tasks")
     p_list.add_argument("--json", action="store_true", help="Output JSON")
 
@@ -2621,6 +2689,7 @@ def run_schedule_cli(
     if allow_run and not agent_mode:
         p_chat = sub.add_parser("chat", help="Resume the completed project's final session as normal chat")
         p_chat.add_argument("id", help="Schedule id")
+        p_chat.add_argument("--report", action="store_true", help="Start chat with a project status report")
         p_history = sub.add_parser("history", help="Show the schedule's saved work history")
         p_history.add_argument("id", help="Schedule id")
         p_app = sub.add_parser("approve", help="Approve and enable a pending agent-created schedule")
@@ -2672,6 +2741,13 @@ def run_schedule_cli(
                 raise ValueError(f"'{action}' is owner-only. Agent proposals remain pending owner approval.")
             if allowed_stacks is None:
                 allowed_stacks = {"team", "dual"}
+        if action == "progress" and agent_mode:
+            schedule = get_schedule(os.environ.get("HARNESS_SCHEDULE_RUN_ID", ""))
+            if not schedule or Path(schedule["project"]).resolve() != scope:
+                raise ValueError("Progress updates require the active scheduled project directory.")
+            record_progress(schedule, args.percent, args.note, session=os.environ.get("HARNESS_TRACKER_SESSION", ""))
+            print("Project tracker updated.")
+            return 0
         if action == "list":
             master_on, schedules = _read_store_unlocked()
             state = load_schedule_state()
@@ -2981,7 +3057,7 @@ def run_schedule_cli(
             return 0 if ok else 1
 
         if action == "chat" and allow_run and not agent_mode and run_handler is not None:
-            return int(run_handler(args.id, chat=True))
+            return int(run_handler(args.id, chat=True, report=args.report))
 
         if action == "run" and allow_run:
             if run_handler is None:
