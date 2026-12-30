@@ -9266,7 +9266,8 @@ def _main(argv: list[str]) -> int:
     if cmd == "":
         cfg = load_env_vars()
         plain = not (cli_target_dir or cli_stack or cli_exec or cli_local_model or cli_api_profile or cli_api_model)
-        if plain and not force_cli and get_interface(cfg) == "frontend":
+        needs_setup = hs.find_opencode() is None
+        if plain and not force_cli and not needs_setup and get_interface(cfg) == "frontend":
             if run_frontend():
                 return 0
             skip_splash = True
@@ -9296,6 +9297,10 @@ def _main(argv: list[str]) -> int:
             ensure_hardware_profile(get_models_dir(cfg), force=False)
         if not ensure_ready_for_launch(allow_interactive=True, require_local_model=False):
             return 1
+        if needs_setup and plain and not force_cli:
+            cfg = load_env_vars()
+            if get_interface(cfg) == "frontend" and run_frontend():
+                return 0
         if cli_target_dir:
             target_dir = resolve_target_dir(cli_target_dir)
             if target_dir is None:
