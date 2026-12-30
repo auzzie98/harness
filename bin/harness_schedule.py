@@ -709,6 +709,105 @@ def read_schedule_log(schedule_id: str, lines: int = 120) -> tuple[Optional[Path
     return path, "\n".join(redact_output(text).splitlines()[-max(1, lines):])
 
 
+# Work history is separate from the rotating execution logs and the live runner state.
+HISTORY_LIMIT = 100
+REPORT_CHARS = 3000
+
+
+def _history_path(sid: str) -> Path:
+    if not VALID_ID_RE.fullmatch(sid):
+        raise ValueError("Invalid schedule ID.")
+    if SCHEDULE_LOGS_DIR.is_symlink():
+        raise ValueError("Refusing a symlinked schedule history directory.")
+    return SCHEDULE_LOGS_DIR / f"{sid}.history.json"
+
+
+def _report_text(text: str) -> str:
+    text = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", text)
+    text = re.sub(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]", "", text)
+    # Text-mode runs can include tool output before the final answer.
+    report = text.rpartition("\n## Work report\n")[-1]
+    return redact_output(report).strip()[-REPORT_CHARS:]
+
+
+def _legacy_reports(schedule: dict) -> list[dict]:
+    """Recover completed cycles from pre-tracker logs, never the unfinished tail."""
+    records = []
+    for _, path, _, sid in sorted(_schedule_logs()):
+        if sid != schedule["id"]:
+            continue
+        try:
+            with path.open("rb") as fh:
+                text = fh.read(MAX_LOG_BYTES).decode("utf-8", errors="replace")
+        except OSError:
+            continue
+        header, _, body = text.replace("\r\n", "\n").partition("=============================\n")
+        fields = dict(line.split(":", 1) for line in header.splitlines() if ":" in line)
+        started = fields.get("Started", "").strip()
+        if ("History" in fields or fields.get("ID", "").strip() != sid
+                or fields.get("Project", "").strip() != schedule["project"]
+                or started < schedule["created_at"]):
+            continue
+        chunks = re.split(r"^=== Infinite Mode \[Experimental\]: Starting Cycle #(\d{1,12}) ===\s*$", body, flags=re.M)
+        for cycle, chunk in zip(chunks[1::2], chunks[2::2]):
+            report, finished, _ = chunk.partition(f"=== Infinite Mode: Cycle #{cycle} finished (exit 0).")
+            if finished and report.strip():
+                records.append({"project": schedule["project"], "time": started, "cycle": int(cycle),
+                                "stack": fields.get("Stack", "").strip(), "status": "completed (imported)",
+                                "report": _report_text(report)})
+    return records[-HISTORY_LIMIT:]
+
+
+def _history_records(schedule: dict) -> list[dict]:
+    path = _history_path(schedule["id"])
+    if path.is_symlink():
+        raise ValueError("Refusing a symlinked work history.")
+    if not path.exists():
+        return _legacy_reports(schedule)
+    if not path.is_file() or path.stat().st_nlink != 1:
+        raise ValueError("Invalid work history file.")
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or not isinstance(data.get("records"), list):
+        raise ValueError("Invalid schedule work history.")
+    if data.get("created_at") != schedule["created_at"]:
+        return []
+    return [r for r in data["records"] if isinstance(r, dict)]
+
+
+def record_schedule_work(schedule: dict, cycle: int, agents: tuple, code: int, report: str) -> None:
+    status = {0: "completed", 130: "cancelled", 124: "timed out"}.get(code, "failed")
+    record = {"project": schedule["project"], "time": _utc_now_iso(), "cycle": cycle,
+              "stack": schedule["stack"], "agents": list(agents), "status": status,
+              "report": _report_text(report)}
+    with _file_lock(SCHEDULES_FILE):
+        current = get_schedule(schedule["id"])
+        if not current or current["created_at"] != schedule["created_at"]:
+            return
+        records = _history_records(schedule)
+        records.append(record)
+        payload = {"created_at": schedule["created_at"], "records": records[-HISTORY_LIMIT:]}
+        _atomic_write(_history_path(schedule["id"]), json.dumps(payload, ensure_ascii=False) + "\n")
+
+
+def schedule_history(schedule: dict, *, for_agent: bool = False) -> str:
+    """Newest first. Keep failed attempts from burying the last useful handoff."""
+    records = [r for r in reversed(_history_records(schedule)) if r.get("project") == schedule["project"]]
+    if for_agent:
+        records = [r for i, r in enumerate(records) if i == 0 or str(r.get("status")).startswith("completed")][:6]
+    sections = []
+    for item in records:
+        cycle = f" · Cycle #{item['cycle']}" if item.get("cycle") else ""
+        title = f"{item.get('time')} · {item.get('status')} · {item.get('stack')}{cycle}"
+        if isinstance(item.get("agents"), list):
+            title += "\nRoster: " + ", ".join(map(str, item["agents"]))
+        report = str(item.get("report", "")) or "(No final report.)"
+        if for_agent and not str(item.get("status")).startswith("completed"):
+            report = "Incomplete attempt. Check the workspace for partial changes."
+        sections.append(title + "\n" + report)
+    text = redact_output("\n\n".join(sections))
+    return text[:6000] if for_agent else text
+
+
 # ---------------------------------------------------------------------------
 # Validation, cron parsing & human descriptions
 # ---------------------------------------------------------------------------
@@ -1259,6 +1358,8 @@ def delete_schedule(schedule_id: str, *, revision: Optional[int] = None) -> bool
                     _check_revision(item, revision)
                 existing.remove(item)
                 _write_store_unlocked(master_on, existing)
+                if not SCHEDULE_LOGS_DIR.is_symlink():
+                    _history_path(schedule_id).unlink(missing_ok=True)
                 return True
         return False
 
@@ -2496,6 +2597,8 @@ def run_schedule_cli(
     sub.add_parser("resume", help="Re-enable OS timers for saved enabled schedules")
 
     if allow_run and not agent_mode:
+        p_history = sub.add_parser("history", help="Show the schedule's saved work history")
+        p_history.add_argument("id", help="Schedule id")
         p_app = sub.add_parser("approve", help="Approve and enable a pending agent-created schedule")
         p_app.add_argument("id", help="Schedule id")
         p_app.add_argument("-y", "--yes", action="store_true", help="Skip confirmation prompt")
@@ -2815,6 +2918,13 @@ def run_schedule_cli(
             print(f"Deleted schedule '{args.id}'.")
             if not agent_mode:
                 _print_sync_result(sync_os_scheduler(harness_cli_path=sync_cli_path))
+            return 0
+
+        if action == "history":
+            schedule = get_schedule(args.id)
+            if not schedule:
+                raise ValueError(f"Schedule '{args.id}' not found.")
+            print(schedule_history(schedule) or "No work history yet.")
             return 0
 
         if action == "logs":

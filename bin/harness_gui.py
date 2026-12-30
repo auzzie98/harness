@@ -5159,6 +5159,9 @@ class HarnessMainWindow(QMainWindow):
         self.btn_sched_reload_log = QPushButton("Reload Log")
         self.btn_sched_reload_log.clicked.connect(self._sched_reload_log)
         log_hdr.addWidget(self.sched_last_run_label, 1)
+        self.btn_sched_history = QPushButton("Work History")
+        self.btn_sched_history.clicked.connect(self._sched_show_history)
+        log_hdr.addWidget(self.btn_sched_history)
         log_hdr.addWidget(self.btn_sched_reload_log)
         log_layout.addLayout(log_hdr)
 
@@ -5476,6 +5479,7 @@ class HarnessMainWindow(QMainWindow):
         self.btn_sched_stop.setEnabled(sel_active)
         self.btn_sched_delete.setEnabled(has_existing and not sel_active)
         self.btn_sched_reload_log.setEnabled(has_existing)
+        self.btn_sched_history.setEnabled(has_existing)
 
     def _sched_refresh_option_combos(self) -> None:
         prev_guard = self._sched_guarding
@@ -6117,6 +6121,33 @@ class HarnessMainWindow(QMainWindow):
             QMessageBox.warning(self, "Deleted with OS Sync Warnings", "\n".join(warnings))
         else:
             self.status.showMessage(f"Deleted schedule '{sid}'.", 4000)
+
+    def _sched_show_history(self) -> None:
+        try:
+            schedule = hsched.get_schedule(self._sched_editing_id)
+            if not schedule:
+                raise ValueError("Save a schedule first.")
+            history = hsched.schedule_history(schedule)
+        except (OSError, ValueError, RuntimeError) as exc:
+            QMessageBox.warning(self, "Work History", str(exc))
+            return
+        dialog = QDialog(self)
+        dialog.setWindowTitle(f"Work History — {schedule['name']}")
+        dialog.resize(760, 540)
+        layout = QVBoxLayout(dialog)
+        note = QLabel("Newest first. Future runs use recent reports from this schedule and project, "
+                      "including after Stop Run or a restart.")
+        note.setWordWrap(True)
+        layout.addWidget(note)
+        reports = QPlainTextEdit()
+        reports.setReadOnly(True)
+        reports.setPlainText(history or "No work history yet. Reports appear after each session ends.")
+        layout.addWidget(reports)
+        close = QDialogButtonBox(QDialogButtonBox.Close)
+        close.rejected.connect(dialog.reject)
+        layout.addWidget(close)
+        dialog.exec()
+        dialog.deleteLater()
 
     def _sched_reload_log(self) -> None:
         sid = self._sched_editing_id
