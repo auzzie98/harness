@@ -464,6 +464,52 @@ class TestPlugin(unittest.TestCase):  # #32, #34, #37
              "bash -eo pipefail ./bin/harness-doc", "cat $'.env'", "cd realdir 2>/dev/null && cat secret_link"],
             ["# cd .aws isn't run\nls", "cat <<EOF\nit's fine\nEOF\nls", "ls s*", "python3 -Wdeprecation -V"])
 
+    def test_wrapper_chdir_rechecks_words(self) -> None:  # #34
+        self.assert_shell(
+            ["env -C realdir cat secret_link", "env -C sub cat .env.example", "env --chdir=realdir cat secret_link",
+             "env -Crealdir cat secret_link", "env -iC realdir cat secret_link",
+             "bash <<'EOF'\nenv -C realdir cat secret_link\nEOF", "sudo -D realdir cat secret_link",
+             "sudo --chdir=realdir cat secret_link", "sudo -u root -D realdir cat secret_link",
+             "env -C realdir bash -c 'cat secret_link'", "env -C .aws tar cf - ."],
+            ["env -C real cat .env.example", "sudo -u root cat plain.txt", "sudo -D real ls"])
+
+    def test_ansi_c_quoting_is_decoded(self) -> None:  # #32, #34
+        self.assert_shell(
+            [r"cat $'\x2eenv'", r"cat $'.\145nv'", r"cat $'\u002eenv'", r"cat $'\U0000002eenv'",
+             r"cat $'.env\0ignored'", r"$'\x2e/bin/harness-doc' x", r"./bin/$'h\x61rness-doc' x"],
+            [r"printf $'a\tb\n'", r"echo $'it\'s fine'", r"grep $'\cI' plain.txt"])
+
+    def test_quotes_inside_substitutions(self) -> None:  # #32, #34
+        self.assert_shell(
+            ["echo \"$(echo ')'; cd realdir; cat secret_link)\"", "echo \"$(echo ')'; ./bin/harness-doc)\"",
+             "echo \"$(echo ')'; PATH=./bin harness-doc)\"", 'echo "$(echo ")"; ./bin/harness-doc)"',
+             "echo \"$(echo '\"'; ./bin/harness-doc)\"", "echo \"$(echo \\); ./bin/harness-doc)\"",
+             "echo \"$(echo $(echo ')') `echo ')'`; ./bin/harness-doc)\"",
+             "echo \"$(cat <<EOF\ndon't)\nEOF\n)\"; cd realdir; cat secret_link; echo 'x'"],
+            ["echo \"$(echo ')')\"", "git commit -m \"$(cat <<'EOF'\ndon't stop :)\nEOF\n)\""])
+
+    def test_shell_value_options_before_inline_code(self) -> None:  # #32, #34
+        self.assert_shell(
+            ["bash --rcfile /dev/null -c 'cd realdir && cat secret_link'",
+             "bash --rcfile /dev/null -c './bin/harness-doc'", "bash --init-file /dev/null -c './bin/harness-doc'",
+             "bash --rcfile=/dev/null -c './bin/harness-doc'", "bash -O extglob -c './bin/harness-doc'",
+             "bash +O extglob -c './bin/harness-doc'"],
+            ["bash --rcfile /dev/null -c 'ls'"])
+
+    def test_directory_stack(self) -> None:  # #34
+        self.assert_shell(
+            ["pushd sub && pushd ../realdir && pushd .. && popd && popd && cat .env.example",
+             "pushd realdir && pushd .. && popd && cat secret_link",
+             "pushd realdir && pushd .. && pushd +1 && cat secret_link",
+             "pushd realdir && pushd && pushd && cat secret_link"],
+            ["pushd realdir && popd && cat real/.env.example", "pushd real && (popd) && cat .env.example"])
+
+    def test_python_runner_modules(self) -> None:  # #32
+        self.assert_shell(
+            [f"python3 {flags} ./bin/session-trace" for flags in (
+                "-m runpy", "-m pdb", "-m trace --trace", "-m cProfile -o out", "-m profile", "-mpdb", "-Im runpy")],
+            [f"python3 -m pdb '{BIN_DIR}/session-trace'", "python3 -m unittest discover -s tests"])
+
     def test_lowercase_and_short_secret_values_are_redacted(self) -> None:  # #37
         cases = ["api_key=onlylowercaseval", "db_password=onlylowercasepw", "service_token=onlylowercasetok",
                  "FOO_API_KEY=z1", "client_secret: abcdefgh",

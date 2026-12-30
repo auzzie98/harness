@@ -244,8 +244,96 @@ const ENV_DUMP = /(?:^|[;&|(\n`])\s*(?:printenv\b|(?:env(?:\s+-0|\s+--null)?|set
 
 type Word = { value: string; raw: string; brace: boolean; dynamic: boolean }
 type Token = Word | { op: string }
-type ShellState = { cwd: string; prev: string; uncertain: boolean; extra: string[] }
+// stack and extra are replaced, never mutated, so shallow copies isolate subshells.
+type ShellState = { cwd: string; prev: string; uncertain: boolean; extra: string[]; stack: string[] }
 type ShellRun = { base: string; pathChanged: boolean; usesTool: boolean }
+
+const ANSI_ESCAPES: Record<string, string> = {
+  a: "\x07", b: "\b", e: "\x1b", E: "\x1b", f: "\f", n: "\n", r: "\r", t: "\t", v: "\v", "\\": "\\", "'": "'", '"': '"', "?": "?",
+}
+
+// Body of $'...' starting at "from"; end is the closing quote, or -1 when unmatched.
+function decodeAnsi(src: string, from: number): { text: string; end: number } {
+  const escape = /\\(?:x([0-9A-Fa-f]{1,2})|u([0-9A-Fa-f]{1,4})|U([0-9A-Fa-f]{1,8})|([0-7]{1,3})|c([\s\S])|([\s\S]))/y
+  let text = ""
+  for (let i = from; i < src.length; i++) {
+    if (src[i] === "'") return { text: text.split("\0")[0], end: i }
+    escape.lastIndex = i
+    const m = src[i] === "\\" ? escape.exec(src) : null
+    if (!m) {
+      text += src[i]
+      continue
+    }
+    const [all, x, u, U, octal, control, other] = m
+    const hex = x ?? u ?? U
+    if (hex) text += String.fromCodePoint(Math.min(parseInt(hex, 16), 0x10ffff))
+    else if (octal) text += String.fromCharCode(parseInt(octal, 8) & 0xff)
+    else if (control) text += String.fromCharCode(control === "?" ? 127 : control.toUpperCase().charCodeAt(0) & 31)
+    else text += ANSI_ESCAPES[other] ?? all
+    i += all.length - 1
+  }
+  return { text, end: -1 }
+}
+
+// Index of the closing backtick, or the source length.
+function closeTick(src: string, from: number): number {
+  let i = from
+  while (i < src.length && src[i] !== "`") i += src[i] === "\\" ? 2 : 1
+  return Math.min(i, src.length)
+}
+
+// Index of the double quote closing a string opened before "from", or the source length.
+function closeDouble(src: string, from: number): number {
+  for (let i = from; i < src.length; i++) {
+    if (src[i] === "\\") i++
+    else if (src[i] === '"') return i
+    else if (src[i] === "`") i = closeTick(src, i + 1)
+    else if (src[i] === "$" && src[i + 1] === "(") i = closeParen(src, i + 2)
+  }
+  return src.length
+}
+
+// Index of the ")" closing a "$(" opened before "from"; quoted, commented and heredoc parens do not count.
+function closeParen(src: string, from: number): number {
+  let depth = 1
+  const heredocs: string[] = []
+  for (let i = from; i < src.length; i++) {
+    const c = src[i]
+    if (c === "\\") i++
+    else if (c === "$" && src[i + 1] === "'") {
+      const { end } = decodeAnsi(src, i + 2)
+      if (end >= 0) i = end
+    } else if (c === "'") {
+      const end = src.indexOf("'", i + 1)
+      if (end >= 0) i = end
+    } else if (c === '"') {
+      const end = closeDouble(src, i + 1)
+      if (end < src.length) i = end
+    } else if (c === "`") i = closeTick(src, i + 1)
+    else if (c === "#" && /[\s;&|(]/.test(src[i - 1] ?? "")) {
+      while (i + 1 < src.length && src[i + 1] !== "\n") i++
+    } else if (c === "<" && src[i + 1] === "<" && src[i + 2] === "<") i += 2
+    else if (c === "<" && src[i + 1] === "<") {
+      const word = /-?[ \t]*\\?(["']?)([A-Za-z_][\w.-]*)\1/y
+      word.lastIndex = i + 2
+      const m = word.exec(src)
+      if (m) heredocs.push(m[2])
+      i = m ? word.lastIndex - 1 : i + 1
+    } else if (c === "\n") {
+      while (heredocs.length) {
+        const delimiter = heredocs.shift()
+        while (i + 1 < src.length) {
+          const end = src.indexOf("\n", i + 1)
+          const line = src.slice(i + 1, end < 0 ? src.length : end)
+          i = end < 0 ? src.length : end
+          if (line.trim() === delimiter) break
+        }
+      }
+    } else if (c === "(") depth++
+    else if (c === ")" && --depth === 0) return i
+  }
+  return src.length
+}
 
 // Just enough shell lexing: quotes, backslashes, operators and substitutions.
 function lexShell(src: string): { tokens: Token[]; substitutions: string[] } {
@@ -269,20 +357,13 @@ function lexShell(src: string): { tokens: Token[]; substitutions: string[] } {
     if (word) tokens.push(word)
     word = null
   }
-  // Command substitution inside double quotes still runs.
-  const substitution = (at: number) => {
-    if (src[at] === "`") {
-      const end = src.indexOf("`", at + 1)
-      substitutions.push(src.slice(at + 1, end < 0 ? src.length : end))
-    } else if (src[at] === "$" && src[at + 1] === "(") {
-      let depth = 1
-      let end = at + 2
-      for (; end < src.length; end++) {
-        if (src[end] === "(") depth++
-        else if (src[end] === ")" && --depth === 0) break
-      }
-      substitutions.push(src.slice(at + 2, end))
-    }
+  // Command substitution inside double quotes still runs; returns where it closes.
+  const substitution = (at: number): number => {
+    const tick = src[at] === "`"
+    const end = tick ? closeTick(src, at + 1) : closeParen(src, at + 2)
+    const body = src.slice(at + (tick ? 1 : 2), end)
+    substitutions.push(tick ? body.replace(/\\([`\\$])/g, "$1") : body)
+    return end
   }
   for (let i = 0; i < src.length; i++) {
     const c = src[i]
@@ -292,7 +373,12 @@ function lexShell(src: string): { tokens: Token[]; substitutions: string[] } {
     } else if (c === "#" && !word) {
       while (i + 1 < src.length && src[i + 1] !== "\n") i++
     } else if (c === "$" && src[i + 1] === "'") {
-      continue
+      const { text, end } = decodeAnsi(src, i + 2)
+      if (end < 0) add(c)
+      else {
+        add(text)
+        i = end
+      }
     } else if (c === "'") {
       const end = src.indexOf("'", i + 1)
       // An unmatched quote must not swallow the commands after it.
@@ -309,9 +395,13 @@ function lexShell(src: string): { tokens: Token[]; substitutions: string[] } {
           if (next !== "\n") add(next, "\\" + next)
           continue
         }
-        if (src[i] === "$" || src[i] === "`") {
-          current().dynamic = true
-          substitution(i)
+        if (src[i] === "$" || src[i] === "`") current().dynamic = true
+        if (src[i] === "`" || (src[i] === "$" && src[i + 1] === "(")) {
+          // Consume it whole so quotes inside cannot end this string.
+          const end = substitution(i)
+          add(src.slice(i, end + 1))
+          i = end
+          continue
         }
         add(src[i])
       }
@@ -365,7 +455,8 @@ const WRAPPERS: Record<string, string[]> = {
   timeout: ["-k", "-s", "--kill-after", "--signal"],
   nice: ["-n", "--adjustment"],
   stdbuf: ["-i", "-o", "-e", "--input", "--output", "--error"],
-  sudo: ["-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-U"],
+  sudo: ["-u", "-g", "-C", "-D", "-h", "-p", "-r", "-R", "-t", "-T", "-U", "--user", "--group", "--close-from",
+    "--chdir", "--host", "--prompt", "--role", "--chroot", "--type", "--command-timeout", "--other-user"],
   xargs: ["-n", "-I", "-P", "-d", "-L", "-s", "-E", "-a"],
   time: ["-o", "-f"],
   setsid: [], nohup: [], command: [], builtin: [], source: [], ".": [],
@@ -389,8 +480,14 @@ function checkProgram(program: string, state: ShellState, run: ShellRun): void {
   }
 }
 
+// Harness tool paths mentioned inside interpreter code.
+function checkCode(code: string, state: ShellState, run: ShellRun): void {
+  const refs = code.replace(/\\/g, "").match(/[^\s'"`(),\[\]{}=;]*(?:harness-doc|session-trace)(?:\.(?:cmd|bat|exe))?(?![\w.-])/g)
+  for (const ref of refs ?? []) checkProgram(ref, state, run)
+}
+
 // Peel assignments, wrappers and interpreters until the program that actually runs.
-function checkInvocation(words: Word[], state: ShellState, run: ShellRun, depth: number): void {
+function checkInvocation(words: Word[], redirects: Word[], state: ShellState, run: ShellRun, depth: number): void {
   let here = state
   let i = 0
   const value = () => words[i]?.value ?? ""
@@ -415,12 +512,21 @@ function checkInvocation(words: Word[], state: ShellState, run: ShellRun, depth:
     if (/^(?:py|python[\d.]*)$/.test(name)) {
       for (i++; i < words.length && value().startsWith("-"); i++) {
         if (value() === "-W" || value() === "-X") i++
-        else if (value() === "-m") return
-        else if (/^-[bBdEhiIOPqRsSuvx]*c/.test(value())) {
+        else if (/^-[bBdEhiIOPqRsSuvx]*m/.test(value())) {
+          const attached = value().slice(value().indexOf("m") + 1)
+          const module = attached || (words[++i]?.value ?? "")
+          // These modules run the script or code that follows them.
+          if (/^(?:runpy|pdb|trace|cProfile|profile|timeit)$/.test(module)) {
+            for (const { value: word } of words.slice(i + 1)) {
+              // A script path may contain spaces; anything else may be inline code.
+              if (HARNESS_TOOLS.includes(programName(word))) checkProgram(word, here, run)
+              else checkCode(word, here, run)
+            }
+          }
+          return
+        } else if (/^-[bBdEhiIOPqRsSuvx]*c/.test(value())) {
           const attached = value().slice(value().indexOf("c") + 1)
-          const code = (attached || (words[i + 1]?.value ?? "")).replace(/\\/g, "")
-          const refs = code.match(/[^\s'"`(),\[\]{}=;]*(?:harness-doc|session-trace)(?:\.(?:cmd|bat|exe))?(?![\w.-])/g)
-          for (const ref of refs ?? []) checkProgram(ref, here, run)
+          checkCode(attached || (words[i + 1]?.value ?? ""), here, run)
           return
         }
       }
@@ -429,8 +535,16 @@ function checkInvocation(words: Word[], state: ShellState, run: ShellRun, depth:
     if (/^(?:sh|bash|zsh|dash|ksh)$/.test(name)) {
       let inline = false
       for (i++; i < words.length && /^[-+]./.test(value()); i++) {
+        if (value() === "--") {
+          i++
+          break
+        }
+        if (value().startsWith("--")) {
+          if (value() === "--rcfile" || value() === "--init-file") i++
+          continue
+        }
         if (/^-[A-Za-z]*c/.test(value())) inline = true
-        if (/^[-+][A-Za-z]*[oO]$/.test(value())) i++
+        if (/^[-+][A-Za-z]*[oO]/.test(value())) i++
       }
       if (inline) {
         if (i < words.length) analyzeShell(value(), { ...here }, run, depth + 1)
@@ -447,16 +561,29 @@ function checkInvocation(words: Word[], state: ShellState, run: ShellRun, depth:
         break
       }
       if (!flag.startsWith("-")) break
-      const [key, ...rest] = flag.split("=")
-      const takesNext = WRAPPERS[name].includes(flag)
-      const argument = takesNext ? (words[i + 1]?.value ?? "") : rest.join("=") || flag.slice(2)
-      if (name === "env" && (key === "--chdir" || flag.startsWith("-C"))) {
-        here = { ...here, cwd: expandPath(argument, here.cwd) }
+      let [key, ...rest] = flag.split("=")
+      let argument = rest.join("=")
+      let takesNext = WRAPPERS[name].includes(flag)
+      if (!flag.startsWith("--")) {
+        // Short flags may be bundled ("-iC dir") or carry their value ("-Cdir").
+        const at = [...flag].findIndex((c, k) => k > 0 && WRAPPERS[name].includes(`-${c}`))
+        key = at > 0 ? `-${flag[at]}` : flag
+        argument = at > 0 ? flag.slice(at + 1) : ""
+        takesNext = at === flag.length - 1
       }
-      if (name === "env" && (key === "--split-string" || flag.startsWith("-S"))) {
+      if (takesNext) argument = words[++i]?.value ?? ""
+      if ((name === "env" && (key === "--chdir" || key === "-C")) || (name === "sudo" && (key === "--chdir" || key === "-D"))) {
+        here = { ...here, cwd: realish(expandPath(argument, here.cwd)) }
+        // The command now resolves its paths from there, so check them again.
+        const rest = [...words.slice(i + 1), ...redirects]
+        const reader = rest.map((w) => programName(w.value)).find((n) => READERS.has(n)) ?? ""
+        if (here.cwd.split(/[\/\\]/).includes(".aws") || rest.some((w) => isSecretWord(w, [here.cwd], reader))) {
+          throw new Error(DENIED)
+        }
+      }
+      if (name === "env" && (key === "--split-string" || key === "-S")) {
         analyzeShell(argument, { ...here }, run, depth + 1)
       }
-      if (takesNext) i++
     }
     if (name === "timeout") i++
   }
@@ -484,6 +611,36 @@ function changeDirectory(args: Word[], state: ShellState): void {
   state.prev = state.cwd
   state.cwd = next
   if (!target || /^[\/~]/.test(target.value)) state.uncertain = false
+}
+
+// "pushd"/"popd" with the directory stack, including +n/-n rotation and removal.
+function changeStack(program: string, args: Word[], state: ShellState): void {
+  const rotation = args.find((w) => /^[+-]\d+$/.test(w.value))?.value
+  const dirs = [state.cwd, ...[...state.stack].reverse()]
+  const n = Number(rotation?.slice(1) ?? 0)
+  const at = rotation?.startsWith("-") ? dirs.length - 1 - n : n
+  const jump = (next: string[]) => {
+    state.prev = state.cwd
+    state.cwd = next[0]
+    state.stack = next.slice(1).reverse()
+  }
+  if (program === "popd") {
+    if (dirs.length < 2 || at < 0 || at >= dirs.length) state.uncertain = true
+    else jump(dirs.filter((_, k) => k !== at))
+    return
+  }
+  const target = args.find((w) => w.value === "-" || !w.value.startsWith("-"))
+  if (rotation || !target) {
+    if (dirs.length < 2 || at < 0 || at >= dirs.length) state.uncertain = true
+    else jump(rotation ? [...dirs.slice(at), ...dirs.slice(0, at)] : [dirs[1], dirs[0], ...dirs.slice(2)])
+    return
+  }
+  const before = state.cwd
+  changeDirectory(args, state)
+  // An unresolvable dynamic target probably still succeeds at run time.
+  if (state.cwd !== before || target.dynamic || /[*?\[]/.test(target.value) || expandPath(target.value, before) === before) {
+    state.stack = [...state.stack, before]
+  }
 }
 
 function isSecretWord(word: Word, cwds: string[], program: string): boolean {
@@ -533,14 +690,14 @@ function analyzeShell(command: string, state: ShellState, run: ShellRun, depth: 
     for (const word of [...words, ...redirects]) {
       if (isSecretWord(word, cwds, program)) throw new Error(DENIED)
     }
-    checkInvocation(words, state, run, depth)
+    checkInvocation(words, redirects, state, run, depth)
     words.forEach((w, k) => {
-      if (/^-(?:exec|execdir|ok|okdir)$/.test(w.value)) checkInvocation(words.slice(k + 1), state, run, depth)
+      if (/^-(?:exec|execdir|ok|okdir)$/.test(w.value)) checkInvocation(words.slice(k + 1), redirects, state, run, depth)
     })
     // A "cd" in a pipeline or background job does not move this shell.
     if (end !== "|" && end !== "&") {
-      if (program === "cd" || program === "pushd") changeDirectory(words.slice(start + 1), state)
-      else if (program === "popd") state.cwd = state.prev
+      if (program === "cd") changeDirectory(words.slice(start + 1), state)
+      else if (program === "pushd" || program === "popd") changeStack(program, words.slice(start + 1), state)
     }
     words = []
     redirects = []
@@ -584,7 +741,7 @@ function checkTokens(command: string, cwd: string): void {
 
 function checkShellCommand(command: string, cwd: string): void {
   const run: ShellRun = { base: cwd, pathChanged: false, usesTool: false }
-  analyzeShell(command, { cwd, prev: cwd, uncertain: false, extra: [] }, run, 0)
+  analyzeShell(command, { cwd, prev: cwd, uncertain: false, extra: [], stack: [] }, run, 0)
   checkTokens(command, cwd)
   if (run.pathChanged && run.usesTool) {
     throw new Error("Changing PATH while calling a Harness tool is denied by Harness security policy.")
