@@ -76,6 +76,129 @@ permissions:
     resource: "*service_account*.json"
     effect: deny
   - action: read
+    resource: "*.kube/config*"
+    effect: deny
+  - action: read
+    resource: "*.kube/*config*"
+    effect: deny
+  - action: read
+    resource: "*.config/gh/hosts.yml*"
+    effect: deny
+  - action: read
+    resource: "*.config/gh/hosts.yaml*"
+    effect: deny
+  - action: read
+    resource: "*gh/hosts.y*ml"
+    effect: deny
+  - action: read
+    resource: "*.git-credentials*"
+    effect: deny
+  - action: read
+    resource: "*.gnupg/*"
+    effect: deny
+  - action: read
+    resource: "*private-keys-v1.d/*"
+    effect: deny
+  - action: read
+    resource: "*terraform.tfstate*"
+    effect: deny
+  - action: read
+    resource: "*.tfstate"
+    effect: deny
+  - action: read
+    resource: "*.tfstate.*"
+    effect: deny
+  - action: read
+    resource: "*secrets.yaml"
+    effect: deny
+  - action: read
+    resource: "*secrets.yml"
+    effect: deny
+  - action: read
+    resource: "*secrets.json"
+    effect: deny
+  - action: read
+    resource: "*secrets.toml"
+    effect: deny
+  - action: read
+    resource: "*secrets.txt"
+    effect: deny
+  - action: read
+    resource: "*secret.yaml"
+    effect: deny
+  - action: read
+    resource: "*secret.yml"
+    effect: deny
+  - action: read
+    resource: "*secret.json"
+    effect: deny
+  - action: read
+    resource: "*secret.txt"
+    effect: deny
+  - action: read
+    resource: "*token.txt"
+    effect: deny
+  - action: read
+    resource: "*tokens.txt"
+    effect: deny
+  - action: read
+    resource: "*api_key.txt"
+    effect: deny
+  - action: read
+    resource: "*apikey.txt"
+    effect: deny
+  - action: read
+    resource: "*api-key.txt"
+    effect: deny
+  - action: read
+    resource: "*password.txt"
+    effect: deny
+  - action: read
+    resource: "*passwords.txt"
+    effect: deny
+  - action: read
+    resource: "*wallet.dat"
+    effect: deny
+  - action: read
+    resource: "*.wallet"
+    effect: deny
+  - action: read
+    resource: "*.keystore"
+    effect: deny
+  - action: read
+    resource: "*.kdbx"
+    effect: deny
+  - action: read
+    resource: "credentials"
+    effect: deny
+  - action: read
+    resource: "*/credentials"
+    effect: deny
+  - action: read
+    resource: "*credentials.ini"
+    effect: deny
+  - action: read
+    resource: "*credentials.cfg"
+    effect: deny
+  - action: read
+    resource: "*credentials.yaml"
+    effect: deny
+  - action: read
+    resource: "*credentials.yml"
+    effect: deny
+  - action: read
+    resource: "*credentials.toml"
+    effect: deny
+  - action: read
+    resource: "*credentials.txt"
+    effect: deny
+  - action: read
+    resource: "*firebase-adminsdk*.json"
+    effect: deny
+  - action: read
+    resource: "*firebase_adminsdk*.json"
+    effect: deny
+  - action: read
     resource: "*id_*.pub"
     effect: allow
   - action: read
@@ -154,6 +277,129 @@ permissions:
     resource: "*service_account*.json"
     effect: deny
   - action: glob
+    resource: "*.kube/config*"
+    effect: deny
+  - action: glob
+    resource: "*.kube/*config*"
+    effect: deny
+  - action: glob
+    resource: "*.config/gh/hosts.yml*"
+    effect: deny
+  - action: glob
+    resource: "*.config/gh/hosts.yaml*"
+    effect: deny
+  - action: glob
+    resource: "*gh/hosts.y*ml"
+    effect: deny
+  - action: glob
+    resource: "*.git-credentials*"
+    effect: deny
+  - action: glob
+    resource: "*.gnupg/*"
+    effect: deny
+  - action: glob
+    resource: "*private-keys-v1.d/*"
+    effect: deny
+  - action: glob
+    resource: "*terraform.tfstate*"
+    effect: deny
+  - action: glob
+    resource: "*.tfstate"
+    effect: deny
+  - action: glob
+    resource: "*.tfstate.*"
+    effect: deny
+  - action: glob
+    resource: "*secrets.yaml"
+    effect: deny
+  - action: glob
+    resource: "*secrets.yml"
+    effect: deny
+  - action: glob
+    resource: "*secrets.json"
+    effect: deny
+  - action: glob
+    resource: "*secrets.toml"
+    effect: deny
+  - action: glob
+    resource: "*secrets.txt"
+    effect: deny
+  - action: glob
+    resource: "*secret.yaml"
+    effect: deny
+  - action: glob
+    resource: "*secret.yml"
+    effect: deny
+  - action: glob
+    resource: "*secret.json"
+    effect: deny
+  - action: glob
+    resource: "*secret.txt"
+    effect: deny
+  - action: glob
+    resource: "*token.txt"
+    effect: deny
+  - action: glob
+    resource: "*tokens.txt"
+    effect: deny
+  - action: glob
+    resource: "*api_key.txt"
+    effect: deny
+  - action: glob
+    resource: "*apikey.txt"
+    effect: deny
+  - action: glob
+    resource: "*api-key.txt"
+    effect: deny
+  - action: glob
+    resource: "*password.txt"
+    effect: deny
+  - action: glob
+    resource: "*passwords.txt"
+    effect: deny
+  - action: glob
+    resource: "*wallet.dat"
+    effect: deny
+  - action: glob
+    resource: "*.wallet"
+    effect: deny
+  - action: glob
+    resource: "*.keystore"
+    effect: deny
+  - action: glob
+    resource: "*.kdbx"
+    effect: deny
+  - action: glob
+    resource: "credentials"
+    effect: deny
+  - action: glob
+    resource: "*/credentials"
+    effect: deny
+  - action: glob
+    resource: "*credentials.ini"
+    effect: deny
+  - action: glob
+    resource: "*credentials.cfg"
+    effect: deny
+  - action: glob
+    resource: "*credentials.yaml"
+    effect: deny
+  - action: glob
+    resource: "*credentials.yml"
+    effect: deny
+  - action: glob
+    resource: "*credentials.toml"
+    effect: deny
+  - action: glob
+    resource: "*credentials.txt"
+    effect: deny
+  - action: glob
+    resource: "*firebase-adminsdk*.json"
+    effect: deny
+  - action: glob
+    resource: "*firebase_adminsdk*.json"
+    effect: deny
+  - action: glob
     resource: "*id_*.pub"
     effect: allow
   - action: glob
@@ -230,6 +476,129 @@ permissions:
     effect: deny
   - action: grep
     resource: "*service_account*.json"
+    effect: deny
+  - action: grep
+    resource: "*.kube/config*"
+    effect: deny
+  - action: grep
+    resource: "*.kube/*config*"
+    effect: deny
+  - action: grep
+    resource: "*.config/gh/hosts.yml*"
+    effect: deny
+  - action: grep
+    resource: "*.config/gh/hosts.yaml*"
+    effect: deny
+  - action: grep
+    resource: "*gh/hosts.y*ml"
+    effect: deny
+  - action: grep
+    resource: "*.git-credentials*"
+    effect: deny
+  - action: grep
+    resource: "*.gnupg/*"
+    effect: deny
+  - action: grep
+    resource: "*private-keys-v1.d/*"
+    effect: deny
+  - action: grep
+    resource: "*terraform.tfstate*"
+    effect: deny
+  - action: grep
+    resource: "*.tfstate"
+    effect: deny
+  - action: grep
+    resource: "*.tfstate.*"
+    effect: deny
+  - action: grep
+    resource: "*secrets.yaml"
+    effect: deny
+  - action: grep
+    resource: "*secrets.yml"
+    effect: deny
+  - action: grep
+    resource: "*secrets.json"
+    effect: deny
+  - action: grep
+    resource: "*secrets.toml"
+    effect: deny
+  - action: grep
+    resource: "*secrets.txt"
+    effect: deny
+  - action: grep
+    resource: "*secret.yaml"
+    effect: deny
+  - action: grep
+    resource: "*secret.yml"
+    effect: deny
+  - action: grep
+    resource: "*secret.json"
+    effect: deny
+  - action: grep
+    resource: "*secret.txt"
+    effect: deny
+  - action: grep
+    resource: "*token.txt"
+    effect: deny
+  - action: grep
+    resource: "*tokens.txt"
+    effect: deny
+  - action: grep
+    resource: "*api_key.txt"
+    effect: deny
+  - action: grep
+    resource: "*apikey.txt"
+    effect: deny
+  - action: grep
+    resource: "*api-key.txt"
+    effect: deny
+  - action: grep
+    resource: "*password.txt"
+    effect: deny
+  - action: grep
+    resource: "*passwords.txt"
+    effect: deny
+  - action: grep
+    resource: "*wallet.dat"
+    effect: deny
+  - action: grep
+    resource: "*.wallet"
+    effect: deny
+  - action: grep
+    resource: "*.keystore"
+    effect: deny
+  - action: grep
+    resource: "*.kdbx"
+    effect: deny
+  - action: grep
+    resource: "credentials"
+    effect: deny
+  - action: grep
+    resource: "*/credentials"
+    effect: deny
+  - action: grep
+    resource: "*credentials.ini"
+    effect: deny
+  - action: grep
+    resource: "*credentials.cfg"
+    effect: deny
+  - action: grep
+    resource: "*credentials.yaml"
+    effect: deny
+  - action: grep
+    resource: "*credentials.yml"
+    effect: deny
+  - action: grep
+    resource: "*credentials.toml"
+    effect: deny
+  - action: grep
+    resource: "*credentials.txt"
+    effect: deny
+  - action: grep
+    resource: "*firebase-adminsdk*.json"
+    effect: deny
+  - action: grep
+    resource: "*firebase_adminsdk*.json"
     effect: deny
   - action: grep
     resource: "*id_*.pub"
@@ -314,6 +683,129 @@ permissions:
     effect: deny
   - action: edit
     resource: "*service_account*.json"
+    effect: deny
+  - action: edit
+    resource: "*.kube/config*"
+    effect: deny
+  - action: edit
+    resource: "*.kube/*config*"
+    effect: deny
+  - action: edit
+    resource: "*.config/gh/hosts.yml*"
+    effect: deny
+  - action: edit
+    resource: "*.config/gh/hosts.yaml*"
+    effect: deny
+  - action: edit
+    resource: "*gh/hosts.y*ml"
+    effect: deny
+  - action: edit
+    resource: "*.git-credentials*"
+    effect: deny
+  - action: edit
+    resource: "*.gnupg/*"
+    effect: deny
+  - action: edit
+    resource: "*private-keys-v1.d/*"
+    effect: deny
+  - action: edit
+    resource: "*terraform.tfstate*"
+    effect: deny
+  - action: edit
+    resource: "*.tfstate"
+    effect: deny
+  - action: edit
+    resource: "*.tfstate.*"
+    effect: deny
+  - action: edit
+    resource: "*secrets.yaml"
+    effect: deny
+  - action: edit
+    resource: "*secrets.yml"
+    effect: deny
+  - action: edit
+    resource: "*secrets.json"
+    effect: deny
+  - action: edit
+    resource: "*secrets.toml"
+    effect: deny
+  - action: edit
+    resource: "*secrets.txt"
+    effect: deny
+  - action: edit
+    resource: "*secret.yaml"
+    effect: deny
+  - action: edit
+    resource: "*secret.yml"
+    effect: deny
+  - action: edit
+    resource: "*secret.json"
+    effect: deny
+  - action: edit
+    resource: "*secret.txt"
+    effect: deny
+  - action: edit
+    resource: "*token.txt"
+    effect: deny
+  - action: edit
+    resource: "*tokens.txt"
+    effect: deny
+  - action: edit
+    resource: "*api_key.txt"
+    effect: deny
+  - action: edit
+    resource: "*apikey.txt"
+    effect: deny
+  - action: edit
+    resource: "*api-key.txt"
+    effect: deny
+  - action: edit
+    resource: "*password.txt"
+    effect: deny
+  - action: edit
+    resource: "*passwords.txt"
+    effect: deny
+  - action: edit
+    resource: "*wallet.dat"
+    effect: deny
+  - action: edit
+    resource: "*.wallet"
+    effect: deny
+  - action: edit
+    resource: "*.keystore"
+    effect: deny
+  - action: edit
+    resource: "*.kdbx"
+    effect: deny
+  - action: edit
+    resource: "credentials"
+    effect: deny
+  - action: edit
+    resource: "*/credentials"
+    effect: deny
+  - action: edit
+    resource: "*credentials.ini"
+    effect: deny
+  - action: edit
+    resource: "*credentials.cfg"
+    effect: deny
+  - action: edit
+    resource: "*credentials.yaml"
+    effect: deny
+  - action: edit
+    resource: "*credentials.yml"
+    effect: deny
+  - action: edit
+    resource: "*credentials.toml"
+    effect: deny
+  - action: edit
+    resource: "*credentials.txt"
+    effect: deny
+  - action: edit
+    resource: "*firebase-adminsdk*.json"
+    effect: deny
+  - action: edit
+    resource: "*firebase_adminsdk*.json"
     effect: deny
   - action: edit
     resource: "*.env"

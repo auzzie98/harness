@@ -19,7 +19,7 @@ description: Use when the owner asks to create, list, inspect, edit, enable, dis
 - `harness-schedule logs <id> [--lines N]`
 - `harness-schedule sync`
 - `harness-schedule pause` (turn off all OS timers without deleting saved schedules)
-- `harness-schedule resume` (re-enable OS timers for saved enabled schedules)
+- Note: Agent-created or agent-edited schedules are always saved **disabled and pending owner approval**. After creating or editing a schedule, tell the owner to approve and enable it via `harness schedule approve <id>` or in the Desktop **Schedules** tab. `resume` is owner-only.
 
 ### Timing Flags (mutually exclusive)
 - `--daily HH:MM`

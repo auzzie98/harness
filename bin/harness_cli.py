@@ -755,7 +755,12 @@ def _clean_custom_stack(item: object) -> dict:
             if route == "local":
                 routes[agent] = route
             elif isinstance(route, str) and route.startswith("api:") and route[4:].strip():
-                routes[agent] = "api:" + route[4:].strip()
+                suffix = route[4:].strip()
+                if suffix.casefold() in ("active", "unconfigured"):
+                    raise ValueError(
+                        f"Placeholder route '{route}' for {agent} cannot be saved; choose a real saved API profile or local."
+                    )
+                routes[agent] = "api:" + suffix
             else:
                 raise ValueError(f"Invalid route for {agent}. Use local or api:<profile_id>.")
         inherited = _inherited_route(routes, default_agent)
@@ -3020,6 +3025,46 @@ def _project_trust_surfaces(target_dir: Path) -> list[Path]:
     return found
 
 
+def _hash_stream_full(path: Path, digest: "hashlib._Hash") -> None:
+    with path.open("rb") as fh:
+        while chunk := fh.read(65536):
+            digest.update(chunk)
+
+
+def _hash_target_tree(root: Path, digest: "hashlib._Hash") -> None:
+    seen_dirs: set[tuple[int, int]] = set()
+    entries = 0
+    for cur_root, dirs, files in os.walk(root, followlinks=True):
+        try:
+            rst = os.stat(cur_root)
+        except OSError:
+            digest.update(b"\0unreadable_dir:" + os.fsencode(os.path.relpath(cur_root, root)))
+            dirs[:] = []
+            continue
+        key = (rst.st_dev, rst.st_ino)
+        if key in seen_dirs:
+            dirs[:] = []
+            continue
+        seen_dirs.add(key)
+        dirs[:] = sorted(d for d in dirs if d not in ("node_modules", ".git"))
+        for fname in sorted(files):
+            entries += 1
+            if entries > 2000:
+                raise StackError(f"Too many files inside symlinked config directory {root} to verify; not launching.")
+            fpath = Path(cur_root) / fname
+            rel = os.fsencode(os.path.relpath(fpath, root))
+            digest.update(b"\0entry:" + rel + b"\0")
+            try:
+                fst = os.stat(fpath)
+                if stat.S_ISREG(fst.st_mode):
+                    digest.update(b"file:" + str(fst.st_size).encode() + b":")
+                    _hash_stream_full(fpath, digest)
+                else:
+                    digest.update(b"special:" + str(fst.st_mode).encode())
+            except OSError:
+                digest.update(b"unreadable")
+
+
 def _fingerprint(files: list[Path]) -> str:
     digest = hashlib.sha256()
     for path in files:
@@ -3029,17 +3074,22 @@ def _fingerprint(files: list[Path]) -> str:
             content = hashlib.sha256()
             if stat.S_ISLNK(st.st_mode):
                 content.update(b"symlink:" + os.fsencode(os.readlink(path)))
-            elif stat.S_ISREG(st.st_mode):
-                content.update(b"file:" + str(st.st_size).encode())
-                with path.open("rb") as fh:
-                    if st.st_size <= _TRUST_MAX_HASH_BYTES:
-                        content.update(fh.read(_TRUST_MAX_HASH_BYTES))
+                real = Path(os.path.realpath(path))
+                try:
+                    rst = os.stat(real)
+                    if stat.S_ISREG(rst.st_mode):
+                        content.update(b"\0target_file:" + str(rst.st_size).encode() + b":")
+                        _hash_stream_full(real, content)
+                    elif stat.S_ISDIR(rst.st_mode):
+                        content.update(b"\0target_dir:")
+                        _hash_target_tree(real, content)
                     else:
-                        half = _TRUST_MAX_HASH_BYTES // 2
-                        content.update(fh.read(half))
-                        fh.seek(-half, os.SEEK_END)
-                        content.update(fh.read(half))
-                        content.update(f":{st.st_size}:{st.st_mtime_ns}".encode())
+                        content.update(b"\0target_special:" + str(rst.st_mode).encode())
+                except OSError:
+                    content.update(b"\0target_missing")
+            elif stat.S_ISREG(st.st_mode):
+                content.update(b"file:" + str(st.st_size).encode() + b":")
+                _hash_stream_full(path, content)
             else:
                 content.update(b"special:" + str(st.st_mode).encode())
             digest.update(content.digest())
@@ -3190,16 +3240,30 @@ def _read_jsonc(path: Path) -> dict:
 
 
 def _open_private_log_append(path: Path):
-    """Open a log file for append with 0o600 permissions on POSIX and refuse symlinks."""
+    """Open a log file for append with 0o600 permissions, refusing symlinks and hard links."""
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.is_symlink():
         raise OSError(f"Refusing to write to symlinked log file: {path}")
-    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+    flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_APPEND
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
     fd = os.open(str(path), flags, 0o600)
-    if not hs.IS_WINDOWS:
-        with contextlib.suppress(OSError):
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise OSError(f"Refusing unsafe or hard-linked log file: {path}")
+        if not hs.IS_WINDOWS:
+            if info.st_uid != os.getuid():
+                raise OSError(f"Refusing log file owned by another user: {path}")
             os.fchmod(fd, 0o600)
-    return os.fdopen(fd, "a", encoding="utf-8", errors="replace")
+        return os.fdopen(fd, "a", encoding="utf-8", errors="replace")
+    except BaseException:
+        os.close(fd)
+        raise
 
 
 def _run_opencode_headless(
@@ -3424,15 +3488,27 @@ def _run_opencode(target_dir: Path, cfg_json: str, api_key: str, execution_mode:
                 if not in_workspace:
                     cleanup_runtime()
         with hsched.register_active_session(target_dir):
+            t0 = time.monotonic()
             if in_workspace:
-                return subprocess.call(cmd, cwd=str(WORKSPACE), env=env)
-
-            rdir = prepare_runtime_config_dir(WORKSPACE)
-            env["OPENCODE_CONFIG_DIR"] = str(rdir)
-            try:
-                return subprocess.call(cmd, cwd=str(target_dir), env=env)
-            finally:
-                cleanup_runtime()
+                rc = subprocess.call(cmd, cwd=str(WORKSPACE), env=env)
+            else:
+                rdir = prepare_runtime_config_dir(WORKSPACE)
+                env["OPENCODE_CONFIG_DIR"] = str(rdir)
+                try:
+                    rc = subprocess.call(cmd, cwd=str(target_dir), env=env)
+                finally:
+                    cleanup_runtime()
+            elapsed = time.monotonic() - t0
+            if rc != 0 and elapsed < 10.0:
+                safe_bin = _strip_control(str(opencode_bin))
+                hs.notice(
+                    f"DIAGNOSTIC: OpenCode exited early (code {rc}) after {elapsed:.1f}s "
+                    f"using {safe_bin}. If you launched multiple Harness sessions at once, "
+                    "an upstream standalone server readiness race or SQLite lock contention "
+                    "may have occurred. Retry the launch; if it repeats, run 'harness bug'.",
+                    file=sys.stderr,
+                )
+            return rc
 
 
 def ensure_ready_for_launch(allow_interactive: bool = True, require_local_model: bool = True) -> bool:
@@ -4137,12 +4213,18 @@ def run_scheduled_task(
     )
     uses_local = bool(route_info["uses_local"])
     trusted = is_project_trusted(target_dir)
+    approved = bool(schedule.get("approved", True))
+    enabled = bool(schedule.get("enabled", True))
+    scheduler_on = hsched.is_scheduler_enabled()
 
     if dry_run:
         hs.section(f"Dry Run: {schedule['name']} ({schedule['id']})")
         hs.field("Schedule", hsched.describe_schedule(schedule["schedule"]))
         hs.field("Project", str(target_dir))
         hs.field("Trusted", "yes" if trusted else "NO (approval required before unattended run)")
+        hs.field("Approved", "yes" if approved else "NO (pending owner approval)")
+        hs.field("Enabled", "yes" if enabled else "no (disabled)")
+        hs.field("Scheduler", "active" if scheduler_on else "PAUSED")
         hs.field("Stack", f"{stack} ({exec_mode})")
         hs.field("Mode", mode)
         hs.field("Run When", run_when)
@@ -4164,6 +4246,46 @@ def run_scheduled_task(
             f'{exe_label} run --standalone "Execute the scheduled task described in your instructions..."',
         )
         return 0
+
+    if not approved:
+        hs.notice(
+            f"ERROR: Schedule '{schedule_id}' is pending owner approval; refusing to run. "
+            f"Approve it with 'harness schedule approve {schedule_id}' or in the Schedules tab.",
+            file=sys.stderr,
+        )
+        hsched.record_run_finish(
+            schedule_id,
+            1,
+            0.0,
+            None,
+            "Blocked: pending owner approval",
+            status_override="skipped",
+        )
+        return 1
+
+    if not force:
+        if not scheduler_on:
+            print(f"Skipping scheduled task '{schedule_id}': schedule timer is paused.")
+            hsched.record_run_finish(
+                schedule_id,
+                0,
+                0.0,
+                None,
+                "Skipped: schedule timer paused",
+                status_override="skipped",
+            )
+            return 0
+        if not enabled:
+            print(f"Skipping scheduled task '{schedule_id}': schedule is disabled.")
+            hsched.record_run_finish(
+                schedule_id,
+                0,
+                0.0,
+                None,
+                "Skipped: schedule disabled",
+                status_override="skipped",
+            )
+            return 0
 
     if (
         run_when == "background"
@@ -4188,6 +4310,48 @@ def run_scheduled_task(
         if not locked:
             print(f"Skipping scheduled task '{schedule_id}': another run is already in progress.")
             return 0
+        fresh = hsched.get_schedule(schedule_id)
+        if fresh is None:
+            hs.notice(f"ERROR: Schedule '{schedule_id}' no longer exists.", file=sys.stderr)
+            return 1
+        if not fresh.get("approved", True):
+            hs.notice(
+                f"ERROR: Schedule '{schedule_id}' is pending owner approval; refusing to run.",
+                file=sys.stderr,
+            )
+            hsched.record_run_finish(
+                schedule_id,
+                1,
+                0.0,
+                None,
+                "Blocked: pending owner approval",
+                status_override="skipped",
+            )
+            return 1
+        if not force:
+            if not hsched.is_scheduler_enabled():
+                print(f"Skipping scheduled task '{schedule_id}': schedule timer is paused.")
+                hsched.record_run_finish(
+                    schedule_id,
+                    0,
+                    0.0,
+                    None,
+                    "Skipped: schedule timer paused",
+                    status_override="skipped",
+                )
+                return 0
+            if not fresh.get("enabled", True):
+                print(f"Skipping scheduled task '{schedule_id}': schedule is disabled.")
+                hsched.record_run_finish(
+                    schedule_id,
+                    0,
+                    0.0,
+                    None,
+                    "Skipped: schedule disabled",
+                    status_override="skipped",
+                )
+                return 0
+        schedule = fresh
         if schedule["schedule"].get("kind") == "once" and not hsched.is_once_due_today(schedule["schedule"]):
             print(
                 f"Skipping one-shot task '{schedule_id}': scheduled for "
@@ -6616,12 +6780,19 @@ def _edit_schedule_wizard(sid: str) -> None:
 def schedules_menu() -> None:
     while True:
         hs.clear_screen()
-        schedules = hsched.load_schedules()
-        master_on = hsched.is_scheduler_enabled()
+        try:
+            schedules = hsched.load_schedules()
+            master_on = hsched.is_scheduler_enabled()
+        except hsched.CorruptSchedulesError as exc:
+            hs.section("Scheduled Jobs")
+            hs.notice(f"ERROR: {exc}", file=sys.stderr)
+            hs.notice("Fix or move the corrupt schedules file before making changes.")
+            hs.pause_enter()
+            return
         state = hsched.load_schedule_state()
         backend = hsched.detect_scheduler_backend()
         next_runs = (
-            hsched.get_next_runs_systemd([s["id"] for s in schedules if s["enabled"]])
+            hsched.get_next_runs_systemd([s["id"] for s in schedules if s["enabled"] and s.get("approved", True)])
             if master_on and backend == "systemd"
             else {}
         )
@@ -6639,7 +6810,10 @@ def schedules_menu() -> None:
                 ("Name", 18),
             )
             for idx, s in enumerate(schedules, start=1):
-                on = "yes" if s["enabled"] else "no"
+                if not s.get("approved", True):
+                    on = "PEND"
+                else:
+                    on = "yes" if s["enabled"] else "no"
                 when = hsched.describe_schedule(s["schedule"])
                 mode_col = f"{s['stack']}/{s['mode']}"
                 last = (state.get(s["id"]) or {}).get("status", "-")
@@ -6653,6 +6827,7 @@ def schedules_menu() -> None:
         hs.section("Actions")
         _menu_key("a", "Add new scheduled job")
         _menu_key("e", "Edit job")
+        _menu_key("v", "Approve pending job")
         _menu_key("t", "Toggle enable / disable")
         _menu_key("r", "Run job now")
         _menu_key("d", "Dry-run job (preview plan)")
@@ -6661,19 +6836,54 @@ def schedules_menu() -> None:
         _menu_key("p", "Pause all OS timers (keep saved tasks)" if master_on else "Resume all OS timers")
         _menu_key("s", "Re-sync OS scheduler")
         _menu_key("b", "Back")
-        choice = _read_prompt("Choose action [a/e/t/r/d/l/x/p/s/b]: ").strip().lower()
+        choice = _read_prompt("Choose action [a/e/v/t/r/d/l/x/p/s/b]: ").strip().lower()
         if choice == "a":
             _add_schedule_wizard()
         elif choice == "e":
             target = _pick_schedule(schedules, "edit")
             if target is not None:
                 _edit_schedule_wizard(target["id"])
+        elif choice == "v":
+            pending = [s for s in schedules if not s.get("approved", True)]
+            if not pending:
+                hs.notice("No pending agent-created schedules to approve.")
+                hs.pause_enter()
+                continue
+            target = _pick_schedule(pending, "approve")
+            if target is not None:
+                print(f"\n  Name:    {target['name']}")
+                print(f"  When:    {hsched.describe_schedule(target['schedule'])}")
+                print(f"  Project: {target['project']}")
+                print(f"  Stack:   {target['stack']}/{target['mode']} ({target['exec_mode']})")
+                print(f"  Limits:  timeout={target['timeout_minutes']}m, max_steps={target['max_steps']}")
+                print(f"  Prompt:\n{hsched.redact_output(target['prompt'])}\n")
+                if _confirm(f"Approve and enable '{target['id']}'? [y/N]: ", default=False):
+                    try:
+                        hsched.approve_schedule(target["id"], enable=True)
+                        print(f"Approved and enabled '{target['id']}'.")
+                        _sync_and_report_schedule()
+                    except (ValueError, RuntimeError, OSError) as exc:
+                        hs.notice(f"ERROR: {exc}")
+                else:
+                    print("Cancelled.")
+                hs.pause_enter()
         elif choice == "t":
             target = _pick_schedule(schedules, "toggle")
             if target is not None:
                 try:
-                    updated = hsched.set_schedule_enabled(target["id"], not target["enabled"])
-                    state_word = "enabled" if updated["enabled"] else "disabled"
+                    if not target.get("approved", True):
+                        if not _confirm(
+                            f"'{target['id']}' is pending owner approval. Approve and enable it? [y/N]: ",
+                            default=False,
+                        ):
+                            print("Cancelled.")
+                            hs.pause_enter()
+                            continue
+                        updated = hsched.approve_schedule(target["id"], enable=True)
+                        state_word = "approved and enabled"
+                    else:
+                        updated = hsched.set_schedule_enabled(target["id"], not target["enabled"])
+                        state_word = "enabled" if updated["enabled"] else "disabled"
                     print(f"Schedule '{updated['id']}' {state_word}.")
                     _sync_and_report_schedule()
                 except ValueError as exc:
@@ -6863,7 +7073,9 @@ def build_bug_report_markdown(description: str = "", stack_override: str = "") -
         text = re.sub(r"(?i)(?:[a-z]:[\\/]|(?<!\w)/|\\\\)\S+", "[path]", text)
         # Drop whole credential or request lines, including quoted values with spaces.
         text = re.sub(
-            r"(?im)^.*(?:api[ _-]?key|authorization|bearer|cookie|password|passwd|secret|"
+            r"(?im)^.*(?:api[ _-]?key|apikey|authorization|bearer|cookie|set-cookie|password|passwd|"
+            r"pass[ _-]?phrase|secret|encryption[_ -]?key|signing[_ -]?key|client[_ -]?assertion|"
+            r"session[_ -]?cookie|sshpass|"
             r"(?:key|token)[\"' ]*[:=]|\btoken\s+\S+|prompt[\"' ]*[:=]|messages[\"' ]*[:=]).*$",
             "[redacted]", text,
         )

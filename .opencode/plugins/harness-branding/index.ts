@@ -1,9 +1,18 @@
 import { Plugin } from "@opencode/plugin"
-import { closeSync, lstatSync, openSync, readFileSync, readSync, readlinkSync, realpathSync, statSync } from "node:fs"
-import { basename, dirname, isAbsolute, join, resolve } from "node:path"
+import { closeSync, lstatSync, openSync, opendirSync, readFileSync, readSync, readlinkSync, realpathSync, statSync } from "node:fs"
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path"
 import { homedir } from "node:os"
 
 const DENIED = "Access to .env files and other secret files is denied by Harness security policy."
+
+const SECRET_FILES = [
+  ".git-credentials",
+  "secrets.yaml", "secrets.yml", "secrets.json", "secrets.toml", "secrets.txt",
+  "secret.yaml", "secret.yml", "secret.json", "secret.txt", "token.txt", "tokens.txt",
+  "api_key.txt", "apikey.txt", "api-key.txt", "auth_token.txt", "access_token.txt", "password.txt", "passwords.txt",
+  "wallet.dat", "credentials", "credentials.ini", "credentials.cfg", "credentials.yaml", "credentials.yml",
+  "credentials.toml", "credentials.txt",
+]
 
 // Name check only; symlinks are handled by isProtectedPath().
 function isProtectedName(value: unknown): boolean {
@@ -17,7 +26,14 @@ function isProtectedName(value: unknown): boolean {
   }
   const name = segments[segments.length - 1] ?? ""
   const parent = segments[segments.length - 2] ?? ""
-  if (parent === ".aws" && (name === "credentials" || name === "config")) return true
+  if (SECRET_FILES.includes(name)) return true
+  if (parent === ".kube" && name.includes("config")) return true
+  if (parent === "gh" && /^hosts\.y.*ml$/.test(name)) return true
+  if (segments.slice(0, -1).some((d) => d === ".gnupg" || d === "private-keys-v1.d")) return true
+  if (/^\.git-credentials\.|\.tfstate(?:\.|$)|\.secrets\.(?:ya?ml|json|toml)$/.test(name)) return true
+  if (/\.(?:wallet|keystore|kdbx)$|firebase[-_]adminsdk.*\.json$/.test(name)) return true
+  if (parent === ".aws" && name === "config") return true
+  if (parent === "opencode" && (name === "api-profiles.json" || name === "cloud-coder.env")) return true
   if (parent === ".docker" && name === "config.json") return true
   if (name === ".netrc" || name === ".npmrc" || name === ".pypirc") return true
   if (/credentials.*\.json$|^service-account.*\.json$|service_account.*\.json$/.test(name)) return true
@@ -29,13 +45,18 @@ function isProtectedName(value: unknown): boolean {
 const SECRET_PROBES = [
   ".env", ".env.local", ".env.production", ".envrc", "credentials.json", ".netrc", ".npmrc", ".pypirc",
   "service-account.json", "service_account.json", "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa",
+  ...SECRET_FILES, "terraform.tfstate", "terraform.tfstate.backup", "a.tfstate", "a.tfstate.old",
+  "firebase-adminsdk.json", "firebase_adminsdk.json", "a.wallet", "a.keystore", "a.kdbx", "a.secrets.yaml", ".git-credentials.bak",
   "a.pem", "a.key", "a.p12", "a.pfx", "a.jks",
 ]
-const SECRET_DIR_PROBES: [string, string][] = [[".aws", "credentials"], [".aws", "config"], [".docker", "config.json"]]
+const SECRET_DIR_PROBES: [string, string][] = [
+  [".aws", "credentials"], [".aws", "config"], [".docker", "config.json"], [".kube", "config"],
+  ["gh", "hosts.yml"], ["gh", "hosts.yaml"], [".gnupg", "key"], ["private-keys-v1.d", "key"],
+]
 // A glob that also matches ordinary files ("*", "*.json") is not aimed at secrets; results are filtered later.
 const BENIGN_PROBES = [
   "package.json", "tsconfig.json", "config.json", "index.ts", "identity.ts", "main.py", "app.js", "README.md",
-  "notes.txt", "data.csv", "setup.py", "server.js", "styles.css", "config.yaml", "Makefile", ".gitignore", ".editorconfig", ".eslintrc", "id_rsa.pub",
+  "notes.txt", "data.csv", "setup.py", "server.js", "styles.css", "config.yaml", "config.yml", "settings.toml", "settings.ini", "settings.cfg", "Makefile", ".gitignore", ".editorconfig", ".eslintrc", "id_rsa.pub",
 ]
 const BRACE_LIMIT = 4096
 
@@ -123,7 +144,68 @@ function realish(path: string, depth = 0): string {
   return parent === path ? path : join(realish(parent, depth + 1), basename(path))
 }
 
-function isProtectedPath(value: unknown, base: string): boolean {
+// Stop at the budget even for a single huge directory. A sweep needs a complete scan.
+function walkFiles(root: string, visit: (path: string) => boolean, dotfilesOnly = false): boolean {
+  const dirs = [root]
+  let remaining = 2000
+  while (dirs.length) {
+    const dir = opendirSync(dirs.pop()!)
+    try {
+      for (let entry; (entry = dir.readSync()); ) {
+        if (--remaining < 0) return false
+        const path = join(dir.path, entry.name)
+        if (entry.isDirectory()) {
+          if (!dotfilesOnly && ![".git", "node_modules"].includes(entry.name)) dirs.push(path)
+        } else if ((!dotfilesOnly || entry.name.startsWith(".")) && !visit(path)) return false
+      }
+    } finally {
+      dir.closeSync()
+    }
+  }
+  return true
+}
+
+const inodeCache = new Map<string, { expires: number; ids: Set<string> }>()
+function protectedInodes(root: string, dotfilesOnly = false): Set<string> {
+  const key = dotfilesOnly ? root + "/." : root
+  const cached = inodeCache.get(key)
+  if (cached && cached.expires > Date.now()) return cached.ids
+  const ids = new Set<string>()
+  try {
+    walkFiles(root, (path) => {
+      if (isProtectedName(path)) {
+        try {
+          const st = statSync(path)
+          if (st.isFile()) ids.add(`${st.dev}:${st.ino}`)
+        } catch {}
+      }
+      return true
+    }, dotfilesOnly)
+  } catch {}
+  if (inodeCache.size >= 64) inodeCache.clear()
+  inodeCache.set(key, { expires: Date.now() + 500, ids })
+  return ids
+}
+
+function sensitiveLink(path: string, base: string, id: string): boolean {
+  const home = homedir()
+  const dirs = [".aws", ".kube", ".docker", ".gnupg", ".ssh", ".config/gh", ".config/opencode"]
+  for (const root of new Set([dirname(path), base, ...dirs.map((d) => join(home, d))])) {
+    if (protectedInodes(root).has(id)) return true
+  }
+  if (protectedInodes(home, true).has(id) || holdsPrivateKey(path)) return true
+  const fd = openSync(path, "r")
+  try {
+    const buf = Buffer.alloc(65536)
+    const text = buf.toString("utf8", 0, readSync(fd, buf, 0, buf.length, 0))
+    ASSIGNMENT.lastIndex = 0
+    return ASSIGNMENT.test(text) || /^[A-Z_][A-Z0-9_]{1,}=.+/m.test(text)
+  } finally {
+    closeSync(fd)
+  }
+}
+
+function isProtectedPath(value: unknown, base: string, project = base): boolean {
   if (typeof value !== "string" || !value.trim()) return false
   if (isProtectedName(value)) return true
   const abs = expandPath(value.trim(), base)
@@ -134,7 +216,11 @@ function isProtectedPath(value: unknown, base: string): boolean {
       if (lstatSync(abs).isSymbolicLink()) return true
     } catch {}
   }
-  return isProtectedName(real)
+  if (isProtectedName(real)) return true
+  let st
+  try { st = statSync(abs) } catch { return false }
+  if (!st?.isFile() || st.nlink <= 1) return false
+  return sensitiveLink(real, project, `${st.dev}:${st.ino}`)
 }
 
 const KEY_BLOCK_IN_FILE = /-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----\r?\n(?:[A-Za-z-]+: .*\r?\n)*\r?\n?[A-Za-z0-9+\/=]{16,}/
@@ -180,11 +266,46 @@ function loadKeyLiterals(): string[] {
   return [...keys].filter((k) => k.length >= 6 && k !== "PASTE_YOUR_KEY_HERE")
 }
 
+// Only complete base64 sextets are independent of surrounding bytes.
+function keyPatterns(key: string): RegExp[] {
+  const escape = (s: string) => s.replace(/[.*+?^$()|[\]\\]/g, "\\$&")
+  const gap = "[ \\t\\r\\n]{0,4}"
+  const hex = (s: string) => Buffer.from(s).toString("hex")
+  const encoded = [...key].map((c) => {
+    const bytes = hex(c).replace(/../g, "%$&").replace(/[a-f]/g, (x) => "[" + x + x.toUpperCase() + "]")
+    return "(?:" + escape(c) + "|" + bytes + ")"
+  }).join(gap)
+  const bytes = Buffer.from(key)
+  const forms = new Set<string>()
+  for (const format of ["base64", "base64url"] as const) {
+    for (const suffix of ["\r\n", "\n", ""]) {
+      const form = Buffer.from(key + suffix).toString(format)
+      forms.add(form)
+      forms.add(form.replace(/=+$/, ""))
+    }
+    for (let skip = 0; skip < 3; skip++) {
+      const rest = bytes.subarray(skip)
+      const inside = rest.toString(format).slice(0, Math.floor(rest.length * 8 / 6))
+      if (inside.length >= 8) forms.add(inside)
+    }
+  }
+  const patterns = [new RegExp(encoded, "g")]
+  for (const form of [...forms].sort((a, b) => b.length - a.length)) {
+    patterns.push(new RegExp([...form].map(escape).join(gap), "g"))
+  }
+  if (key.length >= 8) patterns.push(new RegExp(hex(key), "gi"), new RegExp(escape([...key].reverse().join("")), "g"))
+  return patterns
+}
+
 const COUNTERS =
   "max min input output prompt completion reasoning total num context ctx cache cached thought thinking budget used limit"
     .split(" ").map((w) => `(?<!${w}[_-])`).join("")
+const EXTRA_NAMES =
+  "client[_-]?assertion|pass[_-]?phrase|(?:encrypt(?:ion)?|sign(?:ing)?)[_-]?key|signing[_-]?secret|" +
+  "(?:session|auth)[_-]?cookie|sshpass|(?:api|private|csrf)[_-]?token|session[_-]?id"
 const SECRET_WORD =
   "(?:api[_-]?key|secret[_-]?access[_-]?key|secret[_-]?key|private[_-]?key|access[_-]?key|client[_-]?secret|secret|password|passwd|pwd|credentials?" +
+  "|authorization|cookie|" + EXTRA_NAMES +
   "|(?:access|refresh|auth|session|service|bearer)[_-]?token" +
   "|(?<=[_-])" + COUNTERS + "(?:token|cred|pass))"
 const BARE = "[^\\s\"'`,;(){}\\[\\]<>]"
@@ -195,24 +316,39 @@ const ASSIGNMENT = new RegExp(
 )
 // Field names that always hold a secret, whatever the value looks like.
 const UNAMBIGUOUS =
-  /(?:api[_-]?key|secret[_-]?access[_-]?key|secret[_-]?key|private[_-]?key|(?:access|refresh|auth|session|service|bearer)[_-]?token|client[_-]?secret|password|passwd|pwd|[_-](?:secret|token|credential))$/i
+  new RegExp("(?:" + EXTRA_NAMES + "|api[_-]?key|secret[_-]?access[_-]?key|secret[_-]?key|private[_-]?key|(?:access|refresh|auth|session|service|bearer)[_-]?token|client[_-]?secret|password|passwd|pwd|[_-](?:secret|token|credential))$", "i")
 // Type annotations and references to other variables are code, not secrets.
 const CODE_VALUE =
   /^(?:str|string|int|bool|boolean|bytes|number|any|never|object|optional|secretstr|required|[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+|(?:[A-Za-z]+_)*(?:key|token|secret|password|passwd))$/i
 
+const HEADER_VALUE =
+  /\b((?:authorization|(?:set-)?cookie|(?:session|auth)[_-]cookie)["']?[ \t]*[:=][ \t]*)(?:"(?:\\.|[^"\\\r\n])*"|'[^'\r\n]*'|[^\r\n]+)/gi
+
 const SECRET_PATTERNS: [RegExp, string][] = [
   [/-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----(?:[\s\S]{0,20000}?-----END [A-Z0-9 ]{0,40}PRIVATE KEY-----|(?:\s*(?:Line \d+: |\d+: )?[A-Za-z0-9+\/=]{16,})*)/g, "[REDACTED]"],
   [/(?<![A-Za-z0-9+.-])([A-Za-z][A-Za-z0-9+.-]{0,31}:\/\/)(?!\[REDACTED\]@)[^\s\/?#'"`<>]+@/g, "$1[REDACTED]@"],
-  [/\b(authorization["']?[ \t]*[:=][ \t]*["']?(?:(?:Bearer|Basic|Token)[ \t]+)?)(?!Bearer\b|Basic\b|Token\b)[A-Za-z0-9._~+\/=-]{8,}/gi, "$1[REDACTED]"],
   [/\b(Bearer[ \t]+)[A-Za-z0-9._~+\/=-]{16,}/gi, "$1[REDACTED]"],
   [/\beyJ[A-Za-z0-9_-]{2,}\.[A-Za-z0-9_-]{2,}(?:\.[A-Za-z0-9_-]*)?/g, "[REDACTED]"],
   [/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, "[REDACTED]"],
   [/\b(?:(?:sk|pk|rk)-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{10,}|hf_[A-Za-z0-9]{16,}|xox[baprs]-[A-Za-z0-9-]{8,}|AIza[A-Za-z0-9_-]{20,}|glpat-[A-Za-z0-9_-]{10,}|npm_[A-Za-z0-9]{20,})/g, "[REDACTED]"],
 ]
 
-function redactSecrets(text: string, keys: string[]): string {
+const CLI_SECRET = /(?<![\w-])(--(?:password|passwd|passphrase|api-key|token|secret|auth-token|access-token|client-secret|user|proxy-user|cookie|oauth2-bearer)(?:=|[ \t]+)|-[puUb][ \t]*)(?!--)(?:"(?:\\.|[^"\\\r\n])*"|'[^'\r\n]*'|(?:\\.|[^\s\\;|&])+)/g
+
+function redactSecrets(text: string, keys: RegExp[]): string {
   let out = text
-  for (const key of keys) out = out.split(key).join("[REDACTED]")
+  for (const pattern of keys) out = out.replace(pattern, "[REDACTED]")
+  out = out.replace(CLI_SECRET, (all, flag, offset, src) => {
+    const prefix = src.slice(Math.max(0, offset - 4096), offset)
+    if (/^-(?:[uUb]|-(?:user|proxy-user|cookie|oauth2-bearer))/.test(flag)) {
+      if (!/\bcurl\b[^\r\n;|&]*$/.test(prefix)) return all
+    } else if (flag.startsWith("-p") && !/\b(?:sshpass|(?:docker|podman)\s+login)\b[^\r\n;|&]*$/.test(prefix)) return all
+    return flag + "[REDACTED]"
+  })
+  out = out.replace(HEADER_VALUE, (all, prefix) => {
+    const quote = all[prefix.length]
+    return prefix + (quote === '"' || quote === "'" ? quote + "[REDACTED]" + quote : "[REDACTED]")
+  })
   for (const [pattern, replacement] of SECRET_PATTERNS) out = out.replace(pattern, replacement)
   return out.replace(ASSIGNMENT, (all, name, sep, quote, quoted, bare) => {
     const value: string = quoted ?? bare
@@ -229,10 +365,14 @@ function redactSecrets(text: string, keys: string[]): string {
   })
 }
 
-function redactDeep(value: any, keys: string[], depth = 0): any {
+function redactDeep(value: any, keys: RegExp[], depth = 0): any {
   if (typeof value === "string") return redactSecrets(value, keys)
   if (depth > 12 || !value || typeof value !== "object" || ArrayBuffer.isView(value)) return value
   for (const k of Object.keys(value)) {
+    if (typeof value[k] === "string" && (/^(?:authorization|cookie|set-cookie)$/i.test(k) || UNAMBIGUOUS.test(k))) {
+      value[k] = "[REDACTED]"
+      continue
+    }
     const next = redactDeep(value[k], keys, depth + 1)
     if (next !== value[k]) value[k] = next
   }
@@ -464,7 +604,7 @@ const WRAPPERS: Record<string, string[]> = {
   setsid: [], nohup: [], command: [], builtin: [], source: [], ".": [],
 }
 const READERS = new Set(
-  "cat head tail less more grep egrep fgrep rg ag find tar zip gzip 7z cp mv rsync scp sftp base64 xxd od strings awk sed sort diff".split(" "),
+  "7za 7zz cat head tail less more grep egrep fgrep rg ag find tar zip gzip 7z cp mv rsync scp sftp base64 xxd od strings awk sed sort diff".split(" "),
 )
 
 const programName = (word: string) => basename(word.replace(/\\/g, "/")).replace(/\.(cmd|bat|exe)$/i, "")
@@ -488,8 +628,150 @@ function checkCode(code: string, state: ShellState, run: ShellRun): void {
   for (const ref of refs ?? []) checkProgram(ref, state, run)
 }
 
+// Inspect sources only, after checkInvocation has resolved wrappers and their cwd.
+function checkRecursiveSweep(words: Word[], cwds: string[], base: string, ignored: Set<Word>): void {
+  const cmd = programName(words[0].value)
+  const classicGrep = /^[ef]?grep$/.test(cmd)
+  const grep = classicGrep || cmd === "rg" || cmd === "ag"
+  const seven = /^7z[az]?$/.test(cmd)
+  const copy = cmd === "cp" || cmd === "rsync"
+  const tar = cmd === "tar"
+  const zip = cmd === "zip"
+  if (!grep && !seven && !copy && !tar && !zip) return
+
+  let recursive = grep && !classicGrep
+  let hasPattern = false
+  let targetDir = false
+  let options = true
+  let dirs = cwds
+  const args: { value: string; dirs: string[] }[] = []
+  const canExclude = classicGrep || tar || cmd === "rsync"
+  const exclusions: RegExp[] = []
+  const excludedDirs: RegExp[] = []
+  function exclude(pattern: string, directory = false) {
+    const normalized = pattern.replace(/^\.\//, "").replace(/\/$/, "")
+    const re = globRegex(cmd === "rg" ? normalized.replace(/^\*\*\//, "") : normalized)
+    if (re) (directory ? excludedDirs : exclusions).push(new RegExp(re.source))
+  }
+  for (let i = 1; i < words.length; i++) {
+    const arg = words[i].value
+    const legacy = tar && i === 1 && /^[a-zA-Z]+$/.test(arg)
+    if (options && arg === "--") {
+      options = false
+      continue
+    }
+    if (!options || (!legacy && !/^-.+/.test(arg))) {
+      args.push({ value: arg, dirs })
+      continue
+    }
+    const flag = arg.split("=")[0]
+    const take = () => arg.includes("=") ? arg.slice(arg.indexOf("=") + 1) : words[++i]?.value ?? ""
+    if ((canExclude && (flag === "--exclude" || flag === "--exclude-dir")) ||
+        (zip && (flag === "--exclude" || flag === "-x"))) {
+      exclude(take(), flag === "--exclude-dir")
+      if (words[i]) ignored.add(words[i])
+      if (zip) {
+        while (words[i + 1] && !words[i + 1].value.startsWith("-") && words[i + 1].value !== "@") {
+          exclude(words[++i].value)
+          ignored.add(words[i])
+        }
+      }
+      continue
+    }
+    if (canExclude && flag === "--exclude-from") {
+      const file = expandPath(take(), cwds[0])
+      const st = statSync(file, { throwIfNoEntry: false })
+      if (!st?.isFile() || st.size > 65536 || isProtectedPath(file, base)) throw new Error(DENIED)
+      for (const line of readFileSync(file, "utf8").split(/\r?\n/)) {
+        if (line && !/^[#;]/.test(line)) exclude(line)
+      }
+      continue
+    }
+    if (seven && /^-xr?!/.test(arg)) {
+      exclude(arg.slice(arg.indexOf("!") + 1))
+      ignored.add(words[i])
+      continue
+    }
+    if (cmd === "rg" && (flag === "--glob" || arg.startsWith("-g"))) {
+      const glob = arg.startsWith("-g") && arg.length > 2 ? arg.slice(2) : take()
+      if (glob.startsWith("!")) {
+        exclude(glob.slice(1))
+        ignored.add(words[i])
+      } else exclusions.length = 0
+      continue
+    }
+    if (arg.startsWith("--")) {
+      if (flag === "--recursive" || flag === "--dereference-recursive" ||
+          (tar && flag === "--create") || (zip && flag === "--recurse-paths") ||
+          (copy && flag === "--archive")) recursive = true
+      if (grep && flag === "--directories" && take() === "recurse") recursive = true
+      if (tar && flag === "--directory") {
+        const dir = take()
+        dirs = dirs.map((cwd) => realish(expandPath(dir, cwd)))
+      }
+      if (cmd === "cp" && flag === "--target-directory") {
+        targetDir = true
+        take()
+      }
+      if (grep && ["--regexp", "--file"].includes(flag)) {
+        hasPattern = true
+        take()
+      }
+      if (["--include", "--max-count", "--context", "--before-context", "--after-context",
+           "--type", "--type-not", "--max-depth", "--encoding", "--color-profile", "--rsh"].includes(flag) ||
+          (tar && flag === "--file")) take()
+      continue
+    }
+    const flags = legacy ? arg : arg.slice(1)
+    const takesValue = tar ? "fC" : grep ? "defmABC" : cmd === "cp" ? "t" : cmd === "rsync" ? "e" : ""
+    for (let j = 0; j < flags.length; j++) {
+      const f = flags[j]
+      if ((tar && f === "c") || ((grep || zip || copy) && f === "r") ||
+          ((grep || cmd === "cp") && f === "R") || (copy && f === "a")) recursive = true
+      if (!takesValue.includes(f)) continue
+      const val = (!legacy && flags.slice(j + 1)) || words[++i]?.value || ""
+      if (tar && f === "C") dirs = dirs.map((cwd) => realish(expandPath(val, cwd)))
+      if (grep && f === "d" && val === "recurse") recursive = true
+      if (grep && "ef".includes(f)) hasPattern = true
+      if (cmd === "cp" && f === "t") targetDir = true
+      if (!legacy) break
+    }
+  }
+  if (seven) recursive = /^[au]$/.test(args.shift()?.value ?? "")
+  if (!recursive) return
+  if (zip || seven || (grep && !hasPattern)) args.shift()
+  if (copy && !targetDir && (args.length > 1 || cmd === "cp")) args.pop()
+  if (!args.length && (grep || seven)) args.push({ value: ".", dirs })
+  const coversEnv = exclusions.some((re) => re.test(".env") && re.test(".env.local") && re.test(".envrc"))
+  const project = realish(base)
+  for (const source of args) {
+    for (const cwd of source.dirs) {
+      const path = source.value.replace(/^\$(?:HOME\b|\{HOME\})/, homedir()).replace(/^\$(?:PWD\b|\{PWD\})/, cwd)
+      // For a wildcard source, inspect the directory before the first wildcard.
+      const wildcard = path.search(/[*?\[]/)
+      const prefix = wildcard < 0 ? path : path.slice(0, path.lastIndexOf("/", wildcard) + 1)
+      const root = realish(expandPath(prefix || ".", cwd))
+      const relProject = relative(root, project)
+      const ancestor = !/^\.\.(?:[\\/]|$)/.test(relProject) && !isAbsolute(relProject)
+      if (!coversEnv && (root === realish(homedir()) || ancestor || dirname(root) === root)) throw new Error(DENIED)
+      if (!statSync(root, { throwIfNoEntry: false })?.isDirectory()) continue
+      const safe = walkFiles(root, (file) => {
+        // Never follow directory symlinks into a second, unbounded tree.
+        if (!isProtectedPath(file, base) && !statSync(file, { throwIfNoEntry: false })?.isDirectory()) return true
+        if (!coversEnv) return false
+        const rel = relative(root, file).replace(/\\/g, "/")
+        const parents = rel.split("/").slice(0, -1)
+        return excludedDirs.some((re) => parents.some((d) => re.test(d))) ||
+          exclusions.some((re) => re.test(basename(file)) ||
+            (!classicGrep && (re.test(rel) || parents.some((d) => re.test(d)))))
+      })
+      if (!safe) throw new Error(DENIED)
+    }
+  }
+}
+
 // Peel assignments, wrappers and interpreters until the program that actually runs.
-function checkInvocation(words: Word[], redirects: Word[], state: ShellState, run: ShellRun, depth: number): void {
+function checkInvocation(words: Word[], redirects: Word[], state: ShellState, run: ShellRun, depth: number, ignored = new Set<Word>()): void {
   let here = state
   let i = 0
   const value = () => words[i]?.value ?? ""
@@ -549,7 +831,10 @@ function checkInvocation(words: Word[], redirects: Word[], state: ShellState, ru
         if (/^[-+][A-Za-z]*[oO]$/.test(value())) i++
       }
       if (inline) {
-        if (i < words.length) analyzeShell(value(), { ...here }, run, depth + 1)
+        if (i < words.length) {
+          analyzeShell(value(), { ...here }, run, depth + 1)
+          ignored.add(words[i]) // The nested invocation checked its own operands and exclusions.
+        }
         return
       }
       break
@@ -576,12 +861,7 @@ function checkInvocation(words: Word[], redirects: Word[], state: ShellState, ru
       if (takesNext) argument = words[++i]?.value ?? ""
       if ((name === "env" && (key === "--chdir" || key === "-C")) || (name === "sudo" && (key === "--chdir" || key === "-D"))) {
         here = { ...here, cwd: realish(expandPath(argument, here.cwd)) }
-        // The command now resolves its paths from there, so check them again.
-        const rest = [...words.slice(i + 1), ...redirects]
-        const reader = rest.map((w) => programName(w.value)).find((n) => READERS.has(n)) ?? ""
-        if (here.cwd.split(/[\/\\]/).includes(".aws") || rest.some((w) => isSecretWord(w, [here.cwd], reader))) {
-          throw new Error(DENIED)
-        }
+        if (here.cwd.split(/[\/\\]/).includes(".aws")) throw new Error(DENIED)
       }
       if (name === "env" && (key === "--split-string" || key === "-S")) {
         analyzeShell(argument, { ...here }, run, depth + 1)
@@ -589,7 +869,17 @@ function checkInvocation(words: Word[], redirects: Word[], state: ShellState, ru
     }
     if (name === "timeout") i++
   }
-  if (i < words.length) checkProgram(value(), here, run)
+  if (i < words.length) {
+    checkProgram(value(), here, run)
+    const cwds = [here.cwd, ...here.extra]
+    checkRecursiveSweep(words.slice(i), cwds, run.base, ignored)
+    const name = programName(value())
+    if (here !== state || i > 0) {
+      for (const word of [...words.slice(i), ...redirects]) {
+        if (!ignored.has(word) && isSecretWord(word, cwds, name, run.base)) throw new Error(DENIED)
+      }
+    }
+  }
 }
 
 // Simulate "cd" so later words resolve from the right directory.
@@ -645,13 +935,13 @@ function changeStack(program: string, args: Word[], state: ShellState): void {
   }
 }
 
-function isSecretWord(word: Word, cwds: string[], program: string): boolean {
+function isSecretWord(word: Word, cwds: string[], program: string, base: string): boolean {
   for (const text of new Set([word.value, word.raw])) {
     for (const part of text.split("=")) {
       if (!part || part.startsWith("-")) continue
       const segments = part.replace(/\\/g, "/").toLowerCase().split("/").filter(Boolean)
       if (segments.includes(".aws")) return true
-      if (READERS.has(program) && /^\.(docker|ssh)$/.test(segments[segments.length - 1] ?? "")) return true
+      if (READERS.has(program) && /^\.(docker|ssh|kube|gnupg)$/.test(segments[segments.length - 1] ?? "")) return true
       const isGlob = !/\s/.test(part) && (/[*?\[]/.test(part) || (word.brace && /\{[^{}]*,[^{}]*\}/.test(part)))
       for (const cwd of cwds) {
         let exists = false
@@ -659,8 +949,9 @@ function isSecretWord(word: Word, cwds: string[], program: string): boolean {
           lstatSync(expandPath(part, cwd))
           exists = true
         } catch {}
+        if (!exists && /^credentials$/i.test(part) && !READERS.has(program)) continue
         const hit = exists
-          ? isProtectedPath(part, cwd)
+          ? isProtectedPath(part, cwd, base)
           : isGlob
             ? /[A-Za-z]/.test(part) && isProtectedGlob(part)
             : isProtectedName(part) && !/^[^\/]*\.(pem|key|p12|pfx|jks)$/i.test(part)
@@ -689,10 +980,13 @@ function analyzeShell(command: string, state: ShellState, run: ShellRun, depth: 
     while (words[start]?.value === "builtin" || words[start]?.value === "command") start++
     const program = programName(words[start]?.value ?? "")
     const cwds = [...new Set([state.cwd, run.base, ...state.extra])]
+    const ignored = new Set<Word>()
+    checkInvocation(words, redirects, state, run, depth, ignored)
     for (const word of [...words, ...redirects]) {
-      if (isSecretWord(word, cwds, program)) throw new Error(DENIED)
+      if (ignored.has(word)) continue
+      checkTokens(word.raw, run.base, program)
+      if (isSecretWord(word, cwds, program, run.base)) throw new Error(DENIED)
     }
-    checkInvocation(words, redirects, state, run, depth)
     words.forEach((w, k) => {
       if (/^-(?:exec|execdir|ok|okdir)$/.test(w.value)) checkInvocation(words.slice(k + 1), redirects, state, run, depth)
     })
@@ -720,8 +1014,8 @@ function analyzeShell(command: string, state: ShellState, run: ShellRun, depth: 
   finish("")
 }
 
-// First pass: every bare token, including ones inside quoted code.
-function checkTokens(command: string, cwd: string): void {
+// Check bare tokens inside quoted code as well as whole shell words.
+function checkTokens(command: string, cwd: string, program: string): void {
   for (const segment of command.split(/[;&|\n()`<>]+/)) {
     const words = segment.trim().split(/\s+/).map((w) => w.replace(/["']/g, "")).filter(Boolean)
     for (const word of words.flatMap((w) => w.split("=")).filter((w) => w && !w.startsWith("-"))) {
@@ -730,6 +1024,7 @@ function checkTokens(command: string, cwd: string): void {
         lstatSync(expandPath(word, cwd))
         exists = true
       } catch {}
+      if (!exists && /^credentials$/i.test(word) && !READERS.has(program) && !READERS.has(programName(words[0]))) continue
       // Extension-only rules (*.key, *.pem) need a real file, so "jq .key" is not a secret.
       const hit = exists
         ? isProtectedPath(word, cwd)
@@ -744,7 +1039,6 @@ function checkTokens(command: string, cwd: string): void {
 function checkShellCommand(command: string, cwd: string): void {
   const run: ShellRun = { base: cwd, pathChanged: false, usesTool: false }
   analyzeShell(command, { cwd, prev: cwd, uncertain: false, extra: [], stack: [] }, run, 0)
-  checkTokens(command, cwd)
   if (run.pathChanged && run.usesTool) {
     throw new Error("Changing PATH while calling a Harness tool is denied by Harness security policy.")
   }
@@ -839,7 +1133,7 @@ export default Plugin.define({
   id: "harness.branding",
   async setup(api: any) {
     if (!api?.tool?.hook) return
-    const keys = loadKeyLiterals()
+    const keys = loadKeyLiterals().sort((a, b) => b.length - a.length).flatMap(keyPatterns)
     const projectDir = (ctx: any): string =>
       ctx?.cwd || ctx?.input?.cwd || ctx?.input?.workdir || api?.location?.directory || process.cwd()
     const inputPath = (input: any): unknown => input?.path ?? input?.filePath ?? input?.file ?? input?.filepath
@@ -868,10 +1162,14 @@ export default Plugin.define({
           throw new Error("Reading private key material is denied by Harness security policy.")
         }
       }
-      if (tool === "grep" && isProtectedGlob(input.include)) {
+      if (tool === "read") return
+      const target = tool === "grep" ? input.include : input.pattern
+      const root = typeof input.path === "string" ? expandPath(input.path, base) : base
+      const protectedTarget = isProtectedGlob(target) || isProtectedPath(target, root, base)
+      if (tool === "grep" && protectedTarget) {
         throw new Error("Searching .env and other secret files is denied by Harness security policy.")
       }
-      if (tool === "glob" && isProtectedGlob(input.pattern)) {
+      if (tool === "glob" && protectedTarget) {
         throw new Error("Listing .env and other secret files is denied by Harness security policy.")
       }
     })
@@ -890,7 +1188,7 @@ export default Plugin.define({
       if (typeof inputPath(input) === "string") roots.push(expandPath(inputPath(input) as string, base))
       const isHidden = (p: unknown): boolean =>
         typeof p === "string" &&
-        roots.some((root) => isProtectedPath(p, root) || (tool === "grep" && holdsPrivateKey(expandPath(p, root))))
+        roots.some((root) => isProtectedPath(p, root, base) || (tool === "grep" && holdsPrivateKey(expandPath(p, root))))
       const itemPath = (item: any) => (typeof item === "string" ? item : (item?.entry?.path ?? item?.path))
 
       if (tool === "grep") {

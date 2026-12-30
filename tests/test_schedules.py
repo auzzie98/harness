@@ -722,5 +722,233 @@ class TestHeadlessAndRunner(TempScheduleEnv):
         self.assertFalse(hsched.has_active_session())
 
 
+class TestScheduleSecurityAndReliability(TempScheduleEnv):
+    def test_agent_created_schedule_requires_owner_approval_and_edit_resets_it(self) -> None:
+        def run_agent(*args: str) -> tuple[int, str, str]:
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = hsched.run_schedule_cli(
+                    list(args), allow_run=False, agent_mode=True, default_project=str(self.project)
+                )
+            return rc, out.getvalue(), err.getvalue()
+
+        def run_owner(*args: str) -> tuple[int, str, str]:
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = hsched.run_schedule_cli(
+                    list(args), allow_run=True, agent_mode=False, default_project=str(self.project)
+                )
+            return rc, out.getvalue(), err.getvalue()
+
+        with mock.patch.object(hsched, "sync_os_scheduler", return_value={"backend": "none", "scheduler_enabled": True, "saved_enabled": 0, "enabled": 0, "synced": [], "removed": [], "warnings": []}) as mock_sync:
+            rc, out, err = run_agent(
+                "add", "--id", "agent-job", "--name", "Agent Job", "--daily", "09:00",
+                "--dir", str(self.project), "--prompt", "Check status",
+            )
+            self.assertEqual(rc, 0, err)
+            self.assertIn("PENDING OWNER APPROVAL", out)
+            mock_sync.assert_not_called()
+
+        saved = hsched.get_schedule("agent-job")
+        self.assertFalse(saved["approved"])
+        self.assertFalse(saved["enabled"])
+        self.assertEqual(saved["created_by"], "agent")
+
+        # Agent cannot enable, resume, or approve
+        rc, _, err = run_agent("enable", "agent-job")
+        self.assertNotEqual(rc, 0)
+        self.assertIn("pending owner approval", err.lower())
+        rc, _, err = run_agent("resume")
+        self.assertNotEqual(rc, 0)
+        rc, _, _ = run_agent("approve", "agent-job", "--yes")
+        self.assertNotEqual(rc, 0)
+
+        # OS sync skips unapproved entries even if enabled=True were planted
+        unit_dir = self.config / "systemd" / "user"
+        with mock.patch.object(hsched, "_systemd_unit_dir", return_value=unit_dir), \
+                mock.patch.object(hsched, "detect_scheduler_backend", return_value="systemd"), \
+                mock.patch.object(hsched.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "")):
+            res = hsched.sync_os_scheduler(
+                schedules=[{**saved, "enabled": True, "approved": False}],
+                harness_cli_path=Path("/opt/h/harness_cli.py"),
+                python_exe="/usr/bin/python3",
+            )
+            self.assertEqual(res["synced"], [])
+            self.assertEqual(res["enabled"], 0)
+
+        # Runtime refuses unapproved even with force=True
+        with mock.patch.object(cli, "_run_opencode") as mock_run:
+            rc = cli.run_scheduled_task("agent-job", force=True)
+        self.assertEqual(rc, 1)
+        mock_run.assert_not_called()
+
+        # Owner approves -> enabled & runnable
+        with mock.patch.object(hsched, "sync_os_scheduler", return_value={"backend": "none", "scheduler_enabled": True, "saved_enabled": 1, "enabled": 1, "synced": [], "removed": [], "warnings": []}):
+            rc, out, err = run_owner("approve", "agent-job", "--yes")
+        self.assertEqual(rc, 0, err)
+        approved = hsched.get_schedule("agent-job")
+        self.assertTrue(approved["approved"])
+        self.assertTrue(approved["enabled"])
+
+        # Agent edit resets approval and disables the schedule
+        with mock.patch.object(hsched, "sync_os_scheduler", return_value={"backend": "none", "scheduler_enabled": True, "saved_enabled": 0, "enabled": 0, "synced": [], "removed": [], "warnings": []}):
+            rc, out, err = run_agent("edit", "agent-job", "--prompt", "Modified prompt")
+        self.assertEqual(rc, 0, err)
+        re_edited = hsched.get_schedule("agent-job")
+        self.assertFalse(re_edited["approved"])
+        self.assertFalse(re_edited["enabled"])
+
+    def test_runtime_enforces_pause_and_disable(self) -> None:
+        hsched.upsert_schedule(self._make_entry(id="paused-job", enabled=True))
+        hsched.set_scheduler_enabled(False)
+        with mock.patch.object(cli, "_run_opencode") as mock_run:
+            rc = cli.run_scheduled_task("paused-job")
+        self.assertEqual(rc, 0)
+        mock_run.assert_not_called()
+        self.assertEqual(hsched.load_schedule_state()["paused-job"]["status"], "skipped")
+
+        # Per-task disable enforced when master is active
+        hsched.set_scheduler_enabled(True)
+        hsched.set_schedule_enabled("paused-job", False)
+        with mock.patch.object(cli, "_run_opencode") as mock_run:
+            rc = cli.run_scheduled_task("paused-job")
+        self.assertEqual(rc, 0)
+        mock_run.assert_not_called()
+        self.assertEqual(hsched.load_schedule_state()["paused-job"]["status"], "skipped")
+
+        # Explicit --force overrides pause/disable on an approved task
+        fake_prof = {"id": "p1", "name": "Test", "model": "m1", "base_url": "https://api.example/v1", "api_key": "sk-test"}
+        with mock.patch.object(cli, "_run_opencode", return_value=0) as mock_run, \
+                mock.patch.object(cli, "_resolve_scheduled_api_profile", return_value=fake_prof), \
+                mock.patch.object(cli.hs, "find_opencode", return_value=Path("/usr/bin/opencode")):
+            rc = cli.run_scheduled_task("paused-job", force=True)
+        self.assertEqual(rc, 0)
+        mock_run.assert_called_once()
+
+    def test_corrupt_schedules_json_fails_closed(self) -> None:
+        corrupt = "{ this is not valid json"
+        hsched.SCHEDULES_FILE.write_text(corrupt, encoding="utf-8")
+        for fn in (
+            hsched.load_schedules,
+            hsched.is_scheduler_enabled,
+            lambda: hsched.set_scheduler_enabled(False),
+            lambda: hsched.upsert_schedule(self._make_entry(id="new-job")),
+            lambda: hsched.delete_schedule("new-job"),
+            lambda: hsched.set_schedule_enabled("new-job", False),
+            lambda: hsched.sync_os_scheduler(backend="none"),
+        ):
+            with self.assertRaises(hsched.CorruptSchedulesError):
+                fn()
+            self.assertEqual(hsched.SCHEDULES_FILE.read_text(encoding="utf-8"), corrupt)
+
+    def test_sync_reconciles_stale_timers_on_failure_and_scrubs_env(self) -> None:
+        unit_dir = self.config / "systemd" / "user"
+        unit_dir.mkdir(parents=True, exist_ok=True)
+        stale_timer = unit_dir / "harness-schedule-stale-job.timer"
+        stale_svc = unit_dir / "harness-schedule-stale-job.service"
+        stale_timer.write_text(f"{hsched.SYSTEMD_MARKER}\n[Timer]\n")
+        stale_svc.write_text(f"{hsched.SYSTEMD_MARKER}\n[Service]\n")
+
+        seen_envs: list[dict] = []
+
+        def fake_systemctl(cmd, **kwargs):
+            seen_envs.append(dict(kwargs.get("env") or {}))
+            if "enable" in cmd and "bad-enable" in " ".join(cmd):
+                return subprocess.CompletedProcess(cmd, 1, "", "unit error")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        with mock.patch.dict(os.environ, {"FAKE_SUPER_SECRET_ENV": "must-not-leak"}, clear=False), \
+                mock.patch.object(hsched, "_systemd_unit_dir", return_value=unit_dir), \
+                mock.patch.object(hsched.subprocess, "run", side_effect=fake_systemctl):
+            res = hsched.sync_os_scheduler(
+                schedules=[self._make_entry(id="bad-enable", enabled=True)],
+                backend="systemd",
+                harness_cli_path=Path("/opt/h/harness_cli.py"),
+                python_exe="/usr/bin/python3",
+            )
+        self.assertEqual(res["synced"], [])
+        self.assertEqual(res["removed"], ["stale-job"])
+        self.assertTrue(res["warnings"])
+        self.assertFalse(stale_timer.exists())
+        self.assertFalse((unit_dir / "harness-schedule-bad-enable.timer").exists())
+        self.assertTrue(seen_envs)
+        for env in seen_envs:
+            self.assertNotIn("FAKE_SUPER_SECRET_ENV", env)
+
+        # Cron: a single uncompilable interval still allows valid tasks & removes stale lines
+        old_cron = (
+            "0 1 * * * /usr/bin/echo user\n"
+            f"{hsched.CRON_BEGIN}\n"
+            "0 2 * * * /usr/bin/python3 /opt/h/harness_cli.py schedule run old-stale\n"
+            f"{hsched.CRON_END}\n"
+        )
+        written: list[str] = []
+
+        def fake_cron(cmd, **kwargs):
+            seen_envs.append(dict(kwargs.get("env") or {}))
+            if "-l" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, old_cron, "")
+            written.append(kwargs.get("input", ""))
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        with mock.patch.dict(os.environ, {"FAKE_SUPER_SECRET_ENV": "must-not-leak"}, clear=False), \
+                mock.patch.object(hsched.subprocess, "run", side_effect=fake_cron):
+            res = hsched.sync_os_scheduler(
+                schedules=[
+                    self._make_entry(id="odd-interval", schedule={"kind": "interval", "every_minutes": 7}),
+                    self._make_entry(id="good-daily", schedule={"kind": "daily", "time": "08:00"}),
+                ],
+                backend="cron",
+                harness_cli_path=Path("/opt/h/harness_cli.py"),
+                python_exe="/usr/bin/python3",
+            )
+        self.assertEqual(res["synced"], ["good-daily"])
+        self.assertTrue(res["warnings"])
+        self.assertNotIn("old-stale", written[0])
+        self.assertIn("good-daily", written[0])
+        self.assertIn(">/dev/null 2>&1", written[0])
+        self.assertNotIn("cron.log", written[0])
+
+    def test_prompt_file_rejects_secrets_and_show_redacts(self) -> None:
+        secret_file = self.project / "secret-prompt.txt"
+        secret_file.write_text("Use api_key=supersecretvalue123", encoding="utf-8")
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = hsched.run_schedule_cli(
+                ["add", "--name", "Bad Prompt", "--daily", "09:00", "--dir", str(self.project), "--prompt-file", str(secret_file)],
+                allow_run=False,
+                agent_mode=True,
+                default_project=str(self.project),
+            )
+        self.assertNotEqual(rc, 0)
+        self.assertNotIn("supersecretvalue123", out.getvalue() + err.getvalue())
+
+        env_file = self.project / ".env"
+        env_file.write_text("PLAIN=hello", encoding="utf-8")
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = hsched.run_schedule_cli(
+                ["add", "--name", "Env Prompt", "--daily", "09:00", "--dir", str(self.project), "--prompt-file", str(env_file)],
+                allow_run=False,
+                agent_mode=True,
+                default_project=str(self.project),
+            )
+        self.assertNotEqual(rc, 0)
+
+        # Stored prompt with secret is redacted on show & list --json
+        hsched.upsert_schedule(self._make_entry(id="stored-secret", prompt="Authorization: ApiKey xyz987654321"))
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = hsched.run_schedule_cli(["show", "stored-secret"], allow_run=False)
+        self.assertEqual(rc, 0)
+        self.assertNotIn("xyz987654321", out.getvalue())
+
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = hsched.run_schedule_cli(["list", "--json"], allow_run=False)
+        self.assertEqual(rc, 0)
+        self.assertNotIn("xyz987654321", out.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -649,6 +649,43 @@ def _agent_slug_maps(agents: list[dict]) -> tuple[dict[str, str], dict[str, str]
     return slug_to_name, name_to_slug
 
 
+def _resolve_editor_stack_routes(
+    spec: dict,
+    name_to_slug: dict[str, str],
+    preferred_api_route: str,
+) -> dict[str, str]:
+    """Compute lossless route choices for the inline custom stack editor."""
+    raw_active = list(spec.get("active_agents") or ())
+    active = list(dict.fromkeys(_canonical_agent_id(a, name_to_slug) for a in raw_active))
+    canonical_api = {_canonical_agent_id(a, name_to_slug) for a in (spec.get("api_agents") or ())}
+    saved_models = spec.get("agent_models")
+    routes: dict[str, str] = {}
+    if isinstance(saved_models, dict):
+        canon_saved = {_canonical_agent_id(k, name_to_slug): str(v or "local") for k, v in saved_models.items()}
+        for slug in active:
+            route = canon_saved.get(slug, "local")
+            if route.casefold() == "api:active":
+                route = preferred_api_route
+            routes[slug] = route
+    else:
+        for slug in active:
+            routes[slug] = preferred_api_route if slug in canonical_api else "local"
+    return routes
+
+
+def _compute_inline_local_slots(
+    prev_spec: Optional[dict],
+    agent_models: dict[str, str],
+    max_slots: int,
+) -> int:
+    """Preserve saved local_slots when editing an existing stack; default to local agent count for new stacks."""
+    local_count = sum(1 for route in agent_models.values() if route == "local")
+    if prev_spec and isinstance(prev_spec.get("local_slots"), int):
+        cap = max(1, local_count)
+        return max(1, min(max_slots, prev_spec["local_slots"], cap))
+    return min(max_slots, max(1, local_count))
+
+
 def _canonical_agent_id(raw: str, name_to_slug: dict[str, str]) -> str:
     cleaned = str(raw or "").strip()
     return name_to_slug.get(cleaned, cleaned)
@@ -1318,7 +1355,7 @@ class StackManagerDialog(QDialog):
             for slug in active:
                 if slug in checked_api:
                     prev = self._saved_routes.get(slug, "local")
-                    if prev.startswith("api:"):
+                    if prev.startswith("api:") and prev[4:].strip().casefold() not in ("", "active", "unconfigured"):
                         routes[slug] = prev
                     elif default_api_route:
                         routes[slug] = default_api_route
@@ -1374,7 +1411,13 @@ class StackManagerDialog(QDialog):
             if checked_api:
                 missing_route = [
                     s for s in checked_api
-                    if not (self._saved_routes.get(s, "").startswith("api:") or hc.get_active_api_profile())
+                    if not (
+                        (
+                            self._saved_routes.get(s, "").startswith("api:")
+                            and self._saved_routes.get(s, "")[4:].strip().casefold() not in ("", "active", "unconfigured")
+                        )
+                        or hc.get_active_api_profile()
+                    )
                 ]
                 if missing_route:
                     raise ValueError(
@@ -2807,19 +2850,10 @@ class HarnessMainWindow(QMainWindow):
         combo.blockSignals(False)
 
     def _cs_refresh_row_models(self) -> None:
-        # Older stacks without saved routes inherit the current run mode until edited.
-        spec = getattr(self, "_cs_loaded_spec", None)
-        inherited = {}
-        if (spec and spec.get("id") == self._cs_loaded_key and "agent_models" not in spec
-                and not self._cs_dirty()):
-            _, name_to_slug = _agent_slug_maps(self.agents)
-            inherited = {_canonical_agent_id(a, name_to_slug): r
-                         for a, r in self._launch_routes()["routes"].items()}
+        # Preserve each row's configured route when Run Mode changes so legacy api_agents are never dropped.
         for row in self._cs_rows:
             combo = row["model_combo"]
-            self._cs_populate_model_combo(combo, inherited.get(row["agent"], combo.currentData() or "local"))
-        if inherited:
-            self._cs_snapshot = self._cs_current_state()
+            self._cs_populate_model_combo(combo, combo.currentData() or "local")
 
     def _cs_clear_rows(self) -> None:
         for row in self._cs_rows:
@@ -3033,9 +3067,7 @@ class HarnessMainWindow(QMainWindow):
         raw_active = list(spec.get("active_agents") or ())
         active = list(dict.fromkeys(_canonical_agent_id(a, name_to_slug) for a in raw_active))
         default_agent = _canonical_agent_id(spec.get("default_agent") or "", name_to_slug)
-        resolution = hc.resolve_effective_routes(spec, self.launch_mode.currentData() or "local",
-                                                 api_profile_id=self.launch_api_profile.currentData() or "")
-        routes = {_canonical_agent_id(a, name_to_slug): r for a, r in resolution["routes"].items()}
+        routes = _resolve_editor_stack_routes(spec, name_to_slug, self._cs_preferred_api_route())
         for idx, slug in enumerate(active):
             route = routes[slug]
             is_primary = (slug == default_agent) if default_agent in active else (idx == 0)
@@ -3097,7 +3129,10 @@ class HarnessMainWindow(QMainWindow):
             for r in self._cs_rows
         }
         api_agents = [a for a, route in agent_models.items() if route != "local"]
-        unresolved = [a for a, route in agent_models.items() if route == "api:unconfigured"]
+        unresolved = [
+            a for a, route in agent_models.items()
+            if route.casefold() in ("api:unconfigured", "api:active")
+        ]
         if unresolved:
             QMessageBox.warning(
                 self,
@@ -3118,15 +3153,7 @@ class HarnessMainWindow(QMainWindow):
             if prev_desc and prev_desc != old_auto_desc
             else f"{len(active_agents)} agent(s), default {default_agent}"
         )
-        prev_local_count = sum(
-            1 for a in (prev_spec.get("active_agents") or ())
-            if (prev_spec.get("agent_models") or {}).get(a, "local") == "local"
-            and a not in (prev_spec.get("api_agents") or ())
-        )
-        if prev_spec and local_count == prev_local_count and isinstance(prev_spec.get("local_slots"), int):
-            local_slots = max(1, min(hc.MAX_LOCAL_SLOTS, prev_spec["local_slots"]))
-        else:
-            local_slots = min(hc.MAX_LOCAL_SLOTS, max(1, local_count))
+        local_slots = _compute_inline_local_slots(prev_spec or None, agent_models, hc.MAX_LOCAL_SLOTS)
         stack_dict = {
             "id": stack_id,
             "label": label,
@@ -5321,8 +5348,21 @@ class HarnessMainWindow(QMainWindow):
         target_id = select_id if select_id is not None else self._sched_editing_id
 
         self._sched_backend = hsched.detect_scheduler_backend()
-        master_on = hsched.is_scheduler_enabled()
-        self._sched_entries = hsched.load_schedules()
+        try:
+            master_on = hsched.is_scheduler_enabled()
+            self._sched_entries = hsched.load_schedules()
+        except hsched.CorruptSchedulesError as exc:
+            self._sched_entries = []
+            self._sched_state = {}
+            self._sched_next_runs = {}
+            self.sched_backend_banner.setObjectName("bannerWarn")
+            self.sched_backend_banner.setText(f"schedules.json is corrupt — fix or move it before saving ({exc})")
+            self.sched_backend_banner.style().unpolish(self.sched_backend_banner)
+            self.sched_backend_banner.style().polish(self.sched_backend_banner)
+            self.sched_table.blockSignals(True)
+            self.sched_table.setRowCount(0)
+            self.sched_table.blockSignals(False)
+            return
         self._sched_state = hsched.load_schedule_state()
         enabled_ids = [s["id"] for s in self._sched_entries if s.get("enabled")]
         self._sched_next_runs = (
@@ -5370,6 +5410,8 @@ class HarnessMainWindow(QMainWindow):
 
             if running and self._sched_running_id == sid:
                 status_text = "Running..."
+            elif not entry.get("approved", True):
+                status_text = "Pending approval"
             elif entry.get("enabled"):
                 status_text = "On" if master_on else "Paused"
             else:
@@ -5569,10 +5611,28 @@ class HarnessMainWindow(QMainWindow):
             )
             return
 
+        existing = next((s for s in self._sched_entries if s["id"] == raw_id), None)
+        approved = True
+        created_by = existing.get("created_by", "owner") if existing else "owner"
+        if existing is not None and not existing.get("approved", True):
+            reply = QMessageBox.question(
+                self,
+                "Approve Agent-Created Schedule",
+                f"Schedule '{existing['name']}' ({raw_id}) was created by an agent and is pending approval.\n\n"
+                "Approve it so it can run when enabled?",
+                QMessageBox.Yes | QMessageBox.No | QMessageBox.Cancel,
+                QMessageBox.Yes,
+            )
+            if reply == QMessageBox.Cancel:
+                return
+            approved = reply == QMessageBox.Yes
+
         entry = {
             "id": raw_id,
             "name": raw_name,
-            "enabled": self.sched_enabled.isChecked(),
+            "enabled": self.sched_enabled.isChecked() if approved else False,
+            "approved": approved,
+            "created_by": created_by,
             "schedule": self._sched_timing_spec_from_form(),
             "project": self._resolve_sched_project_path(),
             "prompt": self.sched_prompt.toPlainText(),

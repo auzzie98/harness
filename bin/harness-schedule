@@ -19,6 +19,7 @@ def main(argv: list[str] | None = None) -> int:
     return hsched.run_schedule_cli(
         args,
         allow_run=False,
+        agent_mode=True,
         sync_cli_path=BIN_DIR / "harness_cli.py",
         default_project=os.getcwd(),
     )

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import calendar
 import contextlib
 import csv
@@ -22,6 +23,7 @@ import sys
 import tempfile
 import threading
 from typing import Callable, Optional
+import urllib.parse
 from xml.etree import ElementTree as ET
 
 try:
@@ -95,6 +97,36 @@ _NO_VALUE = object()
 
 _HELD_LOCKS = threading.local()
 
+class CorruptSchedulesError(ValueError):
+    """Raised when schedules.json exists but cannot be safely parsed or validated."""
+
+
+def _scheduler_child_env() -> dict[str, str]:
+    """Return a minimal allowlisted environment for OS scheduler subprocess calls."""
+    extra_keys = (
+        "XDG_RUNTIME_DIR",
+        "DBUS_SESSION_BUS_ADDRESS",
+        "XDG_CONFIG_HOME",
+        "USER",
+        "LOGNAME",
+        "SYSTEMROOT",
+        "COMSPEC",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "WINDIR",
+    )
+    try:
+        import harness_hw as _hw  # noqa: PLC0415
+        env = dict(_hw.child_env())
+    except Exception:
+        base_keys = ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "TEMP", "TMP", "USERPROFILE", "PATHEXT")
+        env = {k: os.environ[k] for k in base_keys if k in os.environ}
+    for key in extra_keys:
+        if key in os.environ:
+            env[key] = os.environ[key]
+    return env
+
+
 _REDACT_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (
         re.compile(
@@ -110,13 +142,15 @@ _REDACT_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     ),
     (
         re.compile(
-            r"\b(authorization[\"']?[ \t]*[:=][ \t]*[\"']?(?:(?:Bearer|Basic|Token)[ \t]+)?)"
-            r"(?!Bearer\b|Basic\b|Token\b)[A-Za-z0-9._~+/=-]{8,}",
+            r"\b(authorization[\"']?[ \t]*[:=][ \t]*[\"']?(?:[A-Za-z0-9_-]+[ \t]+)?)"
+            r"(?!Bearer\b|Basic\b|Token\b|ApiKey\b|Api-Key\b|Digest\b|OAuth\b)[A-Za-z0-9._~+/=-]{6,}",
             re.IGNORECASE,
         ),
         r"\1[REDACTED]",
     ),
     (re.compile(r"\b(Bearer[ \t]+)[A-Za-z0-9._~+/=-]{16,}", re.IGNORECASE), r"\1[REDACTED]"),
+    (re.compile(r"\b(ApiKey[ \t]+)[A-Za-z0-9._~+/=-]{6,}", re.IGNORECASE), r"\1[REDACTED]"),
+    (re.compile(r"\b(Api-Key[ \t]+)[A-Za-z0-9._~+/=-]{6,}", re.IGNORECASE), r"\1[REDACTED]"),
     (re.compile(r"\beyJ[A-Za-z0-9_-]{2,}\.[A-Za-z0-9_-]{2,}(?:\.[A-Za-z0-9_-]*)?"), "[REDACTED]"),
     (re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"), "[REDACTED]"),
     (
@@ -127,16 +161,90 @@ _REDACT_PATTERNS: list[tuple[re.Pattern[str], str]] = [
         ),
         "[REDACTED]",
     ),
+    # HTTP Cookie / Set-Cookie headers & JSON forms
+    (
+        re.compile(
+            r"(?im)(\b(?:set-cookie|cookie)[\"']?[ \t]*:[ \t]*[\"']?)"
+            r"(?!\[REDACTED)([^;\r\n\"']+)"
+        ),
+        r"\1[REDACTED]",
+    ),
+    # CLI password/token arguments: sshpass, curl basic auth / cookie / oauth2-bearer, docker/podman login, long secret flags
+    (
+        re.compile(r"(?i)(\bsshpass\b[^\r\n;&|]*?[ \t]-p[ \t]*)(?:([\"'])([^\"'\r\n]+)\2|([^\s\"'&;|]+))"),
+        lambda m: f"{m.group(1)}{m.group(2)}[REDACTED]{m.group(2)}" if m.group(2) else f"{m.group(1)}[REDACTED]",
+    ),
+    (
+        re.compile(
+            r"(?i)(\b(?:docker|podman)[ \t]+login\b[^\r\n;&|]*?[ \t](?:-p|--password)(?:[ \t]+|=))"
+            r"(?:([\"'])([^\"'\r\n]+)\2|(?!--)([^\s\"'&;|]+))"
+        ),
+        lambda m: f"{m.group(1)}{m.group(2)}[REDACTED]{m.group(2)}" if m.group(2) else f"{m.group(1)}[REDACTED]",
+    ),
+    (
+        re.compile(
+            r"(?i)(\bcurl\b[^\r\n;&|]*?[ \t](?:-u|--user|-U|--proxy-user|-b|--cookie|--oauth2-bearer)(?:[ \t]+|=))"
+            r"(?:([\"'])([^\"'\r\n]+)\2|(?!--)([^\s\"'&;|]+))"
+        ),
+        lambda m: f"{m.group(1)}{m.group(2)}[REDACTED]{m.group(2)}" if m.group(2) else f"{m.group(1)}[REDACTED]",
+    ),
+    (
+        re.compile(
+            r"(?i)(--(?:password|passwd|passphrase|api-key|token|secret|auth-token|access-token|client-secret)(?:[ \t]+|=))"
+            r"(?:([\"'])([^\"'\r\n]+)\2|(?!--)([^\s\"'&;|]+))"
+        ),
+        lambda m: f"{m.group(1)}{m.group(2)}[REDACTED]{m.group(2)}" if m.group(2) else f"{m.group(1)}[REDACTED]",
+    ),
 ]
 _SECRET_ASSIGN_RE = re.compile(
     r"(?<![A-Za-z0-9_-])([A-Za-z0-9_-]{0,64}?"
-    r"(?:api[_-]?key|secret[_-]?access[_-]?key|secret[_-]?key|private[_-]?key|access[_-]?key|"
-    r"client[_-]?secret|secret|password|passwd|pwd|credentials?|"
+    r"(?:api[_-]?key|apikey|secret[_-]?access[_-]?key|secret[_-]?key|private[_-]?key|access[_-]?key|"
+    r"encryption[_-]?key|encrypt[_-]?key|signing[_-]?key|sign[_-]?key|signing[_-]?secret|"
+    r"client[_-]?secret|client[_-]?assertion|pass[_-]?phrase|session[_-]?cookie|auth[_-]?cookie|"
+    r"session[_-]?id|csrf[_-]?token|api[_-]?token|private[_-]?token|sshpass|"
+    r"secret|password|passwd|pwd|credentials?|"
     r"(?:access|refresh|auth|session|service|bearer)[_-]?token))"
     r"([\"']?[ \t]*[:=][ \t]*)"
     r"(?:([\"'])([^\"'\r\n]+)\3|([^\s\"'`,;(){}\[\]<>]+))",
     re.IGNORECASE,
 )
+
+
+def _is_protected_prompt_path(path: Path) -> bool:
+    """Return True if path looks like a secret file that should never be used as --prompt-file."""
+    norm = str(path).replace("\\", "/").lower()
+    parts = [p for p in norm.split("/") if p]
+    for seg in parts:
+        if seg == ".env.example":
+            continue
+        if seg in (".env", ".envrc", ".git-credentials") or seg.startswith(".env.") or seg.startswith(".git-credentials."):
+            return True
+    name = parts[-1] if parts else ""
+    parent = parts[-2] if len(parts) >= 2 else ""
+    if parent in (".aws", ".kube") and (name in ("credentials", "config") or "config" in name):
+        return True
+    if parent == ".docker" and name == "config.json":
+        return True
+    if parent == "gh" and re.fullmatch(r"hosts\.ya?ml", name):
+        return True
+    if ".gnupg" in parts or "private-keys-v1.d" in parts:
+        return True
+    if name in (
+        ".netrc", ".npmrc", ".pypirc", "credentials", "wallet.dat",
+        "token.txt", "tokens.txt", "api_key.txt", "apikey.txt", "api-key.txt",
+        "auth_token.txt", "access_token.txt", "password.txt", "passwords.txt", "credentials.txt",
+        "secrets.yaml", "secrets.yml", "secrets.json", "secrets.toml", "secrets.txt",
+        "secret.yaml", "secret.yml", "secret.json", "secret.txt",
+    ):
+        return True
+    if re.search(
+        r"(?:terraform\.tfstate|\.tfstate(?:\.|$)|credentials.*\.(?:json|ini|cfg|ya?ml|toml|txt)$|"
+        r"(?:service|firebase)[-_](?:account|adminsdk).*\.json$|\.secrets\.(?:ya?ml|json|toml)$|"
+        r"^id_(?:rsa|ed25519|ecdsa|dsa)(?:$|\.)|\.(?:pem|key|p12|pfx|jks|wallet|keystore|kdbx)$)",
+        name,
+    ) and not name.endswith(".pub"):
+        return True
+    return False
 
 
 # ---------------------------------------------------------------------------
@@ -187,8 +295,17 @@ def _file_lock(path: Path, *, blocking: bool = True):
         return
     if lock_path.is_symlink():
         raise OSError(f"Refusing to lock symlink: {lock_path}")
-    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     fd = os.open(str(lock_path), flags, 0o600)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise OSError(f"Refusing unsafe or hard-linked lock file: {lock_path}")
+        if os.name != "nt" and info.st_uid != os.getuid():
+            raise OSError(f"Refusing lock file owned by another user: {lock_path}")
+    except BaseException:
+        os.close(fd)
+        raise
     acquired = False
     try:
         if fcntl is not None:
@@ -387,8 +504,57 @@ def _load_key_literals() -> list[str]:
     return sorted((k for k in keys if len(k) >= 6 and k != "PASTE_YOUR_KEY_HERE"), key=len, reverse=True)
 
 
+def _transformed_key_patterns(key: str) -> list[re.Pattern[str]]:
+    """Build linear-time patterns matching spaced, percent-encoded, base64, hex, and reversed key forms."""
+    pats: list[re.Pattern[str]] = []
+    # Spaced and/or percent-encoded
+    char_parts: list[str] = []
+    for ch in key:
+        enc_bytes = ch.encode("utf-8")
+        if len(enc_bytes) == 1:
+            hx = f"{enc_bytes[0]:02x}"
+            pct = "%" + "".join(f"[{c.lower()}{c.upper()}]" if c.isalpha() else c for c in hx)
+            char_parts.append(f"(?:{re.escape(ch)}|{pct})")
+        else:
+            pct = "".join(
+                "%" + "".join(f"[{c.lower()}{c.upper()}]" if c.isalpha() else c for c in f"{b:02x}")
+                for b in enc_bytes
+            )
+            char_parts.append(f"(?:{re.escape(ch)}|{pct})")
+    pats.append(re.compile(r"[ \t\r\n]{0,4}".join(char_parts)))
+
+    # Base64 / base64url (direct, newline-suffixed, and 3-offset unaligned substrings)
+    key_bytes = key.encode("utf-8")
+    b64_candidates: set[str] = set()
+    for suffix in (b"", b"\n", b"\r\n"):
+        raw = key_bytes + suffix
+        b64 = base64.b64encode(raw).decode("ascii").rstrip("=")
+        b64u = base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+        if len(b64) >= 8:
+            b64_candidates.add(b64)
+            b64_candidates.add(b64u)
+    if len(key_bytes) >= 6:
+        for pad in (b"x", b"xx"):
+            enc = base64.b64encode(pad + key_bytes).decode("ascii")
+            # Interior slice skipping leading bytes touched by pad and trailing partial byte
+            start = (len(pad) * 8 + 5) // 6
+            end = ((len(pad) + len(key_bytes)) * 8) // 6
+            mid = enc[start:end]
+            if len(mid) >= 8:
+                b64_candidates.add(mid)
+                b64_candidates.add(mid.replace("+", "-").replace("/", "_"))
+    for cand in sorted(b64_candidates, key=len, reverse=True):
+        pats.append(re.compile(r"[ \t\r\n]{0,2}".join(re.escape(c) for c in cand) + r"={0,2}"))
+
+    if len(key) >= 8:
+        hx_str = key_bytes.hex()
+        pats.append(re.compile(re.escape(hx_str), re.IGNORECASE))
+        pats.append(re.compile(re.escape(key[::-1])))
+    return pats
+
+
 def redact_output(text: str, extra_keys: Optional[list[str]] = None) -> str:
-    """Redact API keys, tokens, private keys, and secret assignments from log text."""
+    """Redact API keys, tokens, private keys, CLI secrets, cookies, and transformed keys."""
     if not text:
         return ""
     out = text
@@ -398,6 +564,8 @@ def redact_output(text: str, extra_keys: Optional[list[str]] = None) -> str:
     for key in keys:
         if key in out:
             out = out.replace(key, "[REDACTED]")
+        for kpat in _transformed_key_patterns(key):
+            out = kpat.sub("[REDACTED]", out)
     for pattern, replacement in _REDACT_PATTERNS:
         out = pattern.sub(replacement, out)
 
@@ -423,7 +591,7 @@ def make_schedule_log_path(schedule_id: str) -> Path:
         with contextlib.suppress(OSError):
             os.chmod(SCHEDULE_LOGS_DIR, 0o700)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
-    return SCHEDULE_LOGS_DIR / f"{schedule_id}-{stamp}.log"
+    return SCHEDULE_LOGS_DIR / f"{schedule_id}-{stamp}-{secrets.token_hex(4)}.log"
 
 
 def latest_schedule_log(schedule_id: str) -> Optional[Path]:
@@ -636,6 +804,8 @@ def validate_schedule(entry: dict, *, allowed_stacks: Optional[set[str]] = None)
         raise ValueError(f"Schedule name must be 1-{MAX_NAME_CHARS} single-line characters.")
 
     enabled = bool(entry.get("enabled", True))
+    approved = bool(entry.get("approved", True))
+    created_by = "agent" if entry.get("created_by") == "agent" else "owner"
     sched = _validate_schedule_spec(entry.get("schedule") or {})
 
     raw_project = str(entry.get("project", "")).strip()
@@ -706,6 +876,8 @@ def validate_schedule(entry: dict, *, allowed_stacks: Optional[set[str]] = None)
         "id": sid,
         "name": name,
         "enabled": enabled,
+        "approved": approved,
+        "created_by": created_by,
         "schedule": sched,
         "project": project,
         "prompt": prompt,
@@ -760,36 +932,48 @@ def describe_schedule(spec: dict) -> str:
 # ---------------------------------------------------------------------------
 
 def _read_store_unlocked() -> tuple[bool, list[dict]]:
-    if not SCHEDULES_FILE.is_file():
+    if not SCHEDULES_FILE.exists() and not SCHEDULES_FILE.is_symlink():
         return True, []
     if SCHEDULES_FILE.is_symlink():
-        raise ValueError(f"Refusing to read symlinked schedules file: {SCHEDULES_FILE}")
+        raise CorruptSchedulesError(f"Refusing to read symlinked schedules file: {SCHEDULES_FILE}")
+    if not SCHEDULES_FILE.is_file():
+        raise CorruptSchedulesError(f"Schedules path is not a regular file: {SCHEDULES_FILE}")
     try:
         data = json.loads(SCHEDULES_FILE.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
-        print(f"WARNING: Cannot read schedules ({exc}). Leaving {SCHEDULES_FILE} untouched.", file=sys.stderr)
-        return True, []
+        raise CorruptSchedulesError(
+            f"Cannot read schedules ({exc}). Leaving {SCHEDULES_FILE} untouched; fix or move it to recover."
+        ) from exc
     if not isinstance(data, dict):
-        print(f"WARNING: Invalid schedules format in {SCHEDULES_FILE}.", file=sys.stderr)
-        return True, []
-    scheduler_enabled = bool(data.get("scheduler_enabled", True))
+        raise CorruptSchedulesError(
+            f"Invalid schedules format in {SCHEDULES_FILE} (expected JSON object). Leaving file untouched."
+        )
+    raw_enabled = data.get("scheduler_enabled", True)
+    if not isinstance(raw_enabled, bool):
+        raise CorruptSchedulesError(
+            f"Invalid scheduler_enabled in {SCHEDULES_FILE} (expected boolean). Leaving file untouched."
+        )
     raw_list = data.get("schedules")
     if not isinstance(raw_list, list):
-        print(f"WARNING: Invalid schedules format in {SCHEDULES_FILE}.", file=sys.stderr)
-        return scheduler_enabled, []
+        raise CorruptSchedulesError(
+            f"Invalid schedules list in {SCHEDULES_FILE}. Leaving file untouched."
+        )
     out: list[dict] = []
     seen: set[str] = set()
-    for item in raw_list:
+    for idx, item in enumerate(raw_list):
         try:
             clean = validate_schedule(item)
         except ValueError as exc:
-            print(f"WARNING: Skipping invalid schedule entry: {exc}", file=sys.stderr)
-            continue
+            raise CorruptSchedulesError(
+                f"Corrupt schedule entry #{idx} in {SCHEDULES_FILE}: {exc}. Leaving file untouched."
+            ) from exc
         if clean["id"] in seen:
-            continue
+            raise CorruptSchedulesError(
+                f"Duplicate schedule id '{clean['id']}' in {SCHEDULES_FILE}. Leaving file untouched."
+            )
         seen.add(clean["id"])
         out.append(clean)
-    return scheduler_enabled, out
+    return raw_enabled, out
 
 
 def _write_store_unlocked(scheduler_enabled: bool, schedules: list[dict]) -> None:
@@ -891,6 +1075,23 @@ def set_schedule_enabled(schedule_id: str, enabled: bool) -> dict:
     raise ValueError(f"Schedule '{schedule_id}' not found.")
 
 
+def approve_schedule(schedule_id: str, *, enable: bool = True) -> dict:
+    """Mark an agent-created schedule as owner-approved (and optionally enabled)."""
+    with _file_lock(SCHEDULES_FILE):
+        master_on, existing = _read_store_unlocked()
+        for idx, item in enumerate(existing):
+            if item["id"] == schedule_id:
+                updated = dict(item)
+                updated["approved"] = True
+                if enable:
+                    updated["enabled"] = True
+                updated["updated_at"] = _utc_now_iso()
+                existing[idx] = updated
+                _write_store_unlocked(master_on, existing)
+                return updated
+    raise ValueError(f"Schedule '{schedule_id}' not found.")
+
+
 def load_schedule_state() -> dict:
     if not SCHEDULE_STATE_FILE.is_file() or SCHEDULE_STATE_FILE.is_symlink():
         return {}
@@ -974,6 +1175,7 @@ def detect_scheduler_backend(override: str = "auto") -> str:
                 capture_output=True,
                 text=True,
                 timeout=5,
+                env=_scheduler_child_env(),
             )
             if res.returncode == 0:
                 return "systemd"
@@ -1141,20 +1343,30 @@ def _sync_systemd(
 ) -> dict:
     unit_dir = _systemd_unit_dir()
     unit_dir.mkdir(parents=True, exist_ok=True)
-    enabled = [s for s in schedules if s["enabled"]]
-    enabled_ids = {s["id"] for s in enabled}
+    child_env = _scheduler_child_env()
+    enabled = [s for s in schedules if s["enabled"] and s.get("approved", True)]
+    compiled: dict[str, tuple[str, str]] = {}
     synced: list[str] = []
     removed: list[str] = []
     warnings: list[str] = []
 
     for sched in enabled:
         sid = sched["id"]
+        try:
+            compiled[sid] = (
+                compile_systemd_service(sched, python_exe, harness_cli_path),
+                compile_systemd_timer(sched),
+            )
+        except ValueError as exc:
+            warnings.append(f"compile {sid}: {exc}")
+
+    for sid, (svc_text, tmr_text) in compiled.items():
         svc_path = unit_dir / f"harness-schedule-{sid}.service"
         tmr_path = unit_dir / f"harness-schedule-{sid}.timer"
-        _atomic_write(svc_path, compile_systemd_service(sched, python_exe, harness_cli_path), 0o644)
-        _atomic_write(tmr_path, compile_systemd_timer(sched), 0o644)
-        synced.append(sid)
+        _atomic_write(svc_path, svc_text, 0o644)
+        _atomic_write(tmr_path, tmr_text, 0o644)
 
+    target_ids = set(compiled)
     existing_managed: set[str] = set()
     for p in unit_dir.glob("harness-schedule-*.timer"):
         if _is_managed_unit(p):
@@ -1163,18 +1375,26 @@ def _sync_systemd(
         if _is_managed_unit(p):
             existing_managed.add(p.name[len("harness-schedule-") : -len(".service")])
 
-    stale_ids = sorted(existing_managed - enabled_ids)
+    stale_ids = sorted(existing_managed - target_ids)
     for sid in stale_ids:
         res = subprocess.run(
             ["systemctl", "--user", "disable", "--now", f"harness-schedule-{sid}.timer"],
             capture_output=True,
             text=True,
             timeout=15,
+            env=child_env,
         )
         if res.returncode != 0 and res.stderr.strip():
             # Not loaded/enabled is harmless during removal
             if "not loaded" not in res.stderr.lower() and "no such file" not in res.stderr.lower():
                 warnings.append(f"disable {sid}: {res.stderr.strip()}")
+        subprocess.run(
+            ["systemctl", "--user", "stop", f"harness-schedule-{sid}.timer", f"harness-schedule-{sid}.service"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            env=child_env,
+        )
         for suffix in (".timer", ".service"):
             path = unit_dir / f"harness-schedule-{sid}{suffix}"
             if _is_managed_unit(path):
@@ -1187,19 +1407,54 @@ def _sync_systemd(
         capture_output=True,
         text=True,
         timeout=15,
+        env=child_env,
     )
     if reload_res.returncode != 0:
         warnings.append(f"systemctl daemon-reload failed: {reload_res.stderr.strip()}")
+    if stale_ids:
+        subprocess.run(
+            ["systemctl", "--user", "reset-failed"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            env=child_env,
+        )
 
-    for sid in synced:
+    rolled_back = False
+    for sid in compiled:
         en_res = subprocess.run(
             ["systemctl", "--user", "enable", "--now", f"harness-schedule-{sid}.timer"],
             capture_output=True,
             text=True,
             timeout=15,
+            env=child_env,
         )
-        if en_res.returncode != 0:
-            warnings.append(f"enable {sid}: {en_res.stderr.strip()}")
+        if en_res.returncode == 0:
+            synced.append(sid)
+        else:
+            warnings.append(f"enable {sid}: {en_res.stderr.strip() or en_res.stdout.strip()}")
+            # Roll back failed unit so no stale/partial timer remains on disk.
+            subprocess.run(
+                ["systemctl", "--user", "disable", "--now", f"harness-schedule-{sid}.timer"],
+                capture_output=True,
+                text=True,
+                timeout=15,
+                env=child_env,
+            )
+            for suffix in (".timer", ".service"):
+                path = unit_dir / f"harness-schedule-{sid}{suffix}"
+                if _is_managed_unit(path):
+                    with contextlib.suppress(OSError):
+                        path.unlink()
+            rolled_back = True
+    if rolled_back:
+        subprocess.run(
+            ["systemctl", "--user", "daemon-reload"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            env=child_env,
+        )
 
     return {
         "backend": "systemd",
@@ -1227,6 +1482,7 @@ def get_next_runs_systemd(ids: list[str]) -> dict[str, str]:
                 capture_output=True,
                 text=True,
                 timeout=5,
+                env=_scheduler_child_env(),
             )
             if res.returncode == 0 and res.stdout.strip():
                 out[sid] = res.stdout.strip()
@@ -1301,26 +1557,28 @@ def _sync_crontab(
     python_exe: str,
     harness_cli_path: Path,
 ) -> dict:
-    enabled = [s for s in schedules if s["enabled"]]
+    child_env = _scheduler_child_env()
+    enabled = [s for s in schedules if s["enabled"] and s.get("approved", True)]
     warnings: list[str] = []
     managed_lines: list[str] = []
     synced: list[str] = []
-    SCHEDULE_LOGS_DIR.mkdir(parents=True, exist_ok=True)
-    if os.name != "nt":
-        with contextlib.suppress(OSError):
-            os.chmod(SCHEDULE_LOGS_DIR, 0o700)
-    cron_log = SCHEDULE_LOGS_DIR / "cron.log"
     for sched in enabled:
-        expr = compile_cron5(sched["schedule"])
+        sid = sched["id"]
+        try:
+            expr = compile_cron5(sched["schedule"])
+        except ValueError as exc:
+            warnings.append(f"compile {sid}: {exc}")
+            continue
+        # harness_cli.py writes its own safe private redacted log per run; avoid predictable cron.log appends.
         cmd = (
             f"{shlex.quote(python_exe)} {shlex.quote(str(harness_cli_path))} "
-            f"schedule run {shlex.quote(sched['id'])} "
-            f">> {shlex.quote(str(cron_log))} 2>&1"
+            f"schedule run {shlex.quote(sid)} "
+            f">/dev/null 2>&1"
         )
         managed_lines.append(f"{expr} {cmd}")
-        synced.append(sched["id"])
+        synced.append(sid)
 
-    cur = subprocess.run(["crontab", "-l"], capture_output=True, text=True, timeout=10)
+    cur = subprocess.run(["crontab", "-l"], capture_output=True, text=True, timeout=10, env=child_env)
     if cur.returncode == 0:
         existing = cur.stdout
     elif "no crontab" in (cur.stderr or "").lower() or "no crontab" in (cur.stdout or "").lower():
@@ -1330,8 +1588,8 @@ def _sync_crontab(
 
     updated = _update_crontab_block(existing, managed_lines)
     if not updated and not existing.strip():
-        return {"backend": "cron", "enabled": 0, "synced": [], "removed": [], "warnings": warnings}
-    proc = subprocess.run(["crontab", "-"], input=updated, capture_output=True, text=True, timeout=10)
+        return {"backend": "cron", "enabled": len(enabled), "synced": [], "removed": [], "warnings": warnings}
+    proc = subprocess.run(["crontab", "-"], input=updated, capture_output=True, text=True, timeout=10, env=child_env)
     if proc.returncode != 0:
         raise RuntimeError(f"Failed to update crontab: {proc.stderr.strip() or proc.stdout.strip()}")
     return {"backend": "cron", "enabled": len(enabled), "synced": synced, "removed": [], "warnings": warnings}
@@ -1474,8 +1732,8 @@ def _sync_windows(
     python_exe: str,
     harness_cli_path: Path,
 ) -> dict:
-    enabled = [s for s in schedules if s["enabled"]]
-    enabled_ids = {s["id"] for s in enabled}
+    child_env = _scheduler_child_env()
+    enabled = [s for s in schedules if s["enabled"] and s.get("approved", True)]
     synced: list[str] = []
     removed: list[str] = []
     warnings: list[str] = []
@@ -1486,6 +1744,7 @@ def _sync_windows(
         capture_output=True,
         text=True,
         timeout=15,
+        env=child_env,
     )
     if q_res.returncode == 0:
         for row in csv.reader(io.StringIO(q_res.stdout)):
@@ -1499,7 +1758,11 @@ def _sync_windows(
 
     for sched in enabled:
         sid = sched["id"]
-        xml_text = compile_windows_task_xml(sched, python_exe, harness_cli_path)
+        try:
+            xml_text = compile_windows_task_xml(sched, python_exe, harness_cli_path)
+        except ValueError as exc:
+            warnings.append(f"compile {sid}: {exc}")
+            continue
         fd, tmp_name = tempfile.mkstemp(prefix=f"harness-{sid}-", suffix=".xml")
         tmp_path = Path(tmp_name)
         try:
@@ -1510,6 +1773,7 @@ def _sync_windows(
                 capture_output=True,
                 text=True,
                 timeout=15,
+                env=child_env,
             )
             if res.returncode == 0:
                 synced.append(sid)
@@ -1519,12 +1783,14 @@ def _sync_windows(
             with contextlib.suppress(OSError):
                 tmp_path.unlink()
 
-    for sid in sorted(existing_ids - enabled_ids):
+    synced_set = set(synced)
+    for sid in sorted(existing_ids - synced_set):
         res = subprocess.run(
             ["schtasks", "/Delete", "/TN", f"{WIN_TASK_FOLDER}{sid}", "/F"],
             capture_output=True,
             text=True,
             timeout=15,
+            env=child_env,
         )
         if res.returncode == 0:
             removed.append(sid)
@@ -1548,35 +1814,44 @@ def sync_os_scheduler(
     backend: str = "auto",
     scheduler_enabled: Optional[bool] = None,
 ) -> dict:
-    """Sync enabled Harness schedules to the detected OS scheduler."""
-    chosen = detect_scheduler_backend(backend)
-    all_scheds = load_schedules() if schedules is None else [validate_schedule(s) for s in schedules]
-    master_on = is_scheduler_enabled() if scheduler_enabled is None else bool(scheduler_enabled)
-    saved_enabled = sum(1 for s in all_scheds if s["enabled"])
-    if chosen == "none":
-        return {
-            "backend": "none",
-            "scheduler_enabled": master_on,
-            "saved_enabled": saved_enabled,
-            "enabled": saved_enabled if master_on else 0,
-            "synced": [],
-            "removed": [],
-            "warnings": ["No OS scheduler backend detected; schedules are saved in schedules.json only."],
-        }
-    py_exe = python_exe or sys.executable
-    cli_path = (harness_cli_path or (Path(__file__).resolve().parent / "harness_cli.py")).resolve()
-    effective_scheds = all_scheds if master_on else []
-    if chosen == "systemd":
-        res = _sync_systemd(effective_scheds, py_exe, cli_path)
-    elif chosen == "cron":
-        res = _sync_crontab(effective_scheds, py_exe, cli_path)
-    elif chosen == "windows":
-        res = _sync_windows(effective_scheds, py_exe, cli_path)
-    else:
-        raise ValueError(f"Unsupported backend: {chosen}")
-    res["scheduler_enabled"] = master_on
-    res["saved_enabled"] = saved_enabled
-    return res
+    """Sync enabled, owner-approved Harness schedules to the detected OS scheduler."""
+    with _file_lock(SCHEDULES_FILE):
+        chosen = detect_scheduler_backend(backend)
+        if schedules is None:
+            master_from_store, all_scheds = _read_store_unlocked()
+        else:
+            master_from_store = None
+            all_scheds = [validate_schedule(s) for s in schedules]
+        if scheduler_enabled is None:
+            master_on = is_scheduler_enabled() if master_from_store is None else master_from_store
+        else:
+            master_on = bool(scheduler_enabled)
+        runnable = [s for s in all_scheds if s["enabled"] and s.get("approved", True)]
+        saved_enabled = len(runnable)
+        if chosen == "none":
+            return {
+                "backend": "none",
+                "scheduler_enabled": master_on,
+                "saved_enabled": saved_enabled,
+                "enabled": saved_enabled if master_on else 0,
+                "synced": [],
+                "removed": [],
+                "warnings": ["No OS scheduler backend detected; schedules are saved in schedules.json only."],
+            }
+        py_exe = python_exe or sys.executable
+        cli_path = (harness_cli_path or (Path(__file__).resolve().parent / "harness_cli.py")).resolve()
+        effective_scheds = runnable if master_on else []
+        if chosen == "systemd":
+            res = _sync_systemd(effective_scheds, py_exe, cli_path)
+        elif chosen == "cron":
+            res = _sync_crontab(effective_scheds, py_exe, cli_path)
+        elif chosen == "windows":
+            res = _sync_windows(effective_scheds, py_exe, cli_path)
+        else:
+            raise ValueError(f"Unsupported backend: {chosen}")
+        res["scheduler_enabled"] = master_on
+        res["saved_enabled"] = saved_enabled
+        return res
 
 
 def preview_os_trigger(spec: dict, backend: str = "auto") -> str:
@@ -1693,9 +1968,29 @@ def _read_prompt_arg(args: argparse.Namespace) -> Optional[str]:
         raise ValueError("Pass either --prompt or --prompt-file, not both.")
     if args.prompt_file is not None:
         p = Path(args.prompt_file).expanduser()
-        if not p.is_file() or p.is_symlink():
-            raise ValueError(f"Prompt file not found or is a symlink: {p}")
-        return p.read_text(encoding="utf-8")
+        if p.is_symlink():
+            raise ValueError(f"Refusing symlinked prompt file: {p}")
+        resolved = p.resolve()
+        if _is_protected_prompt_path(p) or _is_protected_prompt_path(resolved):
+            raise ValueError(f"Refusing to read prompt from protected secret file: {p}")
+        if not p.is_file():
+            raise ValueError(f"Prompt file not found: {p}")
+        try:
+            st = os.lstat(p)
+        except OSError as exc:
+            raise ValueError(f"Cannot inspect prompt file '{p}': {exc}") from exc
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Prompt file must be a regular non-symlink file: {p}")
+        if st.st_nlink > 1:
+            raise ValueError(f"Refusing hard-linked prompt file: {p}")
+        if st.st_size > MAX_PROMPT_CHARS * 4:
+            raise ValueError(f"Prompt file exceeds maximum allowed size: {p}")
+        text = p.read_text(encoding="utf-8")
+        if redact_output(text) != text:
+            raise ValueError(
+                "Prompt file appears to contain secret/credential material; remove secrets before scheduling."
+            )
+        return text
     return args.prompt
 
 
@@ -1724,7 +2019,10 @@ def _format_schedule_table(schedules: list[dict], state: dict, next_runs: dict[s
         "-" * 92,
     ]
     for s in schedules:
-        on = "yes" if s["enabled"] else "no"
+        if not s.get("approved", True):
+            on = "PEND"
+        else:
+            on = "yes" if s["enabled"] else "no"
         when = describe_schedule(s["schedule"])
         if s.get("run_when") == "session_only":
             when += " [session]"
@@ -1744,6 +2042,7 @@ def run_schedule_cli(
     argv: list[str],
     *,
     allow_run: bool = True,
+    agent_mode: bool = False,
     run_handler: Optional[Callable[[str, bool], int]] = None,
     sync_cli_path: Optional[Path] = None,
     allowed_stacks: Optional[set[str]] = None,
@@ -1790,6 +2089,12 @@ def run_schedule_cli(
     sub.add_parser("pause", help="Turn off all OS timers without deleting saved schedules")
     sub.add_parser("resume", help="Re-enable OS timers for saved enabled schedules")
 
+    if allow_run and not agent_mode:
+        p_app = sub.add_parser("approve", help="Approve and enable a pending agent-created schedule")
+        p_app.add_argument("id", help="Schedule id")
+        p_app.add_argument("-y", "--yes", action="store_true", help="Skip confirmation prompt")
+        p_app.add_argument("--no-enable", dest="no_enable", action="store_true", help="Approve without enabling yet")
+
     if allow_run:
         p_run = sub.add_parser("run", help="Execute a scheduled task now")
         p_run.add_argument("id", help="Schedule id")
@@ -1816,17 +2121,18 @@ def run_schedule_cli(
             state = load_schedule_state()
             backend = detect_scheduler_backend()
             next_runs = (
-                get_next_runs_systemd([s["id"] for s in schedules if s["enabled"]])
+                get_next_runs_systemd([s["id"] for s in schedules if s["enabled"] and s.get("approved", True)])
                 if master_on and backend == "systemd"
                 else {}
             )
             if args.json:
+                safe_schedules = [{**s, "prompt": redact_output(s["prompt"])} for s in schedules]
                 print(
                     json.dumps(
                         {
                             "backend": backend,
                             "scheduler_enabled": master_on,
-                            "schedules": schedules,
+                            "schedules": safe_schedules,
                             "state": state,
                             "next_runs": next_runs,
                         },
@@ -1845,12 +2151,15 @@ def run_schedule_cli(
                 print(f"ERROR: Schedule '{args.id}' not found.", file=sys.stderr)
                 return 1
             state = load_schedule_state().get(args.id, {})
+            safe_sched = {**sched, "prompt": redact_output(sched["prompt"])}
             if args.json:
-                print(json.dumps({"schedule": sched, "state": state}, indent=2))
+                print(json.dumps({"schedule": safe_sched, "state": state}, indent=2))
             else:
                 print(f"ID:       {sched['id']}")
                 print(f"Name:     {sched['name']}")
+                print(f"Approved: {'yes' if sched.get('approved', True) else 'NO (pending owner approval)'}")
                 print(f"Enabled:  {'yes' if sched['enabled'] else 'no'}")
+                print(f"Created:  {sched.get('created_by', 'owner')}")
                 print(f"When:     {describe_schedule(sched['schedule'])}")
                 print(f"Project:  {sched['project']}")
                 print(f"Stack:    {sched['stack']} ({sched['exec_mode']})")
@@ -1866,7 +2175,7 @@ def run_schedule_cli(
                 print(f"Limits:   timeout={sched['timeout_minutes']}m, max_steps={sched['max_steps']}")
                 if state:
                     print(f"Last run: {state.get('status', '-')} ({state.get('last_finished_at') or state.get('last_started_at') or '-'})")
-                print(f"\nPrompt:\n{sched['prompt']}")
+                print(f"\nPrompt:\n{safe_sched['prompt']}")
             return 0
 
         if action == "add":
@@ -1883,7 +2192,9 @@ def run_schedule_cli(
             entry = {
                 "id": args.schedule_id or "",
                 "name": name,
-                "enabled": not args.disabled,
+                "enabled": False if agent_mode else (not args.disabled),
+                "approved": not agent_mode,
+                "created_by": "agent" if agent_mode else "owner",
                 "schedule": timing,
                 "project": project,
                 "prompt": prompt,
@@ -1908,9 +2219,16 @@ def run_schedule_cli(
                 if proj_path.is_dir() and not trust_checker(proj_path):
                     print("WARNING: Project is not yet trusted; unattended runs will fail until approved.", file=sys.stderr)
             saved = upsert_schedule(clean, allowed_stacks=allowed_stacks)
-            sync_res = sync_os_scheduler(harness_cli_path=sync_cli_path)
-            print(f"Created schedule '{saved['id']}' ({describe_schedule(saved['schedule'])}).")
-            _print_sync_result(sync_res)
+            if agent_mode:
+                print(
+                    f"Created schedule '{saved['id']}' ({describe_schedule(saved['schedule'])}) "
+                    "as PENDING OWNER APPROVAL (disabled; not synced to OS scheduler)."
+                )
+                print(f"Owner must run 'harness schedule approve {saved['id']}' or approve it in the Schedules tab.")
+            else:
+                sync_res = sync_os_scheduler(harness_cli_path=sync_cli_path)
+                print(f"Created schedule '{saved['id']}' ({describe_schedule(saved['schedule'])}).")
+                _print_sync_result(sync_res)
             return 0
 
         if action == "edit":
@@ -1949,17 +2267,72 @@ def run_schedule_cli(
                 updated["timeout_minutes"] = args.timeout
             if args.max_steps is not None:
                 updated["max_steps"] = args.max_steps
-            if args.enable:
+            if agent_mode:
+                updated["approved"] = False
+                updated["enabled"] = False
+                updated["created_by"] = "agent"
+            elif args.enable:
+                if not updated.get("approved", True):
+                    raise ValueError(
+                        f"Schedule '{args.id}' is pending owner approval. Run 'harness schedule approve {args.id}' first."
+                    )
                 updated["enabled"] = True
             elif args.disable:
                 updated["enabled"] = False
             saved = upsert_schedule(updated, allowed_stacks=allowed_stacks)
             sync_res = sync_os_scheduler(harness_cli_path=sync_cli_path)
-            print(f"Updated schedule '{saved['id']}' ({describe_schedule(saved['schedule'])}).")
+            if agent_mode:
+                print(
+                    f"Updated schedule '{saved['id']}' ({describe_schedule(saved['schedule'])}) "
+                    "as PENDING OWNER APPROVAL (disabled until owner re-approves)."
+                )
+            else:
+                print(f"Updated schedule '{saved['id']}' ({describe_schedule(saved['schedule'])}).")
+            _print_sync_result(sync_res)
+            return 0
+
+        if action == "approve" and allow_run and not agent_mode:
+            existing = get_schedule(args.id)
+            if existing is None:
+                print(f"ERROR: Schedule '{args.id}' not found.", file=sys.stderr)
+                return 1
+            if not args.yes:
+                print(f"ID:       {existing['id']}")
+                print(f"Name:     {existing['name']}")
+                print(f"When:     {describe_schedule(existing['schedule'])}")
+                print(f"Project:  {existing['project']}")
+                print(f"Stack:    {existing['stack']}/{existing['mode']} ({existing['exec_mode']})")
+                print(f"Limits:   timeout={existing['timeout_minutes']}m, max_steps={existing['max_steps']}")
+                print(f"\nPrompt:\n{redact_output(existing['prompt'])}\n")
+                if not sys.stdin.isatty():
+                    print(
+                        f"ERROR: Pass --yes to approve '{args.id}' non-interactively.",
+                        file=sys.stderr,
+                    )
+                    return 1
+                ans = input(f"Approve schedule '{args.id}'? [y/N]: ").strip().lower()
+                if ans not in ("y", "yes"):
+                    print("Cancelled.")
+                    return 0
+            saved = approve_schedule(args.id, enable=not args.no_enable)
+            sync_res = sync_os_scheduler(harness_cli_path=sync_cli_path)
+            state_lbl = "approved and enabled" if saved["enabled"] else "approved (still disabled)"
+            print(f"Schedule '{saved['id']}' {state_lbl}.")
             _print_sync_result(sync_res)
             return 0
 
         if action == "enable":
+            existing = get_schedule(args.id)
+            if existing is None:
+                print(f"ERROR: Schedule '{args.id}' not found.", file=sys.stderr)
+                return 1
+            if not existing.get("approved", True):
+                print(
+                    f"ERROR: Schedule '{args.id}' is pending owner approval and cannot be enabled yet. "
+                    f"Owner must run 'harness schedule approve {args.id}'.",
+                    file=sys.stderr,
+                )
+                return 1
             saved = set_schedule_enabled(args.id, True)
             sync_res = sync_os_scheduler(harness_cli_path=sync_cli_path)
             print(f"Enabled schedule '{saved['id']}'.")
@@ -2018,6 +2391,9 @@ def run_schedule_cli(
             return 0
 
         if action == "resume":
+            if agent_mode:
+                print("ERROR: 'resume' is owner-only; run 'harness schedule resume' directly.", file=sys.stderr)
+                return 1
             set_scheduler_enabled(True)
             sync_res = sync_os_scheduler(harness_cli_path=sync_cli_path)
             print("Schedule timer resumed.")

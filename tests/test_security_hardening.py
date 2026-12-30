@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Regression tests for the security and state-hardening batch (#30, #32, #34, #35, #37, #38).
+"""Regression tests for the security and state-hardening batch (#30, #32, #34, #35, #37, #38, #40–42).
 
 All data is mock data in temporary HOME directories; nothing contacts a network.
 """
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import importlib.machinery
 import importlib.util
@@ -141,16 +142,27 @@ class TestScopedTools(TempHome):
             self.assertFalse([r for r in shell if "bin/" in r], name)
 
     def test_stock_agents_deny_secrets_and_lint_clean(self) -> None:  # #34
-        for path in AGENTS.glob("*.md"):
+        paths = list(AGENTS.glob("*.md"))
+        self.assertEqual(len(paths), 10)
+        for path in paths:
             _, lines, _, _, _ = cli.split_agent(path.read_text())
             rules = [(r["action"], r["resource"], r["effect"]) for r in cli.read_rules(lines)["rules"]]
-            for tool in ("read", "glob", "grep"):
-                if (tool, "*", "allow") in rules:
+            for tool in ("read", "glob", "grep", "edit"):
+                if any(t == tool and effect == "allow" for t, _, effect in rules):
                     for res in ("*.envrc", "*credentials.json", "*.aws/credentials*", "*id_rsa*", "*.pem",
                                 "*credentials*.json", "*.aws/*", "*.aws/config*", "*.docker/config.json*",
                                 "*.netrc", "*.npmrc", "*.pypirc", "*service-account*.json",
-                                "*service_account*.json"):
+                                "*service_account*.json", "*.kube/config*", "*.kube/*config*", "*.config/gh/hosts.yml*",
+                                "*.config/gh/hosts.yaml*", "*.git-credentials*", "*.gnupg/*", "*private-keys-v1.d/*",
+                                "*terraform.tfstate*", "*.tfstate", "*.tfstate.*", "*secrets.yaml", "*secrets.yml",
+                                "*secrets.json", "*secrets.toml", "*secret.yaml", "*secret.yml", "*secret.json",
+                                "*token.txt", "*tokens.txt", "*api_key.txt", "*apikey.txt", "*api-key.txt",
+                                "*wallet.dat", "*.wallet", "*.kdbx", "*.keystore", "credentials", "*/credentials",
+                                "*firebase-adminsdk*.json", "*firebase_adminsdk*.json"):
                         self.assertIn((tool, res, "deny"), rules, path.name)
+                    if (tool, "*", "allow") in rules:
+                        for res in ("*id_*.pub", "*.env.example"):
+                            self.assertIn((tool, res, "allow"), rules, path.name)
             self.assertFalse([p for p in cli._permission_blockers(path) if "without later" in p], path.name)
             cli.lint_markdown(path, path.read_text())
 
@@ -197,6 +209,74 @@ class TestScopedTools(TempHome):
             self.assertIn(f"python3 {cli.WORKSPACE / 'bin' / 'harness-schedule'} *", grants)
             if target != cli.WORKSPACE:
                 self.assertIn("mcp", seen["file"])  # the Harness opencode.jsonc is still applied
+
+
+ENV_KEY = "az?>wxy+98/AK"
+PROFILE_KEY = "plainliteralkey42"
+HARMLESS = ["max_tokens: 4096", "pass: true", "Increase token limit for docs", "token usage 42",
+            "id_rsa.pub", "docker run -p 1234", "git -u upstream", "--password --verbose"]
+
+
+def redaction_cases():
+    for field in ("client_assertion passphrase pass_phrase encryption_key encrypt_key signing_key sign_key "
+                  "signing_secret session_cookie auth_cookie sshpass api_token private_token session_id csrf_token").split():
+        yield f"{field}=zztop"
+        yield json.dumps({field: "zztop"})
+    yield from ["Cookie: a=abc; sess=zztop", "Set-Cookie: sess=zztop; Path=/; HttpOnly; Secure",
+                '{"cookie": "sid=zztop"}', '{"set-cookie": "sid=zztop"}', "Authorization: ApiKey zztop",
+                'Authorization: Digest username="somebody", response="zztop"', "Authorization: Custom zztop",
+                "sshpass -p zztop", "sshpass -pzztop", 'sshpass -p "a zztop"', "sshpass -p 'a zztop'",
+                "docker login -p zztop", "podman login -pzztop", "docker login --password=zztop"]
+    for flag in ("-u", "--user", "-U", "--proxy-user", "-b", "--cookie", "--oauth2-bearer"):
+        yield f'curl {flag} "user:a zztop"'
+        if flag.startswith("--"):
+            yield f"curl {flag}=user:zztop"
+    for flag in "password passwd passphrase api-key token secret auth-token access-token client-secret".split():
+        yield f"cmd --{flag} zztop"
+        yield f"cmd --{flag}='a zztop'"
+
+
+def transformed_keys():
+    for key in (PROFILE_KEY, ENV_KEY):
+        yield key
+        yield " ".join(key)
+        yield key[:3] + "\t\n" + key[3:]
+        yield "".join(f"%{b:02X}" for b in key.encode())
+        yield "".join(f"%{b:02x}" if i % 2 else chr(b) for i, b in enumerate(key.encode()))
+        yield key[::-1]
+        yield key.encode().hex().upper()
+        for encode in (base64.b64encode, base64.urlsafe_b64encode):
+            for suffix in ("", "\n", "\r\n"):
+                encoded = encode((key + suffix).encode()).decode()
+                yield encoded
+                yield encoded.rstrip("=")
+                yield "\n".join(encoded[i:i + 5] for i in range(0, len(encoded), 5))
+            for prefix in ("a", "API_KEY=", "abc"):
+                yield encode((prefix + key + ":extra").encode()).decode()
+
+
+class TestSavedKeys(TempHome):
+    def test_trace_transformed_keys(self):
+        (self.config / "api-profiles.json").write_text(json.dumps({"profiles": [{"api_key": PROFILE_KEY}]}))
+        (self.config / "cloud-coder.env").write_text(f"export CLOUD_CODER_API_KEY='{ENV_KEY}'\n")
+        trace = load_session_trace()
+        for form in transformed_keys():
+            with self.subTest(form=form):
+                self.assertIn("[REDACTED]", trace.redact(form))
+
+    def test_trace_refuses_symlinks_and_placeholders(self):
+        (self.tmp / "other").write_text("CLOUD_CODER_API_KEY=unsafekey")
+        (self.config / "cloud-coder.env").symlink_to(self.tmp / "other")
+        (self.config / "api-profiles.json").write_text('{"profiles":[{"api_key":"PASTE_YOUR_KEY_HERE"}]}')
+        self.assertEqual(list(load_session_trace()._load_key_literals()), [])
+
+    def test_trace_fields_headers_and_cli(self):
+        trace = load_session_trace()
+        for case in redaction_cases():
+            with self.subTest(case=case):
+                self.assertNotIn("zztop", trace.redact(case))
+        for case in HARMLESS:
+            self.assertEqual(trace.redact(case), case)
 
 
 class TestSessionTraceRedaction(unittest.TestCase):  # #37
@@ -305,6 +385,7 @@ class TestPlugin(unittest.TestCase):  # #32, #34, #37
         (cls.home / ".config" / "opencode").mkdir(parents=True)
         (cls.home / ".config" / "opencode" / "api-profiles.json").write_text(
             '{"profiles":[{"api_key":"plainliteralkey42"}]}')
+        (cls.home / ".config" / "opencode" / "cloud-coder.env").write_text(f"CLOUD_CODER_API_KEY={ENV_KEY}\n")
         cls.project = root / "project"
         (cls.project / ".aws").mkdir(parents=True)
         (cls.project / "bin").mkdir()
@@ -313,6 +394,10 @@ class TestPlugin(unittest.TestCase):  # #32, #34, #37
                            "id_rsa": cls.pem, "id_rsa.pub": "ssh-rsa AAAA", "notes.txt": cls.pem,
                            "plain.txt": "hi", "bin/harness-doc": "#!/bin/sh\n", "bin/session-trace": "#!/bin/sh\n"}.items():
             (cls.project / name).write_text(body)
+        (cls.project / "hardlink.txt").hardlink_to(cls.project / ".env")
+        (cls.project / "credentials.ts").write_text("export {}")
+        (cls.project / "src").mkdir()
+        (cls.project / "src/main.py").write_text("print(42)")
         (cls.project / "link.txt").symlink_to(".env")
         (cls.project / "sub").mkdir()
         (cls.project / "sub" / ".env.example").symlink_to("../.env")
@@ -323,9 +408,23 @@ class TestPlugin(unittest.TestCase):  # #32, #34, #37
         (cls.project / "realdir").mkdir()
         (cls.project / "realdir" / ".env").write_text("K=v")
         (cls.project / "realdir" / "secret_link").symlink_to(".env")
-        cls.secrets = ("link.txt", "sub/.env.example", "dangling/.env.example", ".env", ".envrc",
+        cls.alternate = (
+            ".kube/config", ".kube/myconfig2", ".config/gh/hosts.yml", "gh/hosts.yaml", ".git-credentials",
+            ".git-credentials.old", ".gnupg/private-keys-v1.d/key", ".gnupg/key", "private-keys-v1.d/x",
+            "terraform.tfstate", "prod.tfstate.backup", "prod.tfstate", "secrets.yaml", "secrets.yml",
+            "secrets.json", "secrets.toml", "secret.txt", "secret.json", "secret.yaml", "dev.secrets.toml",
+            "token.txt", "tokens.txt", "api_key.txt", "api-key.txt", "apikey.txt", "auth_token.txt",
+            "access_token.txt", "password.txt", "passwords.txt", "wallet.dat", "db.wallet", "db.keystore",
+            "db.kdbx", "etc/credentials", "credentials.ini", "credentials.cfg", "credentials.yaml",
+            "credentials.yml", "credentials.toml", "credentials.txt", "app-firebase-adminsdk-prod.json",
+            "abc_firebase_adminsdk.json")
+        for name in cls.alternate:
+            path = cls.project / name
+            path.parent.mkdir(exist_ok=True, parents=True)
+            path.write_text("opaque")
+        cls.secrets = cls.alternate + ("hardlink.txt", "link.txt", "sub/.env.example", "dangling/.env.example", ".env", ".envrc",
                        "credentials.json", ".aws/credentials", "id_rsa")
-        cls.allowed = ("real/.env.example", "id_rsa.pub", "plain.txt")
+        cls.allowed = ("credentials.ts", "real/.env.example", "id_rsa.pub", "plain.txt")
 
     def run_hooks(self, calls, install=REPO_ROOT):
         env = {**os.environ, "HOME": str(self.home), "HARNESS_INSTALL_DIR": str(install)}
@@ -410,6 +509,71 @@ class TestPlugin(unittest.TestCase):  # #32, #34, #37
         for command, result in zip((*blocked, *fine), results):
             with self.subTest(command=command):
                 self.assertEqual("error" in result, command in blocked, result)
+
+    def test_aliases_and_alternate_names(self):
+        for name, source, body in (("home-link", ".ssh/id_rsa", "opaque"), ("env-link", "a", "DB_HOST=foo"),
+                                   ("secret-link", "b", 'passphrase="abc"'), ("key-link", "c", self.pem),
+                                   ("clean-link", "d", "plain text")):
+            path = self.home / source
+            path.parent.mkdir(exist_ok=True)
+            path.write_text(body)
+            (self.project / name).hardlink_to(path)
+        blocked = [*self.alternate, "hardlink.txt", "home-link", "env-link", "secret-link", "key-link",
+                   "*.tfstate", "*firebase-adminsdk*.json", "credentials"]
+        fine = ["clean-link", "credentials.ts", "credentials.py", "*.yaml", "*.json", "*.txt", "*",
+                "**/*.ts", "package.json", "config.yaml"]
+        for tool, key in (("glob", "pattern"), ("grep", "include")):
+            results = self.run_hooks([self.before(tool, **{key: g}) for g in blocked + fine])
+            for name, result in zip(blocked + fine, results):
+                self.assertEqual("error" in result, name in blocked, (tool, name, result))
+        self.assert_shell([f"cat {name}" for name in blocked] + ["cat .kube", "cat .gnupg", "env cat credentials"],
+                          ["cat credentials.ts", "cat clean-link", 'git commit -m "fix credentials"'])
+
+    def test_recursive_sweeps(self):
+        with tempfile.TemporaryDirectory(dir=self.project) as tmp:
+            target = Path(tmp)
+            (target / ".env").write_text("K=x")
+            (target / "omit").write_text(".env*\n")
+            self.assert_shell([
+                "grep -r .", "grep -rni pattern .", "egrep -R pattern ..", "fgrep -d recurse pattern .",
+                "grep --directories=recurse pattern .", "rg --hidden pattern", "ag -u pattern .", "rg -. x ~",
+                "grep -rn pattern realdir/", "grep -R x /", "rg foo $HOME", "env FOO=x sudo nice timeout 5 grep -r x .",
+                "cd src && cp -r .. out", "pushd src; popd; rsync -az . out", "tar -czf out.tar.gz .",
+                "tar cf out .", "tar cvf out .", "tar cJf out .", "tar --create --file out --directory src ..",
+                "tar -cf out -C src ..", "zip -r out .", "7za a out .", "7zz u out ~", "7z a out .",
+                "cp -r . out", "cp -a -t out src .", "cp -R --target-directory=out .", "rsync -avz . out",
+                "tar --exclude=.env* -cf out .", "grep -r --exclude=.env* x .", "rsync -a --exclude=.env* . out",
+            ], ["grep -rn pattern src/", "cp -r src/ out/", "cp -r src .", "cd src && rg pattern .",
+                "tar -cf out -C src .", "rsync -a src/ out/", "env -C src grep -r x .",
+                f"bash -c 'tar --exclude=.env* -cf out {tmp}'", f"tar --exclude=.env* -czf out {tmp}", f"grep -r --exclude '.env*' x {tmp}",
+                f"rsync -av --exclude-from={tmp}/omit {tmp} out", f"rg -g '!.env*' x {tmp}",
+                f"cd {tmp} && zip -r out . -x '.env*'", f"7z a out {tmp} '-xr!.env*'"])
+
+            (target / "token.txt").write_text("opaque")
+            self.assert_shell(
+                [f"tar --exclude=.env* -cf out {tmp}", f"grep -r --exclude=.env* x {tmp}"],
+                [f"tar --exclude=.env* --exclude=token.txt -cf out {tmp}",
+                 f"cd {tmp} && zip -r out . -x '.env*' token.txt",
+                 f"rg --glob '!.env*' --glob '!token.txt' x {tmp}"])
+
+    def test_plugin_extended_redaction(self):
+        headers = {"cookie": "sid=zztop", "Set-Cookie": "sid=zztop", "Authorization": "Custom zztop",
+                   "signing_key": "zztop", "max_tokens": 4096}
+        result = self.run_hooks([["execute.after", {"tool": "fetch", "result": {"output": headers}}]])[0]
+        out = result["ctx"]["result"]["output"]
+        self.assertNotIn("zztop", json.dumps(out))
+        self.assertEqual(out["max_tokens"], 4096)
+        cases = [*redaction_cases(), *transformed_keys(), *HARMLESS]
+        results = self.run_hooks([["execute.after", {"tool": "shell", "result": {"content": case}}]
+                                  for case in cases])
+        for case, result in zip(cases, results):
+            with self.subTest(case=case):
+                out = result["ctx"]["result"]["content"]
+                if case in HARMLESS:
+                    self.assertEqual(out, case)
+                else:
+                    self.assertNotIn("zztop", out)
+                    self.assertIn("[REDACTED]", out)
 
     def test_shell_tracks_cd(self) -> None:  # #34
         self.assert_shell(
