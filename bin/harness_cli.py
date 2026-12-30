@@ -211,7 +211,7 @@ def usage() -> None:
   test, bench   Hardware check and local model speed benchmarks""")
 
     hs.section("Maintenance & Diagnostics")
-    print("""  schedule      OS-scheduled tasks: [list|show|add|edit|enable|disable|delete|run|logs|sync|pause|resume]
+    print("""  schedule      OS-scheduled tasks: [list|show|add|edit|enable|disable|delete|run|stop|logs|sync|pause|resume]
   agents        Manage agents: [list|delete <id>|revert-defaults]
   settings      Manage stack, API agents, compute mode, local model, and folders
   doctor        Check environment, hardware profile, and installed models
@@ -3512,6 +3512,10 @@ def _open_private_log_append(path: Path):
         raise
 
 
+class _ScheduleCancelled(BaseException):
+    """Raised on SIGTERM to cancel a scheduled run cleanly."""
+
+
 def _run_opencode_headless(
     cmd: list[str],
     cwd: str,
@@ -3614,11 +3618,12 @@ def _run_opencode_headless(
             _emit(f"\n[TIMEOUT] Scheduled task exceeded timeout of {int(timeout_seconds or 0)}s; terminated.\n")
             return 124
         return int(rc)
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, _ScheduleCancelled):
         if timer is not None:
             timer.cancel()
         if proc is not None:
             hw.stop_process_tree(proc)
+        _emit("\n[CANCELLED] Scheduled task cancelled.\n")
         return 130
     finally:
         if timer is not None:
@@ -4429,8 +4434,8 @@ def _spawn_scheduled_in_terminal(
         ]
     else:
         candidates = [
-            ("x-terminal-emulator", ["-e", "bash", "-lc", shell_wrap]),
             ("gnome-terminal", ["--", "bash", "-lc", shell_wrap]),
+            ("x-terminal-emulator", ["-e", "bash", "-lc", shell_wrap]),
             ("konsole", ["-e", "bash", "-lc", shell_wrap]),
             ("xfce4-terminal", ["-e", f"bash -lc {shlex.quote(shell_wrap)}"]),
             ("kitty", ["bash", "-lc", shell_wrap]),
@@ -4767,6 +4772,18 @@ def _run_schedule(schedule_id: str, dry_run: bool, force: bool, in_window: bool,
             schedule_meta=schedule,
         )
 
+    prev_sigterm = None
+    cancelled = False
+    can_trap_sigterm = (
+        not hs.IS_WINDOWS
+        and hasattr(signal, "SIGTERM")
+        and threading.current_thread() is threading.main_thread()
+    )
+    if can_trap_sigterm:
+        def _on_sigterm(_signum, _frame) -> None:
+            raise _ScheduleCancelled()
+        prev_sigterm = signal.signal(signal.SIGTERM, _on_sigterm)
+
     try:
         if uses_local:
             while True:
@@ -4791,9 +4808,10 @@ def _run_schedule(schedule_id: str, dry_run: bool, force: bool, in_window: bool,
         exit_code = exc.code if isinstance(exc.code, int) else (1 if exc.code else 0)
         if exit_code != 0:
             _log_message(f"ERROR: Scheduled run exited during setup/launch (code {exit_code}).", err=True)
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, _ScheduleCancelled):
+        cancelled = True
         exit_code = 130
-        _log_message("[INTERRUPTED] Scheduled run interrupted.", err=True)
+        _log_message("[CANCELLED] Scheduled run cancelled by user.", err=True)
     except (StackError, ValueError, RuntimeError, OSError) as exc:
         exit_code = 1
         _log_message(f"ERROR: {exc}", err=True)
@@ -4801,11 +4819,21 @@ def _run_schedule(schedule_id: str, dry_run: bool, force: bool, in_window: bool,
         exit_code = 1
         _log_message(f"ERROR: Unexpected failure: {exc}", err=True)
     finally:
+        if can_trap_sigterm and prev_sigterm is not None:
+            with contextlib.suppress(ValueError, OSError):
+                signal.signal(signal.SIGTERM, prev_sigterm)
         cleanup_runtime()
         cleanup_server()
         duration_s = time.monotonic() - started_monotonic
         summary = _read_log_tail_redacted(log_path, lines=20)
-        hsched.record_run_finish(schedule_id, exit_code, duration_s, log_path, summary=summary)
+        hsched.record_run_finish(
+            schedule_id,
+            exit_code,
+            duration_s,
+            log_path,
+            summary=summary,
+            status_override="cancelled" if cancelled else None,
+        )
         hsched.prune_schedule_logs()
 
     if schedule["schedule"].get("kind") == "once":

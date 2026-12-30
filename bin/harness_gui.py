@@ -28,7 +28,7 @@ if str(SCRIPT_DIR) not in sys.path:
 
 _QT_ERROR = ""
 try:
-    from PySide6.QtCore import QDate, QEvent, QPoint, QProcess, QProcessEnvironment, Qt, QThread, QTime, Signal
+    from PySide6.QtCore import QDate, QEvent, QPoint, QProcess, QProcessEnvironment, Qt, QThread, QTime, QTimer, Signal
     from PySide6.QtGui import QIcon, QKeyEvent, QPixmap, QTextCursor
     from PySide6.QtWidgets import (
         QApplication,
@@ -4949,14 +4949,24 @@ class HarnessMainWindow(QMainWindow):
         self.btn_sched_save.clicked.connect(self._sched_save_clicked)
         self.btn_sched_run = QPushButton("Run Now")
         self.btn_sched_run.clicked.connect(self._sched_run_clicked)
+        self.btn_sched_stop = QPushButton("Stop Run")
+        self.btn_sched_stop.setObjectName("danger")
+        self.btn_sched_stop.setToolTip("Cancel this scheduled task if it is currently running.")
+        self.btn_sched_stop.setEnabled(False)
+        self.btn_sched_stop.clicked.connect(self._sched_stop_clicked)
         self.btn_sched_delete = QPushButton("Delete")
         self.btn_sched_delete.setObjectName("danger")
         self.btn_sched_delete.clicked.connect(self._sched_delete_clicked)
         action_row.addWidget(self.btn_sched_save)
         action_row.addWidget(self.btn_sched_run)
+        action_row.addWidget(self.btn_sched_stop)
         action_row.addStretch(1)
         action_row.addWidget(self.btn_sched_delete)
         ed_layout.addLayout(action_row)
+
+        self._sched_poll_timer = QTimer(self)
+        self._sched_poll_timer.setInterval(2000)
+        self._sched_poll_timer.timeout.connect(self._sched_poll_active)
 
         # Last Run & Log
         log_box = QGroupBox("Last Run && Log")
@@ -5239,11 +5249,23 @@ class HarnessMainWindow(QMainWindow):
         )
         self._update_sched_dirty_ui()
 
+    def _sched_is_active(self, schedule_id: str) -> bool:
+        if not schedule_id:
+            return False
+        proc_running = (
+            self.sched_proc is not None
+            and self.sched_proc.state() != QProcess.NotRunning
+            and self._sched_running_id == schedule_id
+        )
+        return proc_running or hsched.is_schedule_running(schedule_id)
+
     def _update_sched_dirty_ui(self) -> None:
-        running = self.sched_proc is not None and self.sched_proc.state() != QProcess.NotRunning
+        proc_running = self.sched_proc is not None and self.sched_proc.state() != QProcess.NotRunning
         has_existing = bool(self._sched_editing_id)
-        self.btn_sched_run.setEnabled(has_existing and not running)
-        self.btn_sched_delete.setEnabled(has_existing and not (running and self._sched_running_id == self._sched_editing_id))
+        sel_active = has_existing and self._sched_is_active(self._sched_editing_id)
+        self.btn_sched_run.setEnabled(has_existing and not proc_running and not sel_active)
+        self.btn_sched_stop.setEnabled(sel_active)
+        self.btn_sched_delete.setEnabled(has_existing and not sel_active)
         self.btn_sched_reload_log.setEnabled(has_existing)
 
     def _sched_refresh_option_combos(self) -> None:
@@ -5532,17 +5554,20 @@ class HarnessMainWindow(QMainWindow):
 
         self.sched_table.blockSignals(True)
         self.sched_table.setRowCount(len(self._sched_entries))
-        running = self.sched_proc is not None and self.sched_proc.state() != QProcess.NotRunning
+        any_active = False
         for row, entry in enumerate(self._sched_entries):
             sid = entry["id"]
             st = self._sched_state.get(sid) or {}
+            is_active = self._sched_is_active(sid)
+            if is_active:
+                any_active = True
 
             name_item = QTableWidgetItem(entry["name"])
             name_item.setData(Qt.UserRole, sid)
             name_item.setToolTip(f"{entry['name']} ({sid})\nProject: {entry['project']}")
             self.sched_table.setItem(row, 0, name_item)
 
-            if running and self._sched_running_id == sid:
+            if is_active:
                 status_text = "Running..."
             elif not entry.get("approved", True):
                 status_text = "Pending approval"
@@ -5574,6 +5599,10 @@ class HarnessMainWindow(QMainWindow):
             self.sched_table.setItem(row, 3, last_item)
         self.sched_table.resizeRowsToContents()
         self.sched_table.blockSignals(False)
+        if any_active and not self._sched_poll_timer.isActive():
+            self._sched_poll_timer.start()
+        elif not any_active and self._sched_poll_timer.isActive():
+            self._sched_poll_timer.stop()
 
         if was_dirty:
             self._sched_select_table_id(self._sched_editing_id)
@@ -5910,12 +5939,25 @@ class HarnessMainWindow(QMainWindow):
                 if not sid:
                     return
 
-        argv = _harness_argv(["schedule", "run", sid, "--force", "--in-window"])
+        saved_entry = hsched.get_schedule(sid) or {}
+        run_when = str(saved_entry.get("run_when") or hsched.DEFAULT_RUN_WHEN)
+        window_mode = str(saved_entry.get("window_mode") or hsched.DEFAULT_WINDOW_MODE)
+        use_visible_window = run_when == "background" and window_mode in ("open", "minimized")
+
+        run_args = ["schedule", "run", sid, "--force"]
+        if not use_visible_window:
+            run_args.append("--in-window")
+        argv = _harness_argv(run_args)
         self.sched_log_view.clear()
         self._sched_append_log_text(f"$ harness schedule run {sid}\n")
+        if use_visible_window:
+            self._sched_append_log_text(
+                f"Opening {window_mode} agent terminal window for '{sid}'...\n"
+                "Click 'Stop Run' anytime to cancel.\n\n"
+            )
         self.sched_last_run_label.setText(f"Status: running ({sid})...")
         proc = QProcess(self)
-        proc.setProcessEnvironment(_child_qprocess_env({"NO_COLOR": "1"}))
+        proc.setProcessEnvironment(_child_qprocess_env({} if use_visible_window else {"NO_COLOR": "1"}))
         proc.setProcessChannelMode(QProcess.MergedChannels)
         proc.readyReadStandardOutput.connect(
             lambda p=proc: self._sched_append_log_text(
@@ -5930,8 +5972,17 @@ class HarnessMainWindow(QMainWindow):
                 self._update_sched_dirty_ui()
 
         def _on_finished(code: int, _status) -> None:
-            self._sched_append_log_text(f"\n[finished with exit code {code}]\n")
             self._sched_running_id = ""
+            if use_visible_window and code == 0 and hsched.is_schedule_running(sid):
+                self._sched_append_log_text(
+                    "Agent window launched. Watch progress in the terminal window or click 'Stop Run' to cancel.\n"
+                )
+                self.status.showMessage(f"Schedule '{sid}' is running in its agent window.", 5000)
+                if not self._sched_poll_timer.isActive():
+                    self._sched_poll_timer.start()
+                self._reload_schedules(preserve_dirty=True, reload_log=True)
+                return
+            self._sched_append_log_text(f"\n[finished with exit code {code}]\n")
             self.status.showMessage(f"Schedule '{sid}' finished (exit {code}).", 5000)
             self._reload_schedules(preserve_dirty=True, reload_log=False)
             if self._sched_editing_id == sid:
@@ -5945,7 +5996,84 @@ class HarnessMainWindow(QMainWindow):
         self._sched_running_id = sid
         self._update_sched_dirty_ui()
         proc.start(argv[0], argv[1:])
-        self.status.showMessage(f"Running scheduled task '{sid}'...")
+        if not self._sched_poll_timer.isActive():
+            self._sched_poll_timer.start()
+        self.status.showMessage(
+            f"Opening agent window for '{sid}'..." if use_visible_window else f"Running scheduled task '{sid}'..."
+        )
+
+    def _sched_stop_clicked(self) -> None:
+        sid = self._sched_editing_id
+        if not sid:
+            return
+        if not self._sched_is_active(sid):
+            self.status.showMessage(f"Schedule '{sid}' is not running.", 3000)
+            self._update_sched_dirty_ui()
+            return
+        reply = QMessageBox.question(
+            self,
+            "Stop Running Schedule",
+            f"Cancel the active run of '{sid}' now?",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.Yes,
+        )
+        if reply != QMessageBox.Yes:
+            return
+
+        ok, msg = hsched.stop_scheduled_task(sid)
+        if (
+            self.sched_proc is not None
+            and self.sched_proc.state() != QProcess.NotRunning
+            and self._sched_running_id == sid
+        ):
+            self.sched_proc.terminate()
+            if not self.sched_proc.waitForFinished(1500):
+                self.sched_proc.kill()
+                self.sched_proc.waitForFinished(1000)
+            self._sched_running_id = ""
+            if not ok:
+                ok = True
+                msg = f"Stopped running schedule '{sid}'."
+
+        self._sched_append_log_text(f"\n[{msg}]\n")
+        self.status.showMessage(msg, 5000)
+        self._reload_schedules(preserve_dirty=True, reload_log=True)
+
+    def _sched_poll_active(self) -> None:
+        proc_running = self.sched_proc is not None and self.sched_proc.state() != QProcess.NotRunning
+        self._sched_state = hsched.load_schedule_state()
+        any_active = False
+        for row, entry in enumerate(self._sched_entries):
+            sid = entry["id"]
+            active = self._sched_is_active(sid)
+            if active:
+                any_active = True
+            item = self.sched_table.item(row, 1)
+            if item is not None:
+                if active:
+                    item.setText("Running...")
+                elif not entry.get("approved", True):
+                    item.setText("Pending approval")
+                elif entry.get("enabled"):
+                    item.setText("On" if hsched.is_scheduler_enabled() else "Paused")
+                else:
+                    item.setText("Off")
+            st = self._sched_state.get(sid) or {}
+            last_item = self.sched_table.item(row, 3)
+            if last_item is not None:
+                last_status = str(st.get("status") or "—")
+                last_ts = str(st.get("last_finished_at") or st.get("last_started_at") or "")
+                last_item.setText(f"{last_status} ({last_ts[:16].replace('T', ' ')})" if last_ts else last_status)
+
+        if self._sched_editing_id:
+            self.sched_last_run_label.setText(
+                self._sched_format_last_run_label(self._sched_state.get(self._sched_editing_id) or {})
+            )
+            if not (proc_running and self._sched_running_id == self._sched_editing_id):
+                self._sched_reload_log()
+        self._update_sched_dirty_ui()
+        if not any_active and not proc_running:
+            self._sched_poll_timer.stop()
 
     # ----- Tab 6: Settings -----
 
@@ -6458,6 +6586,9 @@ class HarnessMainWindow(QMainWindow):
         if self.tabs.widget(new_idx) is self.schedules_tab:
             self._sched_refresh_option_combos()
             self._on_sched_mode_changed()
+            self._sched_poll_active()
+            if any(self._sched_is_active(e["id"]) for e in self._sched_entries) and not self._sched_poll_timer.isActive():
+                self._sched_poll_timer.start()
             return
         prev = self._last_tab_idx
         prev_widget = self.tabs.widget(prev)
@@ -6479,6 +6610,9 @@ class HarnessMainWindow(QMainWindow):
         if self.tabs.widget(new_idx) is self.schedules_tab:
             self._sched_refresh_option_combos()
             self._on_sched_mode_changed()
+            self._sched_poll_active()
+            if any(self._sched_is_active(e["id"]) for e in self._sched_entries) and not self._sched_poll_timer.isActive():
+                self._sched_poll_timer.start()
 
     def _save_llama_overrides(self) -> None:
         model_id = self.llama_model.currentData() or ""

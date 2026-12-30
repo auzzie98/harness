@@ -17,11 +17,13 @@ import re
 import secrets
 import shlex
 import shutil
+import signal
 import stat
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 from typing import Callable, Optional
 import urllib.parse
 from xml.etree import ElementTree as ET
@@ -1316,6 +1318,143 @@ def record_run_finish(
     )
 
 
+def _pid_alive(pid: int) -> bool:
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    if os.name == "nt":
+        try:
+            import ctypes
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            STILL_ACTIVE = 259
+            handle = ctypes.windll.kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+            if not handle:
+                return False
+            try:
+                code = ctypes.c_ulong(0)
+                if ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                    return code.value == STILL_ACTIVE
+                return False
+            finally:
+                ctypes.windll.kernel32.CloseHandle(handle)
+        except Exception:
+            return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _is_named_lock_held(name: str) -> bool:
+    """Return True if a schedule lock is currently held by another process."""
+    safe = re.sub(r"[^a-zA-Z0-9._-]+", "-", name).strip("-") or "lock"
+    path = SCHEDULE_LOCKS_DIR / f"{safe}.lock"
+    if not path.is_file() or path.is_symlink():
+        return False
+    try:
+        with acquire_named_lock(name, blocking=False) as acquired:
+            return not acquired
+    except OSError:
+        return False
+
+
+def _pid_matches_schedule_runner(pid: int, schedule_id: str) -> bool:
+    """Verify PID is alive and belongs to a Harness scheduled runner before signalling it."""
+    if not _pid_alive(pid) or pid == os.getpid():
+        return False
+    if sys.platform.startswith("linux"):
+        try:
+            cmdline = Path(f"/proc/{pid}/cmdline").read_bytes().decode("utf-8", errors="replace")
+            if "harness_cli.py" in cmdline and "schedule" in cmdline:
+                return True
+            if schedule_id and schedule_id in cmdline:
+                return True
+            return False
+        except OSError:
+            pass
+    return _is_named_lock_held(f"schedule-{schedule_id}") or _is_named_lock_held(f"dispatch-{schedule_id}")
+
+
+def is_schedule_running(schedule_id: str) -> bool:
+    """Return True if schedule_id has an active running/queued/launching runner process."""
+    st = load_schedule_state().get(schedule_id)
+    if not isinstance(st, dict):
+        return False
+    if st.get("status") not in ("launching", "queued", "running"):
+        return False
+    pid = st.get("pid")
+    return isinstance(pid, int) and _pid_matches_schedule_runner(pid, schedule_id)
+
+
+def stop_scheduled_task(schedule_id: str, *, wait_seconds: float = 3.0) -> tuple[bool, str]:
+    """Cancel an active scheduled run cleanly by signalling its runner process."""
+    st = load_schedule_state().get(schedule_id)
+    if not isinstance(st, dict) or st.get("status") not in ("launching", "queued", "running"):
+        return (False, f"Schedule '{schedule_id}' is not currently running.")
+
+    pid = st.get("pid")
+    log_raw = st.get("last_log") or ""
+    log_path = Path(log_raw) if log_raw else None
+
+    if not isinstance(pid, int) or not _pid_alive(pid):
+        record_run_finish(
+            schedule_id, 130, 0.0, log_path,
+            "Cleared stale running state (process already exited).",
+            status_override="cancelled",
+        )
+        return (True, f"Cleared stale running state for '{schedule_id}'.")
+
+    if not _pid_matches_schedule_runner(pid, schedule_id):
+        record_run_finish(
+            schedule_id, 130, 0.0, log_path,
+            "Cleared stale running state (PID no longer matches Harness runner).",
+            status_override="cancelled",
+        )
+        return (True, f"Cleared stale running state for '{schedule_id}' (PID {pid} was reused).")
+
+    if os.name == "nt":
+        try:
+            subprocess.run(
+                ["taskkill", "/PID", str(pid), "/T", "/F"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                env=_scheduler_child_env(),
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            return (False, f"Failed to stop schedule '{schedule_id}' (PID {pid}): {exc}")
+    else:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        except OSError as exc:
+            return (False, f"Failed to signal schedule '{schedule_id}' (PID {pid}): {exc}")
+
+        deadline = time.monotonic() + max(0.2, float(wait_seconds))
+        while time.monotonic() < deadline and _pid_alive(pid):
+            time.sleep(0.1)
+        if _pid_alive(pid):
+            with contextlib.suppress(OSError):
+                os.kill(pid, signal.SIGKILL)
+            end_kill = time.monotonic() + 1.0
+            while time.monotonic() < end_kill and _pid_alive(pid):
+                time.sleep(0.05)
+
+    after = load_schedule_state().get(schedule_id)
+    if isinstance(after, dict) and after.get("status") in ("launching", "queued", "running"):
+        record_run_finish(
+            schedule_id, 130, 0.0, log_path,
+            "Cancelled by user.",
+            status_override="cancelled",
+        )
+    return (True, f"Stopped running schedule '{schedule_id}' (PID {pid}).")
+
+
 # ---------------------------------------------------------------------------
 # OS scheduler compilers & backends
 # ---------------------------------------------------------------------------
@@ -2292,6 +2431,9 @@ def run_schedule_cli(
         p_run.add_argument("--in-window", dest="in_window", action="store_true", help=argparse.SUPPRESS)
         p_run.add_argument("--launch-token", default="", help=argparse.SUPPRESS)
 
+        p_stop = sub.add_parser("stop", aliases=["cancel"], help="Stop a currently running scheduled task")
+        p_stop.add_argument("id", help="Schedule id")
+
     if not argv:
         argv = ["list"]
 
@@ -2301,8 +2443,8 @@ def run_schedule_cli(
         return int(exc.code) if isinstance(exc.code, int) else 1
 
     action = args.action
-    if action == "run" and not allow_run:
-        print("ERROR: 'run' is not permitted via harness-schedule.", file=sys.stderr)
+    if action in ("run", "stop", "cancel") and not allow_run:
+        print(f"ERROR: '{action}' is not permitted via harness-schedule.", file=sys.stderr)
         return 1
 
     scope = Path(default_project or os.getcwd()).resolve() if agent_mode else None
@@ -2321,7 +2463,7 @@ def run_schedule_cli(
 
     try:
         if agent_mode:
-            if action in ("enable", "disable", "pause", "resume", "sync"):
+            if action in ("enable", "disable", "pause", "resume", "sync", "stop", "cancel"):
                 raise ValueError(f"'{action}' is owner-only. Agent proposals remain pending owner approval.")
             if allowed_stacks is None:
                 allowed_stacks = {"team", "dual"}
@@ -2613,6 +2755,11 @@ def run_schedule_cli(
             print("Schedule timer resumed.")
             _print_sync_result(sync_res)
             return 0
+
+        if action in ("stop", "cancel") and allow_run:
+            ok, msg = stop_scheduled_task(args.id)
+            print(msg if ok else f"ERROR: {msg}", file=sys.stdout if ok else sys.stderr)
+            return 0 if ok else 1
 
         if action == "run" and allow_run:
             if run_handler is None:

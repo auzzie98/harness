@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -531,6 +532,91 @@ class TestCustomStackScheduling(unittest.TestCase):
                 self.assertEqual(rc, 0)
                 self.assertIn("my-custom-team", buf.getvalue())
                 self.assertIn("Chief=api:openrouter", buf.getvalue())
+
+    def test_stop_scheduled_task_cancels_live_runner_and_blocks_agent_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sched_file = root / "schedules.json"
+            state_file = root / "schedule-state.json"
+            locks_dir = root / "schedule-locks"
+            with mock.patch.object(hsched, "SCHEDULES_FILE", sched_file), \
+                    mock.patch.object(hsched, "SCHEDULE_STATE_FILE", state_file), \
+                    mock.patch.object(hsched, "SCHEDULE_LOCKS_DIR", locks_dir):
+                # Spawn a benign sleeper whose argv contains the schedule id so _pid_matches_schedule_runner matches it.
+                proc = subprocess.Popen(
+                    [sys.executable, "-c", "import time; time.sleep(30)", "live-job"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                try:
+                    hsched.record_run_start("live-job", proc.pid, root / "run.log", status="running")
+                    with mock.patch.object(hsched, "_is_named_lock_held", return_value=True):
+                        self.assertTrue(hsched.is_schedule_running("live-job"))
+                        ok, msg = hsched.stop_scheduled_task("live-job", wait_seconds=2.0)
+                    self.assertTrue(ok, msg)
+                    proc.wait(timeout=3)
+                    st = hsched.load_schedule_state().get("live-job", {})
+                    self.assertEqual(st.get("status"), "cancelled")
+                    self.assertIsNone(st.get("pid"))
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait(timeout=2)
+
+                # Stale/non-matching PID clears state without signalling an unrelated process
+                hsched.record_run_start("stale-job", 999999999, None, status="running")
+                ok, msg = hsched.stop_scheduled_task("stale-job")
+                self.assertTrue(ok, msg)
+                self.assertEqual(hsched.load_schedule_state()["stale-job"]["status"], "cancelled")
+
+                # Agent mode (harness-schedule) forbids stop/cancel
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err):
+                    rc = hsched.run_schedule_cli(["stop", "live-job"], allow_run=False, agent_mode=True)
+                self.assertNotEqual(rc, 0)
+
+    def test_run_now_with_open_window_spawns_terminal_when_not_in_window(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            proj = root / "proj"
+            proj.mkdir()
+            sched_file = root / "schedules.json"
+            state_file = root / "schedule-state.json"
+            locks_dir = root / "schedule-locks"
+            with mock.patch.object(hsched, "SCHEDULES_FILE", sched_file), \
+                    mock.patch.object(hsched, "SCHEDULE_STATE_FILE", state_file), \
+                    mock.patch.object(hsched, "SCHEDULE_LOCKS_DIR", locks_dir), \
+                    mock.patch.object(hsched, "detect_scheduler_backend", return_value="none"):
+                hsched.upsert_schedule(
+                    {
+                        "id": "watch-me",
+                        "name": "Watch Me",
+                        "enabled": True,
+                        "schedule": {"kind": "daily", "time": "09:00"},
+                        "project": str(proj),
+                        "prompt": "Watch live",
+                        "stack": "team",
+                        "mode": "local",
+                        "exec_mode": "focused",
+                        "run_when": "background",
+                        "window_mode": "open",
+                    },
+                    allowed_stacks={"team"},
+                )
+                spawned: dict = {}
+
+                def fake_spawn(sid, wmode, *, force=False, launch_token=""):
+                    spawned.update({"sid": sid, "wmode": wmode, "force": force, "token": launch_token})
+                    hsched.claim_window_launch(sid, launch_token)
+                    return True
+
+                with mock.patch.object(cli, "_spawn_scheduled_in_terminal", side_effect=fake_spawn), \
+                        mock.patch.object(sys.stdout, "isatty", return_value=False):
+                    rc = cli.run_scheduled_task("watch-me", force=True, in_window=False)
+                self.assertEqual(rc, 0)
+                self.assertEqual(spawned["sid"], "watch-me")
+                self.assertEqual(spawned["wmode"], "open")
+                self.assertTrue(spawned["force"])
 
 
 if __name__ == "__main__":
