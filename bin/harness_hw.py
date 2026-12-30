@@ -2432,7 +2432,9 @@ def evaluate_model(
         usable_vram = 0.0
 
     raw_ram_avail = live_ram_avail_gib if live_ram_avail_gib is not None else hw_profile.get("ram_avail_gib")
-    if raw_ram_avail is not None and float(raw_ram_avail) > 0:
+    if live_ram_avail_gib is not None:
+        usable_ram = max(1.0, min(ram_total_gib - 2.5, float(live_ram_avail_gib) - 1.0))
+    elif raw_ram_avail is not None and float(raw_ram_avail) >= ram_total_gib * 0.20:
         usable_ram = max(1.0, min(ram_total_gib - 2.5, float(raw_ram_avail) - 1.0))
     else:
         usable_ram = max(1.0, ram_total_gib - 2.5)
@@ -2820,20 +2822,17 @@ def recommend_models(
 
 def format_hardware_summary(hw_profile: dict) -> str:
     cpu = str(hw_profile.get("cpu_name") or "Unknown CPU")
-    if len(cpu) > 34:
-        cpu = cpu[:31] + "..."
+    if len(cpu) > 26:
+        cpu = cpu[:23] + "..."
     ram = float(hw_profile.get("ram_total_gib") or 0.0)
     gpu_name = str(hw_profile.get("gpu_name") or "None")
     vram = float(hw_profile.get("vram_total_gib") or 0.0)
     strategy = str(hw_profile.get("default_strategy") or "CPU")
     has_gpu = bool(hw_profile.get("gpu_has_compute"))
     if has_gpu:
-        gpu_short = gpu_name if len(gpu_name) <= 28 else gpu_name[:25] + "..."
-        gpu_str = f"{gpu_short} ({vram:.1f}G)"
-    else:
-        gpu_str = f"CPU-only ({gpu_name[:20]})" if gpu_name and gpu_name != "None detected" else "CPU-only"
-    src = str(hw_profile.get("bench_source") or "microbench")
-    return f"Hardware: {cpu} · {ram:.0f}G RAM · {gpu_str}  [Default: {strategy} · {src}]"
+        gpu_short = gpu_name if len(gpu_name) <= 24 else gpu_name[:21] + "..."
+        return f"Hardware: {cpu} · {ram:.0f}G RAM · {gpu_short} ({vram:.1f}G) · {strategy}"
+    return f"Hardware: {cpu} · {ram:.0f}G RAM · CPU-only"
 
 
 def print_hardware_report(hw_profile: dict, models: list[dict], compute_override: str = "auto") -> None:
@@ -2846,10 +2845,11 @@ def print_hardware_report(hw_profile: dict, models: list[dict], compute_override
         f"GPU:           {hw_profile.get('gpu_name')} "
         f"({hw_profile.get('vram_total_gib'):.2f} GiB VRAM, {gpu_tag}, backend: {hw_profile.get('gpu_backend')})"
     )
-    print(
-        f"Bandwidth:     CPU ~{hw_profile.get('cpu_bw_gbs')} GB/s · GPU ~{hw_profile.get('gpu_bw_gbs')} GB/s "
-        f"(source: {hw_profile.get('bench_source')})"
-    )
+    if hw_profile.get("gpu_has_compute"):
+        bw_line = f"CPU ~{hw_profile.get('cpu_bw_gbs')} GB/s · GPU ~{hw_profile.get('gpu_bw_gbs')} GB/s"
+    else:
+        bw_line = f"CPU ~{hw_profile.get('cpu_bw_gbs')} GB/s"
+    print(f"Bandwidth:     {bw_line} (source: {hw_profile.get('bench_source')})")
     print(f"Strategy:      {hw_profile.get('default_strategy')}  (override: {compute_override})")
     print(f"Tested At:     {hw_profile.get('tested_at')}")
     print(f"Profile File:  {HW_PROFILE_FILE}")

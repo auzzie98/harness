@@ -54,6 +54,7 @@ CUSTOM_PROJECTS_FILE = Path.home() / ".config" / "opencode" / "custom-projects.j
 CUSTOM_STACKS_FILE = Path.home() / ".config" / "opencode" / "custom-stacks.json"
 LLAMA_OVERRIDES_FILE = Path.home() / ".config" / "opencode" / "llama-overrides.json"
 TRUSTED_PROJECTS_FILE = Path.home() / ".config" / "opencode" / "trusted-projects.json"
+BUG_REPORT_FILE = Path.home() / ".config" / "opencode" / "last-bug-report.md"
 SERVER_MODELS_URL = "http://127.0.0.1:8080/v1/models"
 SERVER_PROPS_URL = "http://127.0.0.1:8080/props"
 SERVER_LOG = Path(tempfile.gettempdir()) / "harness-server.log"
@@ -170,38 +171,40 @@ _PAUSE_ON_ERROR = False
 
 
 def usage() -> None:
-    print(hs.rgb("Usage: ", *hs.MINT, bold=True) + "harness [--dir <path>] [--stack <solo|dual|team|custom-id>] [--exec-mode <focused|parallel>]")
-    print("               [--local-model <id>] [--api-profile <name>]")
-    print("               [--api-model <id>] [--cli] [--pause-on-error] [command]")
-    hs.section("Commands")
-    print("""  (no args)   Open interactive menu (auto-runs first-run setup if needed)
-  local       Launch 100% local harness (API disabled)
-  api         Launch hybrid harness (API worker/developer with local team,\n              full API in solo stack)
-  cloud       Launch all agents on a saved API profile without a local server
-  setup       Run/re-run environment installer, hardware test, and model setup
-  models      Browse & download local models from Hugging Face (full catalog)
-  serve       Host an OpenAI-compatible API for an installed local model
-              harness serve [--model <id>] [--host 127.0.0.1|0.0.0.0] [--port 8080] [--api-key <key>]
-                            [--ctx-size <tokens>] [--compute auto|gpu|combined|cpu]
-  test        Open Tests & Benchmarks menu (hardware test + model speed tests)
-  bench       Run hardware tester (or speed test --local-model <id>)
-  bug [message]  Print and copy a local diagnostic report for GitHub
-  doctor      Show environment, hardware profile, and installed model diagnostics
-  settings    Manage stack, API agents, compute mode, local model and folders
-  update      Check for and apply Harness updates from git origin
-  wipe-traces Wipe saved OpenCode session traces (all or for --dir <path>)
-  -h, --help  Show this help message""")
-    print("  Custom per-agent routes override local, api and cloud launch modes and API flags.")
+    print(hs.rgb("Usage: ", *hs.MINT, bold=True) + "harness [options] [command]")
+    print("  Run 'harness' with no arguments for the interactive menu (auto-runs setup on first launch).")
+
+    hs.section("Launch")
+    print("""  (no args)     Open interactive menu
+  local         Launch 100% local harness (API disabled)
+  api           Launch hybrid harness (API worker + local team; full API in solo)
+  cloud         Launch all agents on a saved API profile (no local server)""")
+
+    hs.section("Models & Setup")
+    print("""  setup         Run installer, hardware check, and initial model setup
+  models        Browse & download local models from Hugging Face
+  serve         Host an OpenAI-compatible local API (see 'harness serve --help')
+  test, bench   Hardware check and local model speed benchmarks""")
+
+    hs.section("Maintenance & Diagnostics")
+    print("""  settings      Manage stack, API agents, compute mode, local model, and folders
+  doctor        Check environment, hardware profile, and installed models
+  bug [msg]     Generate a redacted diagnostic report for GitHub
+  update        Check for and apply Harness updates from git
+  wipe-traces   Clear saved OpenCode session traces (all or --dir <path>)
+  -h, --help    Show this help message""")
+
     hs.section("Options")
-    print("""  --dir, --project <path>    Target project directory to open in OpenCode
-  --stack <id>               Agent stack to launch (solo, dual, team, or a custom stack id)
-  --exec-mode <focused|parallel>   Sequential or concurrent agents
-  --local-model <id>         Override the active local model for this run
-  --api-profile <name>       Saved profile ID or name for api/cloud mode
-  --api-model <id>           Override the API model ID for 'api'/'cloud' mode
-  --cli                      Open the terminal menu even when the Desktop GUI is the default
-  -y, --yes                  Skip confirmation for serve, update and wipe-traces
-  --pause-on-error           Wait for Enter on non-zero exit (TTY only)""")
+    print("""  --dir, --project <path>         Target project directory
+  --stack <id>                    Agent stack (solo, dual, team, or custom id)
+  --exec-mode <focused|parallel>  Sequential or concurrent agents
+  --local-model <id>              Override active local model for this run
+  --api-profile <name>            Saved API profile ID or name (api/cloud)
+  --api-model <id>                Override API model ID (api/cloud)
+  --cli                           Open terminal menu even if GUI is default
+  -y, --yes                       Skip confirmation for serve, update, wipe-traces
+  --pause-on-error                Wait for Enter on non-zero exit (TTY only)
+  Note: Custom per-agent routes override local/api/cloud modes and API flags.""")
 
 
 def _unquote_env_value(raw: str) -> str:
@@ -2720,8 +2723,11 @@ def _stack_profiles(spec: dict) -> dict[str, dict]:
 
 
 def _cloud_provider(name: str, model: str, url: str, env_name: str) -> dict:
+    provider_name = (name or "").strip()
+    if not provider_name or provider_name.casefold() == (model or "").strip().casefold():
+        provider_name = _format_endpoint_host(url) or "API"
     return {
-        "name": name or "Custom OpenAI-Compatible API",
+        "name": provider_name,
         "package": "@opencode/ai/providers/openai-compatible",
         "env": [env_name],
         "settings": {"baseURL": url, "headerTimeout": 300000, "chunkTimeout": 600000},
@@ -4568,6 +4574,18 @@ def advanced_llama_menu() -> None:
                 hs.pause_enter()
 
 
+def _menu_key(key: str, label: str, danger: bool = False) -> None:
+    color = hs.ALPINE if danger else hs.MINT
+    text_color = hs.ALPINE if danger else hs.SNOW
+    prefix = hs.rgb(f"{key:>3})", *color, bold=True)
+    print(" " + prefix + " " + hs.rgb(hs.display(label), *text_color))
+
+
+def _menu_group(title: str, danger: bool = False) -> None:
+    color = hs.ALPINE if danger else hs.LAVENDER
+    print("\n  " + hs.rgb(hs.display(title), *color, bold=True))
+
+
 def settings_menu() -> None:
     while True:
         hs.clear_screen()
@@ -4594,70 +4612,71 @@ def settings_menu() -> None:
         hs.field("Agent Stack", stack_status)
         hs.field("Execution Mode", execution_status(cfg))
         hs.field("API Agents", api_summary)
-        hs.field("API Storage", f"{API_PROFILES_FILE} (private, never in repo)")
-        hs.field("Local Model", local_status)
-        hs.field("Compute Mode", compute_mode)
+        hs.field("Local Model", f"{local_status}  (compute: {compute_mode})")
         hs.field("Interface", get_interface(cfg))
         hs.field("Hardware", hw_status)
-        hs.field("Projects Dir", proj_dir)
-        hs.field("Models Dir", models_dir)
-        hs.field("Config File", ENV_FILE)
-        print("")
-        hs.option(1, "Change agent stack (Solo / Dual / Full Team / custom)")
-        hs.option(2, "Manage saved API agents (add / edit / test / default / delete)")
-        hs.option(3, "Quick add a new saved API agent (Base URL + Key + Model + test)")
-        hs.option(4, "Change default local model")
-        hs.option(5, "Change compute mode (auto / gpu / combined / cpu)")
-        hs.option(6, "Re-run hardware tester (CPU / GPU / Combined)")
-        hs.option(7, "Change projects directory")
-        hs.option(8, "Change models storage directory")
-        hs.option(9, "Wipe session traces (clear OpenCode conversation history)")
-        hs.option(10, "Update Harness (check & pull latest updates)")
-        hs.option(11, "Change interface (CLI / Frontend)")
-        hs.option(12, "Change execution mode (Focused / Parallel)")
-        hs.option(13, "Advanced llama.cpp server config (per-model)")
+        hs.field("Folders", f"Projects: {hs.short_path(proj_dir)}  |  Models: {hs.short_path(models_dir)}")
+
+        _menu_group("Agents & Models")
+        hs.option(1, "Agent stack (Solo / Dual / Full Team / custom)")
+        hs.option(2, STACK_BUILDER_LABEL)
+        hs.option(3, "Execution mode (Focused / Parallel)")
+        hs.option(4, "Saved API agents (add / edit / test / default / delete)")
+        hs.option(5, "Default local model")
+
+        _menu_group("Hardware & Runtime")
+        hs.option(6, "Compute mode (auto / gpu / combined / cpu)")
+        hs.option(7, "Re-run hardware tester (CPU / GPU / Combined)")
+        hs.option(8, "Advanced llama.cpp server config (per-model)")
+
+        _menu_group("App & Folders")
+        hs.option(9, "Interface (CLI / Frontend)")
+        hs.option(10, "Projects directory")
+        hs.option(11, "Models storage directory")
+        hs.option(12, "Update Harness (check & pull latest updates)")
         enabled = is_update_check_enabled(cfg)
-        hs.option(14, f"Check for updates on startup (currently: {'ON' if enabled else 'OFF'})")
+        hs.option(13, f"Check for updates on startup (currently: {'ON' if enabled else 'OFF'})")
         splash_on = is_splash_enabled(cfg)
-        hs.option(15, STACK_BUILDER_LABEL)
-        hs.option(16, f"Show launch splash art on startup (currently: {'ON' if splash_on else 'OFF'})")
-        hs.option(17, "Back")
-        choice = _read_prompt("Choose [1-17]: ").strip()
+        hs.option(14, f"Show launch splash art on startup (currently: {'ON' if splash_on else 'OFF'})")
+
+        _menu_group("Danger Zone", danger=True)
+        _menu_key("w", "Wipe session traces (clear OpenCode conversation history)", danger=True)
+        print("")
+        _menu_key("b", "Back")
+        choice = _read_prompt("Choose [1-14, w, b]: ").strip().lower()
         if choice == "1":
             select_agent_stack_menu()
         elif choice == "2":
-            manage_api_profiles_menu()
+            custom_stack_builder_menu()
         elif choice == "3":
-            configure_api_wizard()
+            select_execution_mode_menu()
         elif choice == "4":
+            manage_api_profiles_menu()
+        elif choice == "5":
             _change_default_local_model()
             hs.pause_enter()
-        elif choice == "5":
+        elif choice == "6":
             _change_compute_mode()
             hs.pause_enter()
-        elif choice == "6":
+        elif choice == "7":
             _rerun_hardware_test()
             hs.pause_enter()
-        elif choice == "7":
+        elif choice == "8":
+            advanced_llama_menu()
+        elif choice == "9":
+            _change_interface()
+            hs.pause_enter()
+        elif choice == "10":
             _change_projects_dir()
             hs.pause_enter()
-        elif choice == "8":
+        elif choice == "11":
             _change_models_dir()
             hs.pause_enter()
-        elif choice == "9":
-            _wipe_session_traces_menu()
-        elif choice == "10":
+        elif choice == "12":
             hs.clear_screen()
             update_harness()
             hs.pause_enter()
-        elif choice == "11":
-            _change_interface()
-            hs.pause_enter()
-        elif choice == "12":
-            select_execution_mode_menu()
         elif choice == "13":
-            advanced_llama_menu()
-        elif choice == "14":
             if _update_check_overridden():
                 hs.notice("Unset HARNESS_NO_UPDATE_CHECK to enable startup checks.")
                 hs.pause_enter()
@@ -4665,11 +4684,11 @@ def settings_menu() -> None:
             update_env_vars({"AUTO_UPDATE_CHECK": "false" if enabled else "true"})
             if not enabled:
                 start_background_update_check()
-        elif choice == "15":
-            custom_stack_builder_menu()
-        elif choice == "16":
+        elif choice == "14":
             update_env_vars({"SHOW_SPLASH": "false" if splash_on else "true"})
-        elif choice in ("17", "q", "Q"):
+        elif choice == "w":
+            _wipe_session_traces_menu()
+        elif choice in ("b", "q", "back", "quit"):
             return
         else:
             _invalid_option()
@@ -4790,29 +4809,21 @@ def manage_custom_projects_menu() -> None:
 def project_menu_select_only() -> Optional[Path]:
     while True:
         hs.clear_screen()
-        labels, paths, root = discover_projects()
+        labels, paths, _root = discover_projects()
         count = len(paths)
-        custom_opt = count + 1
-        quit_opt = count + 2
         hs.section("Select a project")
-        hs.field("Projects", root)
-        print()
         for idx, (lbl, pth) in enumerate(zip(labels, paths), start=1):
-            hs.option(idx, f"{lbl:<28}  {pth}")
-        print()
-        hs.option(custom_opt, "Add / remove custom directory...")
-        hs.option(quit_opt, "Quit")
-        choice = _read_prompt(f"Choose [1-{quit_opt}]: ").strip()
-        n = _parse_menu_choice(choice, 1, quit_opt)
-        if n is None:
-            _invalid_option()
-            continue
-        if 1 <= n <= count:
-            return paths[n - 1]
-        if n == custom_opt:
+            hs.option(idx, f"{lbl:<24}  {hs.short_path(pth)}")
+        _menu_group("Actions")
+        _menu_key("a", "Add / remove custom directory...")
+        _menu_key("q", "Quit")
+        choice = _read_prompt(f"Choose project [1-{count}] or action [a/q]: ").strip().lower()
+        if choice == "a":
             manage_custom_projects_menu()
-        elif n == quit_opt:
+        elif choice in ("q", "quit"):
             return None
+        elif (n := _parse_menu_choice(choice, 1, count)) is not None:
+            return paths[n - 1]
         else:
             _invalid_option()
 
@@ -5483,46 +5494,32 @@ def project_menu(cli_local_model: str = "") -> int:
         models_dir = get_models_dir(cfg)
         compute_mode = get_compute_mode(cfg)
         hw_profile = hw.load_hardware_profile()
-        labels, paths, root = discover_projects()
+        labels, paths, _root = discover_projects()
         count = len(paths)
-        custom_opt = count + 1
-        tests_opt = count + 2
-        download_opt = count + 3
-        settings_opt = count + 4
-        serve_opt = count + 5
-        builder_opt = count + 6
-        quit_opt = count + 7
 
         if hw_profile is not None:
             hs.field("Hardware", hs.hardware_summary(hw_profile))
         _show_update_status()
         hs.section("Select a project")
-        hs.field("Projects", root)
-        print()
         for idx, (lbl, pth) in enumerate(zip(labels, paths), start=1):
-            hs.option(idx, f"{lbl:<28}  {pth}")
-        print()
-        hs.option(custom_opt, "Add / remove custom directory")
-        hs.option(tests_opt, "Tests & Benchmarks (hardware test + speed test downloaded models)")
-        hs.option(download_opt, f"Install / Download models (browse ALL {downloadable_count} models on Hugging Face)")
-        hs.option(settings_opt, "Settings (stack, API agents, compute mode, folders, update)")
-        hs.option(serve_opt, "Host Local API server (OpenAI-compatible endpoint)")
-        hs.option(builder_opt, STACK_BUILDER_LABEL)
-        hs.option(quit_opt, "Quit")
-        choice = _read_prompt(f"Choose [1-{quit_opt}]: ").strip()
-        n = _parse_menu_choice(choice, 1, quit_opt)
-        if n is None:
-            _invalid_option()
-            continue
-        if 1 <= n <= count:
-            target_dir = paths[n - 1]
-        elif n == custom_opt:
+            hs.option(idx, f"{lbl:<24}  {hs.short_path(pth)}")
+
+        hs.section("Actions")
+        _menu_key("a", "Add / remove custom directory")
+        _menu_key("m", f"Install / Download models ({downloadable_count} on Hugging Face)")
+        _menu_key("t", "Tests & Benchmarks (hardware + model speed tests)")
+        _menu_key("v", "Host Local API server (OpenAI-compatible endpoint)")
+        _menu_key("c", STACK_BUILDER_LABEL)
+        _menu_key("s", "Settings (stack, API agents, compute mode, folders, update)")
+        _menu_key("q", "Quit")
+        choice = _read_prompt(f"Choose project [1-{count}] or action [a/m/t/v/c/s/q]: ").strip().lower()
+        if choice == "a":
             manage_custom_projects_menu()
             continue
-        elif n == tests_opt:
+        elif choice == "t":
             tests_menu()
             continue
-        elif n == download_opt:
+        elif choice == "m":
             hw_profile = ensure_hardware_profile(models_dir, force=False)
             hs.run_model_installer_menu(
                 models_dir,
@@ -5531,21 +5528,23 @@ def project_menu(cli_local_model: str = "") -> int:
                 compute_override=compute_mode,
             )
             continue
-        elif n == settings_opt:
+        elif choice == "s":
             settings_menu()
             continue
-        elif n == builder_opt:
+        elif choice == "c":
             custom_stack_builder_menu()
             continue
-        elif n == serve_opt:
+        elif choice == "v":
             if run_local_api_server(cli_local_model, interactive=True):
                 hs.pause_enter()
             continue
-        elif n == quit_opt:
+        elif choice in ("q", "quit"):
             return 0
-        else:
+        n = _parse_menu_choice(choice, 1, count)
+        if n is None:
             _invalid_option()
             continue
+        target_dir = paths[n - 1]
 
         if cli_local_model and "agent_models" not in get_agent_stack_spec(get_agent_stack(cfg)):
             cfg = load_env_vars()
@@ -5581,7 +5580,7 @@ def _bug_report_version() -> str:
         return "unknown"
 
 
-def build_bug_report_markdown(description: str = "") -> str:
+def build_bug_report_markdown(description: str = "", stack_override: str = "") -> str:
     """Collect local diagnostics without querying servers or migrating profiles."""
     cfg = load_env_vars()
     profiles = load_api_profiles()["profiles"] if API_PROFILES_FILE.is_file() else []
@@ -5645,9 +5644,11 @@ def build_bug_report_markdown(description: str = "") -> str:
     if profile.get("gpu_name"):
         lines.append(f"- GPU: {profile['gpu_name']} ({profile.get('vram_total_gib', 'unknown')} GiB VRAM, "
                      f"{profile.get('gpu_backend', 'unknown')})")
+    effective_stack = get_agent_stack(cfg, stack_override)
+    stack_note = f"{effective_stack} (override)" if stack_override else f"{effective_stack} (saved default)"
     lines.extend([
         f"- Tools: {statuses}",
-        f"- Stack: {get_agent_stack(cfg)}",
+        f"- Stack: {stack_note}",
         f"- Interface: {get_interface(cfg)}",
         f"- Compute mode: {get_compute_mode(cfg)}",
         f"- Installed local models: {len(hs.get_installed_models(get_models_dir(cfg)))}",
@@ -5786,10 +5787,57 @@ def _main(argv: list[str]) -> int:
                                         gui_stdin=args.gui_stdin, ctx_size=args.ctx_size, compute=args.compute,
                                         assume_yes=args.yes)
         elif arg == "bug" and not cmd:
-            report = build_bug_report_markdown(" ".join(argv[i + 1:]))
+            bug_stack = cli_stack
+            desc_parts: list[str] = []
+            j = i + 1
+            while j < len(argv):
+                tok = argv[j]
+                if tok == "--stack" and j + 1 < len(argv):
+                    raw_stack = argv[j + 1].strip().lower()
+                    if raw_stack not in STACK_ALIASES and raw_stack not in get_all_stacks():
+                        hs.notice(
+                            f"ERROR: Unknown agent stack '{argv[j + 1]}'. Choose one of: {', '.join(get_all_stacks())}.",
+                            file=sys.stderr,
+                        )
+                        return 1
+                    bug_stack = get_agent_stack(override=raw_stack)
+                    j += 2
+                    continue
+                if tok.startswith("--stack="):
+                    raw_stack = tok.split("=", 1)[1].strip().lower()
+                    if raw_stack not in STACK_ALIASES and raw_stack not in get_all_stacks():
+                        hs.notice(
+                            f"ERROR: Unknown agent stack '{raw_stack}'. Choose one of: {', '.join(get_all_stacks())}.",
+                            file=sys.stderr,
+                        )
+                        return 1
+                    bug_stack = get_agent_stack(override=raw_stack)
+                    j += 1
+                    continue
+                desc_parts.append(tok)
+                j += 1
+            report = build_bug_report_markdown(" ".join(desc_parts), stack_override=bug_stack)
+            copied = _copy_bug_report(report)
+            saved_path: Optional[Path] = None
+            try:
+                BUG_REPORT_FILE.parent.mkdir(parents=True, exist_ok=True)
+                BUG_REPORT_FILE.write_text(report + "\n", encoding="utf-8")
+                saved_path = BUG_REPORT_FILE
+            except OSError:
+                saved_path = None
+            if copied:
+                clip_note = "Copied to clipboard"
+            elif saved_path is not None:
+                clip_note = "Clipboard unavailable (copy below or use saved file)"
+            else:
+                clip_note = "Clipboard unavailable (copy report below)"
+            print(f"  Harness Bug Report", file=sys.stderr)
+            print(f"  {'─' * 40}", file=sys.stderr)
+            print(f"  Clipboard  {clip_note}", file=sys.stderr)
+            if saved_path is not None:
+                print(f"  Saved to   {hs.short_path(saved_path)}", file=sys.stderr)
+            print(f"  Submit at  {ISSUES_URL}\n", file=sys.stderr, flush=True)
             print(report, flush=True)
-            status = "Copied to clipboard." if _copy_bug_report(report) else "Clipboard unavailable. Copy the report above."
-            print(f"{status} Review before posting at {ISSUES_URL}", file=sys.stderr)
             return 0
         elif arg in ("local", "api", "cloud", "setup", "models", "test", "tests", "bench", "test-hw", "hardware", "doctor", "settings", "update", "wipe-traces"):
             if cmd:

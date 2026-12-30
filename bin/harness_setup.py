@@ -1848,10 +1848,30 @@ def notice(message: str, *, file=None) -> None:
     print("  " + paint(f"[{label}]", color, stream), display(detail.strip(), stream), file=stream)
 
 
-def status_badge(ready: bool, detail="", optional="") -> str:
+def short_path(value) -> str:
+    """Display a path with '~' in place of the user's home directory."""
+    text = str(value)
+    if not text:
+        return text
+    home = str(Path.home())
+    if text == home:
+        return "~"
+    for sep in ("/", "\\"):
+        if text.startswith(home + sep):
+            return "~" + text[len(home):]
+    return text
+
+
+def status_badge(ready: bool, detail="", optional="", fix="") -> str:
     if ready:
         return rgb("[OK]", *GLACIER, bold=True) + (f"  {detail}" if detail else "")
-    return rgb("[MISSING]", *ALPINE, bold=True) + (f"  (optional: {optional})" if optional else "")
+    notes = []
+    if optional:
+        notes.append(f"optional: {optional}")
+    if fix:
+        notes.append(fix)
+    suffix = f"  ({' — '.join(notes)})" if notes else ""
+    return rgb("[MISSING]", *ALPINE, bold=True) + suffix
 
 
 def clipped(value: str, width: int) -> str:
@@ -3311,16 +3331,16 @@ def print_doctor(workspace: Path, models_dir: Path) -> None:
     hw_profile = hhw.load_hardware_profile()
 
     section("Harness Environment Doctor")
-    field("Workspace", workspace)
+    field("Workspace", short_path(workspace))
     field("OS", os_name)
-    field("Python", f"{platform.python_version()} ({sys.executable})")
+    field("Python", f"{platform.python_version()} ({short_path(sys.executable)})")
     field("CPU Threads", f"{detect_threads()} (default for llama.cpp)")
-    field("OpenCode", status_badge(bool(opencode), opencode))
-    field("llama.cpp", status_badge(bool(llama_rt), llama_rt[2] if llama_rt else ""))
-    field("llama-bench", status_badge(bool(llama_bench), llama_bench[2] if llama_bench else "", "speed benchmark"))
-    field("uv / uvx", status_badge(bool(uvx), uvx))
-    field("pandoc", status_badge(bool(pandoc), pandoc))
-    field("typst", status_badge(bool(typst), typst))
+    field("OpenCode", status_badge(bool(opencode), short_path(opencode) if opencode else "", fix="run 'harness setup'"))
+    field("llama.cpp", status_badge(bool(llama_rt), short_path(llama_rt[2]) if llama_rt else "", fix="run 'harness setup'"))
+    field("llama-bench", status_badge(bool(llama_bench), short_path(llama_bench[2]) if llama_bench else "", "speed benchmark", "run 'harness setup'"))
+    field("uv / uvx", status_badge(bool(uvx), short_path(uvx) if uvx else "", fix="run 'harness setup'"))
+    field("pandoc", status_badge(bool(pandoc), short_path(pandoc) if pandoc else "", "document export", "run 'harness setup'"))
+    field("typst", status_badge(bool(typst), short_path(typst) if typst else "", "PDF export", "run 'harness setup'"))
     if IS_WINDOWS:
         d_ok = (_windows_desktop_dir() / "Harness.lnk").exists()
         p_dir = _windows_start_menu_programs_dir()
@@ -3336,12 +3356,16 @@ def print_doctor(workspace: Path, models_dir: Path) -> None:
         free_str = f"{_format_bytes(usage.free)} free"
     except OSError:
         pass
-    field("Models Dir", f"{models_dir} ({free_str})")
+    field("Models Dir", f"{short_path(models_dir)} ({free_str})")
 
     section("Hardware Profile")
     if hw_profile:
         field("Hardware", hardware_summary(hw_profile))
-        print(f"  CPU ~{hw_profile.get('cpu_bw_gbs')} GB/s | GPU ~{hw_profile.get('gpu_bw_gbs')} GB/s | Tested {hw_profile.get('tested_at')}")
+        bw_parts = [f"CPU ~{hw_profile.get('cpu_bw_gbs')} GB/s"]
+        if hw_profile.get("gpu_has_compute"):
+            bw_parts.append(f"GPU ~{hw_profile.get('gpu_bw_gbs')} GB/s")
+        bw_parts.append(f"Tested {hw_profile.get('tested_at')}")
+        print("  " + " | ".join(bw_parts))
     else:
         print("  (not tested yet - run 'harness bench')")
 
@@ -3362,12 +3386,19 @@ def print_doctor(workspace: Path, models_dir: Path) -> None:
 
 
 def _explain_memory(profile: dict) -> None:
+    total = profile.get("ram_total_gib")
     ram = profile.get("ram_avail_gib")
-    vram = profile.get("vram_free_gib")
-    field("Available RAM", f"{ram:.2f} GiB" if isinstance(ram, (int, float)) else "unknown")
-    field("Free VRAM", f"{vram:.2f} GiB" if isinstance(vram, (int, float)) else "unknown")
-    print("  Too Big means the model and context exceed usable memory after system reserves.")
-    print("  Shared graphics memory counts once. Close other apps and repeat the hardware check.")
+    if isinstance(total, (int, float)) and isinstance(ram, (int, float)):
+        ram_text = f"{ram:.2f} GiB free of {total:.1f} GiB"
+    elif isinstance(ram, (int, float)):
+        ram_text = f"{ram:.2f} GiB"
+    else:
+        ram_text = "unknown"
+    field("RAM", ram_text)
+    if profile.get("gpu_has_compute"):
+        vram = profile.get("vram_free_gib")
+        field("Free VRAM", f"{vram:.2f} GiB" if isinstance(vram, (int, float)) else "unknown")
+    print("  Too Big means the model + context exceed usable memory after OS reserves.")
 
 
 def run_model_installer_menu(
@@ -3380,7 +3411,7 @@ def run_model_installer_menu(
     downloadable = [m for m in LOCAL_MODELS if is_model_downloadable(m)]
     profile = hw_profile if hw_profile is not None else hhw.load_hardware_profile()
     last_installed: Optional[str] = None
-    active_tab = "a"
+    active_tab = "r" if profile is not None else "a"
     search_query = ""
 
     tab_to_tier = {
@@ -3400,6 +3431,8 @@ def run_model_installer_menu(
         if profile is not None:
             recs = hhw.recommend_models(downloadable, profile, compute_override=compute_override, limit=8)
             badges = {m["id"]: b for m, _ev, b in recs}
+            if active_tab == "r" and not recs and not search_query:
+                active_tab = "1"
 
         if search_query:
             q_low = search_query.lower()
@@ -3413,7 +3446,7 @@ def run_model_installer_menu(
             heading = f"Search: '{search_query}' ({len(shown)} match(es))"
         elif active_tab == "r" and profile is not None:
             shown = [m for m, _ev, _b in recs]
-            heading = "Recommended for Your Hardware"
+            heading = f"Recommended for Your Hardware ({len(shown)} of {len(downloadable)})"
         elif active_tab in tab_to_tier:
             tier_key = tab_to_tier[active_tab]
             shown = [m for m in downloadable if m.get("tier") == tier_key]
@@ -3430,17 +3463,33 @@ def run_model_installer_menu(
         section(f"Download Offline AI Models — {heading}")
         if profile is not None:
             field("Hardware", hardware_summary(profile))
-        field("Save folder", models_dir)
+        field("Save folder", short_path(models_dir))
         avail = _width()
+
+        def _tab_label(key: str, text: str) -> str:
+            if not search_query and active_tab == key:
+                return rgb(text, *MINT, bold=True)
+            return rgb(text, *LAVENDER)
+
+        t_rec = _tab_label("r", "[r] Recommended")
+        t_all = _tab_label("a", f"[a] All ({len(downloadable)})")
+        t_tiers = [
+            _tab_label("1", "[t1] Tiny 1-2.3B"),
+            _tab_label("2", "[t2] Small 3-4.5B"),
+            _tab_label("3", "[t3] Med 7-8.2B"),
+            _tab_label("4", "[t4] Mid 9-16B"),
+            _tab_label("5", "[t5] Large 20-35B"),
+            _tab_label("6", "[t6] XL 36B+"),
+        ]
         if avail >= 128:
-            print("\n  [a] All  [r] Recommended  |  [t1] Tiny 1-2.3B  [t2] Small 3-4.5B  [t3] Med 7-8.2B  [t4] Mid 9-16B  [t5] Large 20-35B  [t6] XL 36B+\n")
+            print(f"\n  {t_rec}  {t_all}  |  " + "  ".join(t_tiers) + "\n")
         elif avail >= 88:
-            print("\n  [a] All   [r] Recommended")
-            print("  [t1] Tiny 1-2.3B  [t2] Small 3-4.5B  [t3] Med 7-8.2B  [t4] Mid 9-16B  [t5] Large 20-35B  [t6] XL 36B+\n")
+            print(f"\n  {t_rec}   {t_all}")
+            print("  " + "  ".join(t_tiers) + "\n")
         else:
-            print("\n  [a] All        [r] Recommended")
-            print("  [t1] Tiny 1-2.3B   [t2] Small 3-4.5B   [t3] Med 7-8.2B")
-            print("  [t4] Mid 9-16B   [t5] Large 20-35B   [t6] XL 36B+\n")
+            print(f"\n  {t_rec}   {t_all}")
+            print("  " + "   ".join(t_tiers[:3]))
+            print("  " + "   ".join(t_tiers[3:]) + "\n")
 
         eval_map: dict[str, dict] = {}
         rows: list[dict] = []
@@ -3452,8 +3501,12 @@ def run_model_installer_menu(
                 ev = hhw.evaluate_model(m, profile, compute_override=compute_override)
                 eval_map[m["id"]] = ev
                 mode_str = "Combo" if ev["mode"] == "Combined" else ev["mode"]
-                speed_full = ev["speed_display"]
-                speed_short = speed_full.split("(")[-1].rstrip(")") if "(" in speed_full else speed_full
+                if not ev["fits"]:
+                    speed_full = display("—")
+                    speed_short = speed_full
+                else:
+                    speed_full = ev["speed_display"]
+                    speed_short = speed_full.split("(")[-1].rstrip(")") if "(" in speed_full else speed_full
             else:
                 mode_str = "-"
                 speed_full = str(m.get("speed") or "-")
