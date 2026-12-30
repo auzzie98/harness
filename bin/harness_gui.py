@@ -2767,6 +2767,8 @@ class HarnessMainWindow(QMainWindow):
         self._cs_editing_id = ""
         self._cs_id_edited = False
         self._cs_snapshot: Optional[dict] = None
+        self._launch_local_model_id = ""
+        self._installed_local_models: list[dict] = []
         self._settings_snapshot: Optional[dict] = None
         self._llama_snapshot: Optional[dict] = None
         self._sched_entries: list[dict] = []
@@ -2893,35 +2895,18 @@ class HarnessMainWindow(QMainWindow):
         form.addRow("Active Roles:", self.launch_stack_info)
 
         self.launch_mode = QComboBox()
-        self.launch_mode.addItem("Local (runs 100% privately on your PC)", "local")
-        self.launch_mode.addItem("Hybrid API (cloud AI for heavy coding + local AI for the rest)", "api")
-        self.launch_mode.addItem("Cloud API (all agents use your saved cloud API profile)", "cloud")
+        self.launch_mode.addItem("Local Only (runs 100% privately on your PC)", "local")
+        self.launch_mode.addItem("Hybrid (pick local or cloud API model per agent)", "api")
         self.launch_mode.setToolTip(
-            "Local: runs privately and free on your own PC.\n"
-            "Hybrid API: uses a cloud API for heavy coding while keeping other roles local.\n"
-            "Cloud API: sends all roles to your saved cloud API profile."
+            "Local Only: all agents run privately and free on your PC.\n"
+            "Hybrid: pick a local model or any saved Cloud API profile per agent below."
         )
-        self.launch_mode.currentIndexChanged.connect(self._on_launch_stack_changed)
+        self.launch_mode.currentIndexChanged.connect(self._on_launch_mode_changed)
         form.addRow("Run Mode:", self.launch_mode)
-
-        self.launch_local_model = QComboBox()
-        self.launch_local_model.setToolTip(
-            "Local AI model to run on your PC (used in Local and Hybrid API modes)."
-        )
-        self.launch_local_model.currentIndexChanged.connect(self._on_launch_target_changed)
-        form.addRow("Local Model:", self.launch_local_model)
-
-        self.launch_api_profile = QComboBox()
-        self.launch_api_profile.setToolTip(
-            "Saved cloud API provider and key to use (used in Hybrid API and Cloud API modes)."
-        )
-        self.launch_api_profile.currentIndexChanged.connect(self._on_launch_target_changed)
-        form.addRow("API Profile:", self.launch_api_profile)
 
         layout.addWidget(cfg_box)
 
         self.custom_stack_box = self._build_custom_stack_builder()
-        self.custom_stack_box.hide()
         layout.addWidget(self.custom_stack_box)
 
         cmd_box = QGroupBox("Command Preview")
@@ -2965,8 +2950,8 @@ class HarnessMainWindow(QMainWindow):
         status_layout.addWidget(self.launch_readiness_label)
         self.launch_tips_label = QLabel(
             "• Solo runs 1 main agent (with Prompter & Session Trace utility roles) in Focused mode.\n"
-            "• Dual / Full Team split planning, coding, and review across specialized agents.\n"
-            "• Switch Run Mode between Local (private GGUF models), Hybrid API, or Cloud API at any time."
+            "• Dual / Full Team / Plugin stacks split planning, coding, and review across specialized agents.\n"
+            "• Switch Run Mode between Local Only or Hybrid and choose each agent's model in the Agent Stack Builder."
         )
         self.launch_tips_label.setWordWrap(True)
         self.launch_tips_label.setObjectName("mutedSmall")
@@ -3029,11 +3014,13 @@ class HarnessMainWindow(QMainWindow):
             self._update_launch_preview()
 
     def _build_custom_stack_builder(self) -> QGroupBox:
-        box = QGroupBox("Custom Agent Stack Builder")
+        box = QGroupBox("Agent Stack Builder")
         vbox = QVBoxLayout(box)
         vbox.setSpacing(8)
 
-        top = QHBoxLayout()
+        self._cs_meta_widget = QWidget()
+        top = QHBoxLayout(self._cs_meta_widget)
+        top.setContentsMargins(0, 0, 0, 0)
         top.addWidget(QLabel("Stack Name:"))
         self.cs_label = QLineEdit()
         self.cs_label.setPlaceholderText("My Custom Team")
@@ -3051,7 +3038,7 @@ class HarnessMainWindow(QMainWindow):
         self.cs_btn_delete.setEnabled(False)
         self.cs_btn_delete.clicked.connect(self._delete_custom_stack_inline)
         top.addWidget(self.cs_btn_delete)
-        vbox.addLayout(top)
+        vbox.addWidget(self._cs_meta_widget)
 
         self.cs_routing_note = QLabel("")
         self.cs_routing_note.setWordWrap(True)
@@ -3077,7 +3064,7 @@ class HarnessMainWindow(QMainWindow):
         self.cs_add_combo.setMinimumWidth(210)
         self.cs_btn_add = QPushButton("+ Add Agent")
         self.cs_btn_add.clicked.connect(self._cs_add_selected_agent)
-        self.cs_btn_save = QPushButton("Save Custom Stack")
+        self.cs_btn_save = QPushButton("Save Stack")
         self.cs_btn_save.setObjectName("primary")
         self.cs_btn_save.clicked.connect(self._save_custom_stack_inline)
         bot.addWidget(self.cs_add_combo)
@@ -3098,10 +3085,33 @@ class HarnessMainWindow(QMainWindow):
         self._cs_id_edited = True
         self._update_launch_preview()
 
+    @staticmethod
+    def _cs_split_combo_value(raw: str) -> tuple[str, str]:
+        val = str(raw or "local").strip()
+        if val == "local":
+            return "local", ""
+        if val.startswith("local:"):
+            return "local", val[6:]
+        return val, ""
+
+    def _cs_local_combo_value(self) -> str:
+        return f"local:{self._launch_local_model_id}" if self._launch_local_model_id else "local"
+
+    def _cs_is_custom_stack_id(self, sid: str) -> bool:
+        if sid == CUSTOM_STACK_SENTINEL:
+            return True
+        if sid in hc.AGENT_STACKS:
+            return False
+        spec = hc.get_all_stacks().get(sid, {})
+        return "plugin_id" not in spec
+
+    def _cs_effective_agent_routes(self) -> dict[str, str]:
+        return {
+            r["agent"]: self._cs_split_combo_value(str(r["model_combo"].currentData() or "local"))[0]
+            for r in self._cs_rows
+        }
+
     def _cs_preferred_api_route(self) -> str:
-        selected_pid = str(self.launch_api_profile.currentData() or "").strip()
-        if selected_pid:
-            return f"api:{selected_pid}"
         active = hc.get_active_api_profile()
         if active and active.get("id"):
             return f"api:{active['id']}"
@@ -3112,64 +3122,102 @@ class HarnessMainWindow(QMainWindow):
                 return f"api:{pid}"
         return "api:unconfigured"
 
-    def _cs_local_model_label(self) -> str:
-        mid = str(self.launch_local_model.currentData() or "").strip()
-        if mid:
-            text = self.launch_local_model.currentText().strip()
-            return f"Local model: {text}"
-        return "Local model (uses selected Local Model)"
-
     def _launch_routes(self, *, saved_only=False) -> dict:
         sid = self.launch_stack.currentData() or "team"
-        if sid == CUSTOM_STACK_SENTINEL or (not saved_only and sid not in hc.AGENT_STACKS and self._cs_dirty()):
-            routes = {r["agent"]: r["model_combo"].currentData() or "local" for r in self._cs_rows}
+        mode = self.launch_mode.currentData() or "local"
+        if not saved_only and self._cs_rows:
+            routes = self._cs_effective_agent_routes()
             spec = {"active_agents": list(routes), "agent_models": routes}
         else:
             spec = hc.get_agent_stack_spec(sid)
         return hc.resolve_effective_routes(
-            spec, self.launch_mode.currentData() or "local",
-            local_model_id=self.launch_local_model.currentData() or "",
-            api_profile_id=self.launch_api_profile.currentData() or "",
+            spec, mode,
+            local_model_id=self._launch_local_model_id,
         )
 
     def _cs_update_routing_note(self, resolution: dict) -> None:
         if resolution["conflicts"]:
             self.cs_routing_note.setText("\n".join(resolution["conflicts"]))
+        elif resolution["mode"] == "local":
+            self.cs_routing_note.setText(
+                "Local Only mode: pick the local GGUF model below (all local agents share one active llama-server model)."
+            )
         else:
-            self.cs_routing_note.setText({
-                "local": "Local mode: agents use the selected Local Model above.",
-                "cloud": "Cloud API mode: each agent uses the API profile shown below.",
-                "api": "Hybrid API mode: choose Local Model or a saved Cloud API profile per agent.",
-            }[resolution["mode"]])
+            self.cs_routing_note.setText(
+                "Hybrid mode: pick a local model or saved Cloud API profile per agent (local agents share one active llama-server model)."
+            )
 
     def _cs_populate_model_combo(self, combo: QComboBox, selected_route: str = "local") -> None:
         mode = self.launch_mode.currentData() or "local"
+        sid = self.launch_stack.currentData() or "team"
+        route_kind, route_local_id = self._cs_split_combo_value(selected_route)
+        if route_kind == "local":
+            effective_mid = route_local_id or self._launch_local_model_id
+            target_data = f"local:{effective_mid}" if effective_mid else "local"
+        elif mode == "local" and not self._cs_is_custom_stack_id(sid):
+            target_data = self._cs_local_combo_value()
+        else:
+            target_data = route_kind
+
+        installed = self._installed_local_models
+        installed_ids = {m["id"] for m in installed}
         combo.blockSignals(True)
         combo.clear()
-        if mode != "cloud" or selected_route == "local":
-            suffix = " [conflicts with Cloud API mode]" if mode == "cloud" else ""
-            combo.addItem(self._cs_local_model_label() + suffix, "local")
-        suffix = " [conflicts with Local mode]" if mode == "local" else ""
+        combo.addItem(
+            "Local: (auto — default local model)" if installed else "Local: (no local models installed)",
+            "local",
+        )
+        for m in installed:
+            combo.addItem(f"Local: {m['label']} ({m['size_gib']:.2f} GiB)", f"local:{m['id']}")
+        if self._launch_local_model_id and self._launch_local_model_id not in installed_ids:
+            combo.addItem(f"Local: {self._launch_local_model_id} (not installed)", f"local:{self._launch_local_model_id}")
+
+        suffix = " [conflicts with Local Only mode]" if mode == "local" else ""
         for p in hc.get_saved_api_profiles():
             pid = p["id"]
             route = f"api:{pid}"
-            match = route.casefold() == selected_route.casefold()
+            match = route.casefold() == target_data.casefold()
             if mode != "local" or match:
-                combo.addItem(f"API: {p.get('name', pid)} ({p.get('model', '')}){suffix}",
-                              selected_route if match else route)
-        if combo.findData(selected_route) < 0:
-            label = f"API: {selected_route.removeprefix('api:')} [missing]{suffix}"
-            if selected_route == "api:active" and mode != "local":
-                label = "API: default saved profile"
-            combo.addItem(label, selected_route)
-        combo.setCurrentIndex(combo.findData(selected_route))
+                combo.addItem(
+                    f"API: {p.get('name', pid)} ({p.get('model', '')}){suffix}",
+                    target_data if match else route,
+                )
+        if combo.findData(target_data) < 0:
+            if target_data.startswith("local:"):
+                mid = target_data[6:]
+                combo.addItem(f"Local: {mid} (not installed)", target_data)
+            else:
+                label = f"API: {target_data.removeprefix('api:')} [missing]{suffix}"
+                if target_data == "api:active" and mode != "local":
+                    label = "API: default saved profile"
+                combo.addItem(label, target_data)
+        combo.setCurrentIndex(max(0, combo.findData(target_data)))
         combo.blockSignals(False)
 
     def _cs_refresh_row_models(self) -> None:
-        # Preserve each row's configured route when Run Mode changes so legacy api_agents are never dropped.
+        # Preserve each row's configured route when Run Mode changes so custom api_agents are never dropped.
         for row in self._cs_rows:
             combo = row["model_combo"]
             self._cs_populate_model_combo(combo, combo.currentData() or "local")
+
+    def _on_cs_row_model_changed(self, changed_row: dict) -> None:
+        raw = str(changed_row["model_combo"].currentData() or "local")
+        route_kind, mid = self._cs_split_combo_value(raw)
+        if route_kind == "local":
+            self._launch_local_model_id = mid
+            target_val = self._cs_local_combo_value()
+            for row in self._cs_rows:
+                if row is changed_row:
+                    continue
+                other_kind, _ = self._cs_split_combo_value(str(row["model_combo"].currentData() or "local"))
+                if other_kind == "local":
+                    combo = row["model_combo"]
+                    combo.blockSignals(True)
+                    idx = combo.findData(target_val)
+                    if idx >= 0:
+                        combo.setCurrentIndex(idx)
+                    combo.blockSignals(False)
+        self._on_cs_builder_changed()
 
     def _cs_clear_rows(self) -> None:
         for row in self._cs_rows:
@@ -3201,7 +3249,6 @@ class HarnessMainWindow(QMainWindow):
 
         combo = QComboBox()
         self._cs_populate_model_combo(combo, route)
-        combo.currentIndexChanged.connect(self._on_cs_builder_changed)
 
         btn_rm = QPushButton("✕")
         btn_rm.setFixedWidth(30)
@@ -3213,15 +3260,15 @@ class HarnessMainWindow(QMainWindow):
         row_l.addWidget(btn_rm)
 
         self.cs_rows_layout.insertWidget(self.cs_rows_layout.count() - 1, row_w)
-        self._cs_rows.append(
-            {
-                "agent": slug,
-                "widget": row_w,
-                "radio": radio,
-                "model_combo": combo,
-                "remove_btn": btn_rm,
-            }
-        )
+        row_entry = {
+            "agent": slug,
+            "widget": row_w,
+            "radio": radio,
+            "model_combo": combo,
+            "remove_btn": btn_rm,
+        }
+        combo.currentIndexChanged.connect(lambda _idx=0, r=row_entry: self._on_cs_row_model_changed(r))
+        self._cs_rows.append(row_entry)
         if is_primary or len(self._cs_rows) == 1:
             radio.setChecked(True)
         self._cs_sync_row_controls()
@@ -3254,33 +3301,46 @@ class HarnessMainWindow(QMainWindow):
     def _cs_default_route_for_new_agent(self) -> str:
         """Inherit the active Run Mode or stack's API route for newly added agents."""
         mode = self.launch_mode.currentData() or "local"
-        if mode == "cloud":
-            return self._cs_preferred_api_route()
-        if not self._cs_rows:
-            return "local"
-        routes = [str(r["model_combo"].currentData() or "local") for r in self._cs_rows]
+        if mode == "local" or not self._cs_rows:
+            return self._cs_local_combo_value()
+        routes = [self._cs_split_combo_value(str(r["model_combo"].currentData() or "local"))[0] for r in self._cs_rows]
         if all(r.startswith("api:") for r in routes):
             primary_route = next(
-                (str(r["model_combo"].currentData() or "") for r in self._cs_rows if r["radio"].isChecked()),
+                (self._cs_split_combo_value(str(r["model_combo"].currentData() or ""))[0]
+                 for r in self._cs_rows if r["radio"].isChecked()),
                 "",
             )
             return primary_route if primary_route.startswith("api:") else routes[0]
-        return "local"
+        return self._cs_local_combo_value()
 
     def _cs_current_state(self) -> dict:
         return {
             "label": self.cs_label.text().strip(),
             "id": self.cs_id.text().strip(),
             "rows": [
-                (r["agent"], str(r["model_combo"].currentData() or "local"), r["radio"].isChecked())
+                (r["agent"], self._cs_split_combo_value(str(r["model_combo"].currentData() or "local"))[0], r["radio"].isChecked())
                 for r in self._cs_rows
             ],
         }
 
     def _cs_dirty(self) -> bool:
-        if self.custom_stack_box.isHidden() or self._cs_snapshot is None:
+        if self._cs_snapshot is None:
+            return False
+        sid = self.launch_stack.currentData() or "team"
+        if not self._cs_is_custom_stack_id(sid):
             return False
         return self._cs_current_state() != self._cs_snapshot
+
+    def _cs_structural_dirty(self) -> bool:
+        """True when a built-in/plugin stack's agent roster or primary agent was modified."""
+        if self._cs_snapshot is None:
+            return False
+        sid = self.launch_stack.currentData() or "team"
+        if self._cs_is_custom_stack_id(sid):
+            return False
+        cur_roster = [(a, p) for a, _r, p in self._cs_current_state()["rows"]]
+        orig_roster = [(a, p) for a, _r, p in self._cs_snapshot["rows"]]
+        return cur_roster != orig_roster
 
     def _confirm_discard_cs(self) -> bool:
         if not self._cs_dirty():
@@ -3355,8 +3415,7 @@ class HarnessMainWindow(QMainWindow):
         self._cs_clear_rows()
         available = _available_agent_names()
         starter = [a for a in DEFAULT_CUSTOM_TEMPLATE if a in available] or list(DEFAULT_CUSTOM_TEMPLATE)
-        mode = self.launch_mode.currentData() or "local"
-        default_route = self._cs_preferred_api_route() if mode == "cloud" else "local"
+        default_route = self._cs_local_combo_value()
         for idx, ag in enumerate(starter):
             self._cs_add_agent_row(ag, route=default_route, is_primary=(idx == 0))
         self._cs_sync_row_controls()
@@ -3367,23 +3426,28 @@ class HarnessMainWindow(QMainWindow):
         if not spec:
             return
         _, name_to_slug = _agent_slug_maps(self.agents)
+        is_custom = self._cs_is_custom_stack_id(stack_id)
         self._cs_loaded_key = stack_id
         self._cs_loaded_spec = dict(spec)
-        self._cs_editing_id = stack_id
-        self._cs_id_edited = True
+        self._cs_editing_id = stack_id if is_custom else ""
+        self._cs_id_edited = is_custom
         self.cs_label.blockSignals(True)
-        self.cs_label.setText(str(spec.get("label") or ""))
+        self.cs_label.setText(str(spec.get("label") or "") if is_custom else "")
         self.cs_label.blockSignals(False)
         self.cs_id.blockSignals(True)
-        self.cs_id.setText(str(spec.get("id") or stack_id))
+        self.cs_id.setText(str(spec.get("id") or stack_id) if is_custom else "")
         self.cs_id.blockSignals(False)
-        self.cs_btn_delete.setEnabled(stack_id not in hc.AGENT_STACKS)
+        self.cs_btn_delete.setEnabled(is_custom)
         self._cs_clear_rows()
 
         raw_active = list(spec.get("active_agents") or ())
         active = list(dict.fromkeys(_canonical_agent_id(a, name_to_slug) for a in raw_active))
         default_agent = _canonical_agent_id(spec.get("default_agent") or "", name_to_slug)
-        routes = _resolve_editor_stack_routes(spec, name_to_slug, self._cs_preferred_api_route())
+        mode = self.launch_mode.currentData() or "local"
+        if mode == "local" and not is_custom:
+            routes = dict.fromkeys(active, "local")
+        else:
+            routes = _resolve_editor_stack_routes(spec, name_to_slug, self._cs_preferred_api_route())
         for idx, slug in enumerate(active):
             route = routes[slug]
             is_primary = (slug == default_agent) if default_agent in active else (idx == 0)
@@ -3391,10 +3455,21 @@ class HarnessMainWindow(QMainWindow):
         self._cs_sync_row_controls()
         self._cs_snapshot = self._cs_current_state()
 
-    def _on_launch_target_changed(self) -> None:
-        if not self.custom_stack_box.isHidden():
+    def _on_launch_mode_changed(self) -> None:
+        sid = self.launch_stack.currentData() or "team"
+        if not self._cs_is_custom_stack_id(sid):
+            mode = self.launch_mode.currentData() or "local"
+            spec = hc.get_all_stacks().get(sid, {})
+            _, name_to_slug = _agent_slug_maps(self.agents)
+            if mode == "api" and spec.get("api_agents"):
+                routes = _resolve_editor_stack_routes(spec, name_to_slug, self._cs_preferred_api_route())
+                for row in self._cs_rows:
+                    self._cs_populate_model_combo(row["model_combo"], routes.get(row["agent"], "local"))
+            else:
+                self._cs_refresh_row_models()
+        else:
             self._cs_refresh_row_models()
-        self._update_launch_preview()
+        self._on_launch_stack_changed()
 
     def _on_cs_builder_changed(self) -> None:
         if self.launch_stack.currentData() == CUSTOM_STACK_SENTINEL:
@@ -3413,26 +3488,40 @@ class HarnessMainWindow(QMainWindow):
         )
 
     def _save_custom_stack_inline(self) -> bool:
-        label = self.cs_label.text().strip()
-        if not label:
-            QMessageBox.warning(self, "Save Custom Stack", "Please enter a Stack Name.")
-            self.cs_label.setFocus()
-            return False
-        stack_id = self.cs_id.text().strip() or _slugify(label)
+        cur_sid = self.launch_stack.currentData() or "team"
+        if not self._cs_is_custom_stack_id(cur_sid):
+            spec_now = hc.get_all_stacks().get(cur_sid, {})
+            suggested = f"{spec_now.get('label') or cur_sid} Custom"
+            name, ok = QInputDialog.getText(
+                self, "Save as Custom Stack", "Enter a name for the new custom stack:", text=suggested
+            )
+            if not ok or not name.strip():
+                return False
+            label = name.strip()
+            stack_id = _slugify(label)
+        else:
+            label = self.cs_label.text().strip()
+            if not label:
+                QMessageBox.warning(self, "Save Stack", "Please enter a Stack Name.")
+                self.cs_label.setFocus()
+                return False
+            stack_id = self.cs_id.text().strip() or _slugify(label)
         if not stack_id or not hc.SLUG_RE.match(stack_id):
             QMessageBox.warning(
-                self, "Save Custom Stack", "Stack ID must use lowercase letters, digits, and hyphens."
+                self, "Save Stack", "Stack ID must use lowercase letters, digits, and hyphens."
             )
-            self.cs_id.setFocus()
+            if self._cs_meta_widget.isVisible():
+                self.cs_id.setFocus()
             return False
         if stack_id in hc.STACK_ALIASES:
             QMessageBox.warning(
-                self, "Save Custom Stack", f"'{stack_id}' is a stock stack ID. Choose a different Stack ID."
+                self, "Save Stack", f"'{stack_id}' is a stock stack ID. Choose a different Stack ID."
             )
-            self.cs_id.setFocus()
+            if self._cs_meta_widget.isVisible():
+                self.cs_id.setFocus()
             return False
         if not self._cs_rows:
-            QMessageBox.warning(self, "Save Custom Stack", "Add at least one agent to the stack.")
+            QMessageBox.warning(self, "Save Stack", "Add at least one agent to the stack.")
             return False
 
         active_agents = [r["agent"] for r in self._cs_rows]
@@ -3440,10 +3529,7 @@ class HarnessMainWindow(QMainWindow):
             (r["agent"] for r in self._cs_rows if r["radio"].isChecked()),
             active_agents[0],
         )
-        agent_models = {
-            r["agent"]: str(r["model_combo"].currentData() or "local")
-            for r in self._cs_rows
-        }
+        agent_models = self._cs_effective_agent_routes()
         api_agents = [a for a, route in agent_models.items() if route != "local"]
         unresolved = [
             a for a, route in agent_models.items()
@@ -3532,8 +3618,8 @@ class HarnessMainWindow(QMainWindow):
                 return
         self._last_stack_idx = new_idx
         if sid == CUSTOM_STACK_SENTINEL:
-            self.custom_stack_box.show()
-            self.launch_status_box.hide()
+            self._cs_meta_widget.show()
+            self.cs_btn_save.setText("Save Stack")
             if self._cs_loaded_key != CUSTOM_STACK_SENTINEL:
                 self._cs_load_template()
             else:
@@ -3542,18 +3628,13 @@ class HarnessMainWindow(QMainWindow):
             self._update_launch_preview()
             return
 
-        if sid not in hc.AGENT_STACKS:
-            self.custom_stack_box.show()
-            self.launch_status_box.hide()
-            if self._cs_loaded_key != sid:
-                self._cs_load_saved_stack(sid)
-            else:
-                self._cs_refresh_row_models()
+        is_custom = self._cs_is_custom_stack_id(sid)
+        self._cs_meta_widget.setVisible(is_custom)
+        self.cs_btn_save.setText("Save Stack" if is_custom else "Save as Custom Stack...")
+        if self._cs_loaded_key != sid:
+            self._cs_load_saved_stack(sid)
         else:
-            self.custom_stack_box.hide()
-            self.launch_status_box.show()
-            self._cs_loaded_key = None
-            self._cs_snapshot = None
+            self._cs_refresh_row_models()
 
         spec = hc.get_agent_stack_spec(sid)
         main_roles = [r for r in spec["active_agents"] if r not in UTILITY_ROLES]
@@ -3604,7 +3685,7 @@ class HarnessMainWindow(QMainWindow):
                 combo.addItem(text, sid)
             if combo is self.launch_stack:
                 combo.addItem(
-                    "Custom Agent Stack... (configure agents & models inline)",
+                    "+ New Custom Agent Stack...",
                     CUSTOM_STACK_SENTINEL,
                 )
             combo.setCurrentIndex(max(0, combo.findData(selected)))
@@ -3637,16 +3718,18 @@ class HarnessMainWindow(QMainWindow):
         if proj:
             args.extend(["--dir", str(proj)])
         sid = self.launch_stack.currentData() or "team"
-        if sid == CUSTOM_STACK_SENTINEL:
+        is_custom_draft = sid == CUSTOM_STACK_SENTINEL
+        if is_custom_draft:
             sid = self.cs_id.text().strip() or _slugify(self.cs_label.text()) or "custom-stack"
         args.extend(["--stack", sid, "--exec-mode", self.launch_execution.currentData()])
         mode = self.launch_mode.currentData() or "local"
-        model_id = self.launch_local_model.currentData() or ""
-        if mode != "cloud" and model_id:
-            args.extend(["--local-model", model_id])
-        api_id = self.launch_api_profile.currentData() or ""
-        if mode != "local" and api_id and "agent_models" not in hc.get_all_stacks().get(sid, {}):
-            args.extend(["--api-profile", api_id])
+        routes = self._cs_effective_agent_routes()
+        uses_local = "local" in routes.values() if routes else (mode == "local")
+        if uses_local and self._launch_local_model_id:
+            args.extend(["--local-model", self._launch_local_model_id])
+        if mode == "api" and not is_custom_draft and not self._cs_is_custom_stack_id(sid):
+            for ag, rt in routes.items():
+                args.extend(["--agent-model", f"{ag}={rt}"])
         args.append(mode)
         return args
 
@@ -3672,26 +3755,20 @@ class HarnessMainWindow(QMainWindow):
         profiles_count = len(hc.get_saved_api_profiles())
         hw_text = hs.hardware_summary(self.hw_profile) if self.hw_profile else "Not benchmarked yet"
         mode = self.launch_mode.currentData() or "local"
-        if mode == "cloud":
+        if mode == "local":
             route_status = (
-                f"Routing: Cloud API ({self.launch_api_profile.currentText().strip()})"
-                if profiles_count
-                else "Routing: Cloud API (⚠ no saved API profile)"
-            )
-        elif mode == "local":
-            route_status = (
-                f"Routing: Local ({installed_count} installed model{'s' if installed_count != 1 else ''})"
+                f"Routing: Local Only ({installed_count} installed model{'s' if installed_count != 1 else ''})"
                 if installed_count
-                else "Routing: Local (⚠ 0 local models installed — download a starter model below)"
+                else "Routing: Local Only (⚠ 0 local models installed — download a starter model below)"
             )
         else:
             route_status = (
-                f"Routing: Hybrid API ({installed_count} local model{'s' if installed_count != 1 else ''}, "
+                f"Routing: Hybrid ({installed_count} local model{'s' if installed_count != 1 else ''}, "
                 f"{profiles_count} API profile{'s' if profiles_count != 1 else ''})"
             )
         if resolution["conflicts"]:
             route_status = "Routing: " + " ".join(resolution["conflicts"])
-        elif self.launch_stack.currentData() not in hc.AGENT_STACKS:
+        elif resolution["routes"]:
             route_status = "Routing: " + ", ".join(f"{a} → {r}" for a, r in resolution["routes"].items())
         self.launch_readiness_label.setText(
             f"{proj_status}   ·   {route_status}\nHardware: {hw_text}"
@@ -3699,33 +3776,17 @@ class HarnessMainWindow(QMainWindow):
         self.btn_launch_get_models.setVisible(installed_count == 0)
 
     def _update_launch_preview(self) -> None:
-        mode = self.launch_mode.currentData() or "local"
-        self.launch_local_model.setEnabled(mode != "cloud")
-        self.launch_local_model.setToolTip(
-            "Disabled in Cloud API mode — all agents use your saved Cloud API profile."
-            if mode == "cloud"
-            else "Local AI model to run on your PC (used in Local and Hybrid API modes)."
-        )
         sid = self.launch_stack.currentData() or "team"
-        explicit = "agent_models" in hc.get_all_stacks().get(sid, {})
-        self.launch_api_profile.setEnabled(mode != "local" and not explicit)
-        self.launch_api_profile.setToolTip(
-            "Disabled in Local mode — no Cloud API is used."
-            if mode == "local"
-            else (
-                "Managed per-agent by this custom stack below."
-                if explicit
-                else "Saved cloud API provider and key to use (used in Hybrid API and Cloud API modes)."
-            )
-        )
-        unsaved_custom = (sid == CUSTOM_STACK_SENTINEL) or (
-            sid not in hc.AGENT_STACKS and self._cs_dirty()
+        unsaved_custom = (
+            sid == CUSTOM_STACK_SENTINEL
+            or (self._cs_is_custom_stack_id(sid) and self._cs_dirty())
+            or self._cs_structural_dirty()
         )
         if unsaved_custom:
             self.btn_launch.setEnabled(False)
             self._set_button_role(self.btn_launch, "")
             self.btn_launch.setToolTip(
-                "Save your custom stack first using 'Save Custom Stack' before launching."
+                "Save your stack changes first using 'Save Stack' before launching."
             )
             self._set_button_role(self.cs_btn_save, "primary")
         else:
@@ -3743,10 +3804,10 @@ class HarnessMainWindow(QMainWindow):
             self.btn_launch.setEnabled(False)
             self._set_button_role(self.btn_launch, "")
             self.btn_launch.setToolTip("\n".join(resolution["conflicts"]) +
-                                       "\nChange Run Mode, edit and save routes, or restore missing profiles.")
+                                       "\nChange Run Mode, edit routes, or restore missing profiles.")
             rendered += "   # resolve route conflict before launching"
         if unsaved_custom:
-            rendered += "   # click 'Save Custom Stack' first"
+            rendered += "   # save stack changes first"
         self.launch_cmd_preview.setPlainText(rendered)
         self.launch_cmd_preview.moveCursor(QTextCursor.Start)
         self.launch_cmd_preview.verticalScrollBar().setValue(0)
@@ -3831,19 +3892,19 @@ class HarnessMainWindow(QMainWindow):
             if not self.cs_label.text().strip():
                 QMessageBox.information(
                     self,
-                    "Save Custom Stack",
-                    "Enter a Stack Name and click 'Save Custom Stack' before launching.",
+                    "Save Stack",
+                    "Enter a Stack Name and click 'Save Stack' before launching.",
                 )
                 self.cs_label.setFocus()
                 return
             if not self._save_custom_stack_inline():
                 return
             sid = self.launch_stack.currentData() or "team"
-        elif sid not in hc.AGENT_STACKS and self._cs_dirty():
+        elif self._cs_dirty() or self._cs_structural_dirty():
             reply = QMessageBox.question(
                 self,
-                "Unsaved Custom Stack",
-                "Save your custom stack edits before launching?",
+                "Unsaved Stack Changes",
+                "Save your stack edits before launching?",
                 QMessageBox.Yes | QMessageBox.No | QMessageBox.Cancel,
                 QMessageBox.Yes,
             )
@@ -3851,29 +3912,25 @@ class HarnessMainWindow(QMainWindow):
                 return
             if reply == QMessageBox.Yes and not self._save_custom_stack_inline():
                 return
+            sid = self.launch_stack.currentData() or "team"
 
-        mode = self.launch_mode.currentData() or "local"
-        spec = hc.get_agent_stack_spec(sid)
-        if isinstance(spec.get("agent_models"), dict):
-            resolution = self._launch_routes(saved_only=True)
-            if resolution["conflicts"]:
-                QMessageBox.warning(self, "Route Conflict", "\n".join(resolution["conflicts"]))
-                return
-            needs_local = resolution["uses_local"]
-        else:
-            needs_local = mode == "local" or (mode == "api" and bool(spec.get("supports_hybrid")))
+        resolution = self._launch_routes()
+        if resolution["conflicts"]:
+            QMessageBox.warning(self, "Route Conflict", "\n".join(resolution["conflicts"]))
+            return
+        needs_local = resolution["uses_local"]
 
         if needs_local:
             models_dir = hc.get_models_dir(self.cfg)
             installed_ids = {m["id"] for m in hs.LOCAL_MODELS if hs.is_model_installed(m, models_dir)}
-            selected_model = str(self.launch_local_model.currentData() or "")
+            selected_model = str(self._launch_local_model_id or "")
             if not installed_ids:
                 QMessageBox.warning(
                     self,
                     "No Local Model Installed",
                     f"No local model is installed in:\n{models_dir}\n\n"
                     "Download one in Models & Diagnostics (or run 'harness models'), "
-                    "or switch Run Mode to Cloud API.",
+                    "or switch Run Mode to Hybrid and pick a Cloud API profile per agent.",
                 )
                 return
             if selected_model and selected_model not in installed_ids:
@@ -3881,7 +3938,7 @@ class HarnessMainWindow(QMainWindow):
                     self,
                     "Local Model Not Installed",
                     f"Selected local model '{selected_model}' is not installed in:\n{models_dir}\n\n"
-                    "Choose an installed model or download it first.",
+                    "Choose an installed model in the Agent Stack Builder or download it first.",
                 )
                 return
 
@@ -5256,9 +5313,8 @@ class HarnessMainWindow(QMainWindow):
         exec_form.addRow("Roles:", self.sched_agents_button)
 
         self.sched_mode = QComboBox()
-        self.sched_mode.addItem("Local (runs privately on your PC)", "local")
-        self.sched_mode.addItem("Hybrid API (cloud + local)", "api")
-        self.sched_mode.addItem("Cloud API (saved API profile)", "cloud")
+        self.sched_mode.addItem("Local Only (runs privately on your PC)", "local")
+        self.sched_mode.addItem("Hybrid (pick local or cloud API model per agent)", "api")
         self.sched_mode.currentIndexChanged.connect(self._on_sched_mode_changed)
         self.sched_mode.activated.connect(self._mark_sched_user_modified)
         exec_form.addRow("Run Mode:", self.sched_mode)
@@ -5594,13 +5650,8 @@ class HarnessMainWindow(QMainWindow):
         if "agent_models" not in spec:
             return None
         routes = [spec["agent_models"].get(a, "local") for a in spec.get("active_agents", ())]
-        uses_local = any(r == "local" for r in routes)
         uses_cloud = any(r.startswith("api:") for r in routes)
-        if uses_cloud and not uses_local:
-            return "cloud"
-        if uses_cloud and uses_local:
-            return "api"
-        return "local"
+        return "api" if uses_cloud else "local"
 
     def _choose_schedule_agents(self) -> None:
         spec = hc.get_all_stacks().get(self.sched_stack.currentData())
@@ -5909,7 +5960,8 @@ class HarnessMainWindow(QMainWindow):
 
             self.sched_prompt.setPlainText(str(entry.get("prompt") or ""))
             self._sched_set_combo_data(self.sched_stack, str(entry.get("stack") or hsched.DEFAULT_STACK))
-            self._sched_set_combo_data(self.sched_mode, str(entry.get("mode") or hsched.DEFAULT_MODE))
+            saved_mode = str(entry.get("mode") or hsched.DEFAULT_MODE)
+            self._sched_set_combo_data(self.sched_mode, "api" if saved_mode == "cloud" else saved_mode)
             self._sched_set_combo_data(self.sched_exec_mode, str(entry.get("exec_mode") or hsched.DEFAULT_EXEC_MODE))
             self._sched_set_combo_data(self.sched_run_when, str(entry.get("run_when") or hsched.DEFAULT_RUN_WHEN))
             self._sched_set_combo_data(self.sched_window_mode, str(entry.get("window_mode") or hsched.DEFAULT_WINDOW_MODE))
@@ -6318,7 +6370,7 @@ class HarnessMainWindow(QMainWindow):
                     "Stack / Run Mode Conflict",
                     "Check the selected agents and their model settings:\n\n"
                     + "\n".join(f"• {c}" for c in route_info["conflicts"])
-                    + "\n\nAdjust Run Mode (Local / Hybrid API / Cloud API) or update the API profiles in Choose agents and models.",
+                    + "\n\nAdjust Run Mode (Local Only / Hybrid) or update the API profiles in Choose agents and models.",
                 )
                 return
 
@@ -7816,8 +7868,11 @@ class HarnessMainWindow(QMainWindow):
 
         # Models dropdowns + table (preserve saved LOCAL_MODEL_ID even if currently missing)
         saved_model = self.cfg.get("LOCAL_MODEL_ID", "")
+        self._installed_local_models = list(installed)
+        if not self._launch_local_model_id:
+            self._launch_local_model_id = saved_model
         installed_ids = {m["id"] for m in installed}
-        for combo in (self.launch_local_model, self.set_local_model):
+        for combo in (self.set_local_model,):
             combo.blockSignals(True)
             combo.clear()
             combo.addItem("(auto — default local model)" if installed else "(no local models installed)", "")
@@ -7863,18 +7918,12 @@ class HarnessMainWindow(QMainWindow):
 
         # API Profiles
         profiles = hc.get_saved_api_profiles()
-        self.launch_api_profile.blockSignals(True)
-        self.launch_api_profile.clear()
-        self.launch_api_profile.addItem("(default saved profile)" if profiles else "(no saved API profiles)", "")
         summary_lines: list[str] = []
         for p in profiles:
             pid = p.get("id") or p.get("name", "")
-            label = f"{p.get('name', pid)}  ({p.get('model', '')})"
-            self.launch_api_profile.addItem(label, pid)
             summary_lines.append(
                 f"• {p.get('name', pid)} — {p.get('model', '')} @ {_short_endpoint_url(p.get('base_url', ''))}"
             )
-        self.launch_api_profile.blockSignals(False)
         self.api_summary_label.setText("\n".join(summary_lines) if summary_lines else "No saved API profiles yet.")
 
         # Settings fields

@@ -232,8 +232,9 @@ def usage() -> None:
   --stack <id>                    Agent stack (solo, dual, team, or custom id)
   --exec-mode <focused|parallel>  Sequential or concurrent agents
   --local-model <id>              Override active local model for this run
-  --api-profile <name>            Saved API profile ID or name (api/cloud)
-  --api-model <id>                Override API model ID (api/cloud)
+  --api-profile <name>            Saved API profile ID or name (hybrid/api/cloud)
+  --api-model <id>                Override API model ID (hybrid/api/cloud)
+  --agent-model <agent>=<route>   Override one agent's route (local or api:<id>); repeatable
   --cli                           Open terminal menu even if GUI is default
   -y, --yes                       Skip confirmation for serve, update, wipe-traces
   --pause-on-error                Wait for Enter on non-zero exit (TTY only)
@@ -4845,6 +4846,37 @@ def resolve_effective_routes(spec: dict | str, run_mode: str, *, local_model_id:
             "uses_cloud": any(r.startswith("api:") for r in routes.values())}
 
 
+def _apply_agent_model_overrides(
+    spec: dict,
+    overrides: dict[str, str],
+    run_mode: str = "api",
+    api_profile_id: str = "",
+) -> dict:
+    """Apply CLI --agent-model overrides onto a stack spec, returning a spec with explicit agent_models."""
+    base_routes = dict(
+        resolve_effective_routes(spec, run_mode, api_profile_id=api_profile_id)["routes"]
+    )
+    slug_to_name = _agent_names()
+    name_to_key: dict[str, str] = {}
+    for ag in spec.get("active_agents") or ():
+        name_to_key[ag.casefold()] = ag
+        disp = slug_to_name.get(ag)
+        if disp:
+            name_to_key[disp.casefold()] = ag
+        for slug, dn in slug_to_name.items():
+            if dn.casefold() == ag.casefold():
+                name_to_key[slug.casefold()] = ag
+    for raw_agent, route in overrides.items():
+        key = name_to_key.get(raw_agent.strip().casefold())
+        if key is None:
+            raise StackError(
+                f"Unknown agent '{raw_agent}' for stack '{spec.get('label') or spec.get('id')}'. "
+                f"Active agents: {', '.join(spec.get('active_agents') or ())}"
+            )
+        base_routes[key] = route
+    return {**spec, "agent_models": base_routes}
+
+
 def launch_local(
     target_dir: Path, model: Optional[dict], stack_override: str = "", exec_override: str = "",
     local_model_id: str = "",
@@ -8878,6 +8910,7 @@ def _main(argv: list[str]) -> int:
     cli_local_model = ""
     cli_api_profile = ""
     cli_api_model = ""
+    cli_agent_models: dict[str, str] = {}
     force_cli = False
     skip_splash = False
 
@@ -8886,7 +8919,7 @@ def _main(argv: list[str]) -> int:
         arg = argv[i]
         flag, sep, value = arg.partition("=")
         if sep and flag in ("--dir", "--project", "--stack", "--exec-mode", "--local-model",
-                            "--api-profile", "--api-model"):
+                            "--api-profile", "--api-model", "--agent-model"):
             argv[i:i + 1] = [flag, value]
             continue
         if arg in ("--yes", "-y"):
@@ -8936,6 +8969,18 @@ def _main(argv: list[str]) -> int:
                 hs.notice("ERROR: --api-model requires a model id.", file=sys.stderr)
                 return 1
             cli_api_model = argv[i + 1]
+            i += 2
+        elif arg == "--agent-model":
+            if i + 1 >= len(argv) or "=" not in argv[i + 1]:
+                hs.notice("ERROR: --agent-model requires <agent>=<local|api:<profile_id>>.", file=sys.stderr)
+                return 1
+            raw_ag, raw_rt = argv[i + 1].split("=", 1)
+            raw_ag = raw_ag.strip()
+            raw_rt = raw_rt.strip()
+            if not raw_ag or (raw_rt != "local" and not raw_rt.startswith("api:")):
+                hs.notice("ERROR: --agent-model route must be 'local' or 'api:<profile_id>'.", file=sys.stderr)
+                return 1
+            cli_agent_models[raw_ag] = raw_rt
             i += 2
         elif arg == "--cli":
             force_cli = True
@@ -9026,11 +9071,11 @@ def _main(argv: list[str]) -> int:
             print(f"  Submit at  {ISSUES_URL}\n", file=sys.stderr, flush=True)
             print(report, flush=True)
             return 0
-        elif arg in ("local", "api", "cloud", "setup", "models", "test", "tests", "bench", "test-hw", "hardware", "doctor", "settings", "update", "wipe-traces", "factory-reset"):
+        elif arg in ("local", "hybrid", "api", "cloud", "setup", "models", "test", "tests", "bench", "test-hw", "hardware", "doctor", "settings", "update", "wipe-traces", "factory-reset"):
             if cmd:
                 hs.notice(f"ERROR: Unexpected extra command: {arg}", file=sys.stderr)
                 return 1
-            cmd = arg
+            cmd = "api" if arg == "hybrid" else arg
             i += 1
         elif arg in ("-V", "--version"):
             print(f"Harness {_bug_report_version()}")
@@ -9210,7 +9255,17 @@ def _main(argv: list[str]) -> int:
         return project_menu(cli_local_model)
 
     effective_stack = get_agent_stack(load_env_vars(), cli_stack)
-    if "agent_models" in get_agent_stack_spec(effective_stack):
+    effective_spec = get_agent_stack_spec(effective_stack)
+    if cli_agent_models:
+        target_dir = init_target_dir_for_cli(cli_target_dir)
+        cfg_now = load_env_vars()
+        override_spec = _apply_agent_model_overrides(
+            effective_spec, cli_agent_models, run_mode=cmd, api_profile_id=cli_api_profile
+        )
+        return _launch_with_routes(
+            target_dir, cfg_now, override_spec, cmd, None, cli_exec, cli_local_model
+        )
+    if "agent_models" in effective_spec:
         target_dir = init_target_dir_for_cli(cli_target_dir)
         if cmd == "cloud":
             return launch_cloud_only(target_dir, stack_override=effective_stack, exec_override=cli_exec)
