@@ -2698,6 +2698,17 @@ def factory_reset(workspace: Optional[Path] = None) -> dict:
             shutil.rmtree(item)
             removed_custom_skills.append(item.name)
 
+    # 2b. Restore .opencode/infinite-mode.md if modified or deleted.
+    try:
+        default_inf = _load_default_snapshot("infinite-mode.md", base)
+        inf_dest = base / ".opencode" / "infinite-mode.md"
+        if inf_dest.is_symlink():
+            raise OSError(f"Refusing symlinked file: {inf_dest}")
+        if not inf_dest.is_file() or inf_dest.read_text(encoding="utf-8", errors="replace") != default_inf:
+            _atomic_write(inf_dest, default_inf, 0o644)
+    except FileNotFoundError:
+        pass
+
     # 3. Clear Harness schedules and remove Harness-managed OS timer entries cleanly.
     schedules_cleared = 0
     try:
@@ -3645,7 +3656,10 @@ def _run_opencode(target_dir: Path, cfg_json: str, api_key: str, execution_mode:
                   max_steps: Optional[int] = None,
                   log_file: Optional[Path] = None,
                   unattended: bool = False,
-                  schedule_meta: Optional[dict] = None) -> int:
+                  schedule_meta: Optional[dict] = None,
+                  infinite_mode: bool = False,
+                  cycle_number: int = 0,
+                  prev_cycle_summary: str = "") -> int:
     opencode_bin = hs.find_opencode()
     if opencode_bin is None:
         hs.notice("ERROR: OpenCode binary not found. Run 'harness setup' to install it.", file=sys.stderr)
@@ -3691,7 +3705,14 @@ def _run_opencode(target_dir: Path, cfg_json: str, api_key: str, execution_mode:
     _set_terminal_title(f"Harness — {target_dir.name}")
 
     if prompt is not None:
-        trigger = "Execute the scheduled task described in your instructions and provide a concise final report."
+        if infinite_mode:
+            trigger = (
+                f"Execute Infinite Mode Cycle #{max(1, cycle_number)} described in your instructions. "
+                "Follow .opencode/infinite-mode.md: advance the project with meaningful new features, UI/infrastructure polish, "
+                "or unique improvements without looping on redundant tests, and provide a concise handoff report."
+            )
+        else:
+            trigger = "Execute the scheduled task described in your instructions and provide a concise final report."
         if hs.IS_WINDOWS and opencode_bin.suffix.lower() in (".cmd", ".bat"):
             cmd = ["cmd.exe", "/c", str(opencode_bin), "run", "--standalone", trigger]
         else:
@@ -3720,16 +3741,40 @@ def _run_opencode(target_dir: Path, cfg_json: str, api_key: str, execution_mode:
             sched_name = str(meta.get("name") or "Scheduled Task")
             sched_id = str(meta.get("id") or "manual")
             now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-            task_md = "\n".join([
-                f"# Scheduled Task: {sched_name}",
+            if infinite_mode:
+                inf_file = WORKSPACE / ".opencode" / "infinite-mode.md"
+                if inf_file.is_file() and not inf_file.is_symlink():
+                    config.setdefault("instructions", []).append(str(inf_file))
+            task_lines = [
+                f"# {'Infinite Mode (Experimental)' if infinite_mode else 'Scheduled Task'}: {sched_name}",
                 "",
                 f"- **Schedule ID:** `{sched_id}`",
                 f"- **Started (UTC):** `{now_utc}`",
                 f"- **Project Directory:** `{target_dir}`",
+            ]
+            if infinite_mode:
+                task_lines.append(f"- **Cycle:** `#{max(1, cycle_number)}` (continuous until owner stops)")
+            task_lines.extend([
                 "",
                 "## Execution Instructions",
                 "",
-                "Complete the task autonomously within your permissions without asking interactive questions; summarize results clearly.",
+                (
+                    "You are operating in **Infinite Mode (Experimental)** (see `infinite-mode.md`). "
+                    "Work autonomously without asking interactive questions. Inspect the repo and `TASKS.md` first, "
+                    "never repeat completed work or loop on redundant tests, ship 1-2 meaningful improvements or features "
+                    "this cycle, and leave a concise handoff summary for the next cycle."
+                    if infinite_mode
+                    else "Complete the task autonomously within your permissions without asking interactive questions; summarize results clearly."
+                ),
+            ])
+            if infinite_mode and prev_cycle_summary.strip():
+                task_lines.extend([
+                    "",
+                    "## Previous Cycle Handoff (Redacted Summary)",
+                    "",
+                    hsched.redact_output(prev_cycle_summary.strip())[-1500:],
+                ])
+            task_lines.extend([
                 "",
                 "## Task Prompt",
                 "",
@@ -3737,7 +3782,7 @@ def _run_opencode(target_dir: Path, cfg_json: str, api_key: str, execution_mode:
                 "",
             ])
             task_file = Path(session) / "scheduled-task.md"
-            _atomic_write(task_file, task_md, 0o600)
+            _atomic_write(task_file, "\n".join(task_lines), 0o600)
             config.setdefault("instructions", []).append(str(task_file))
         env["OPENCODE_CONFIG_CONTENT"] = json.dumps(config)
         in_workspace = target_dir.resolve() == WORKSPACE.resolve()
@@ -4526,6 +4571,8 @@ def _run_schedule(schedule_id: str, dry_run: bool, force: bool, in_window: bool,
     if dry_run:
         hs.section(f"Dry Run: {schedule['name']} ({schedule['id']})")
         hs.field("Schedule", hsched.describe_schedule(schedule["schedule"]))
+        if schedule["schedule"].get("kind") == "infinite":
+            hs.field("Infinite Prompt", str(WORKSPACE / ".opencode" / "infinite-mode.md"))
         hs.field("Project", str(target_dir))
         hs.field("Trusted", "yes" if trusted else "NO (approval required before unattended run)")
         hs.field("Approved", "yes" if approved else "NO (pending owner approval)")
@@ -4700,7 +4747,13 @@ def _run_schedule(schedule_id: str, dry_run: bool, force: bool, in_window: bool,
         )
         return local_model, ctx_per_slot, eff_slots, tools_ok
 
-    def _execute_body() -> int:
+    def _execute_body(
+        *,
+        cycle_deadline: float,
+        infinite_mode: bool = False,
+        cycle_number: int = 0,
+        prev_cycle_summary: str = "",
+    ) -> int:
         if hs.find_opencode() is None:
             _log_message("ERROR: OpenCode binary not found. Run 'harness setup' to install it.", err=True)
             return 1
@@ -4753,7 +4806,7 @@ def _run_schedule(schedule_id: str, dry_run: bool, force: bool, in_window: bool,
             raise RuntimeError(f"Stack '{stack}' changed or was deleted during launch.")
         if hsched.get_schedule(schedule_id) != schedule or (not force and not hsched.is_scheduler_enabled()):
             raise RuntimeError("Schedule changed or paused during launch.")
-        remaining = deadline - time.monotonic()
+        remaining = cycle_deadline - time.monotonic()
         if remaining <= 0:
             _log_message("[TIMEOUT] Schedule budget exhausted during setup.", err=True)
             return 124
@@ -4770,10 +4823,61 @@ def _run_schedule(schedule_id: str, dry_run: bool, force: bool, in_window: bool,
             log_file=log_path,
             unattended=True,
             schedule_meta=schedule,
+            infinite_mode=infinite_mode,
+            cycle_number=cycle_number,
+            prev_cycle_summary=prev_cycle_summary,
+        )
+
+    def _run_one_cycle(
+        *,
+        cycle_deadline: float,
+        infinite_mode: bool = False,
+        cycle_number: int = 0,
+        prev_cycle_summary: str = "",
+    ) -> int:
+        if uses_local:
+            while True:
+                remaining = cycle_deadline - time.monotonic()
+                if remaining <= 0:
+                    _log_message("[TIMEOUT] Waiting for the local inference lock.", err=True)
+                    return 124
+                with hsched.acquire_named_lock("local-inference") as acquired:
+                    if acquired:
+                        if hsched.get_schedule(schedule_id) != schedule or (not force and not hsched.is_scheduler_enabled()):
+                            raise RuntimeError("Schedule changed or paused while queued.")
+                        if run_when == "session_only" and not force and not hsched.has_active_session():
+                            raise RuntimeError("Harness session ended while queued.")
+                        hsched.record_run_start(
+                            schedule_id,
+                            os.getpid(),
+                            log_path,
+                            launch_token=launch_token,
+                            cycle=cycle_number if infinite_mode else None,
+                        )
+                        return _execute_body(
+                            cycle_deadline=cycle_deadline,
+                            infinite_mode=infinite_mode,
+                            cycle_number=cycle_number,
+                            prev_cycle_summary=prev_cycle_summary,
+                        )
+                time.sleep(min(0.2, remaining))
+        hsched.record_run_start(
+            schedule_id,
+            os.getpid(),
+            log_path,
+            launch_token=launch_token,
+            cycle=cycle_number if infinite_mode else None,
+        )
+        return _execute_body(
+            cycle_deadline=cycle_deadline,
+            infinite_mode=infinite_mode,
+            cycle_number=cycle_number,
+            prev_cycle_summary=prev_cycle_summary,
         )
 
     prev_sigterm = None
     cancelled = False
+    is_infinite = timing.get("kind") == "infinite"
     can_trap_sigterm = (
         not hs.IS_WINDOWS
         and hasattr(signal, "SIGTERM")
@@ -4785,25 +4889,62 @@ def _run_schedule(schedule_id: str, dry_run: bool, force: bool, in_window: bool,
         prev_sigterm = signal.signal(signal.SIGTERM, _on_sigterm)
 
     try:
-        if uses_local:
+        if is_infinite:
+            cycle_pause = int(timing.get("cycle_pause_seconds", hsched.DEFAULT_CYCLE_PAUSE_SECONDS))
+            cycle_num = 0
+            consecutive_failures = 0
+            prev_summary = ""
             while True:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    _log_message("[TIMEOUT] Waiting for the local inference lock.", err=True)
-                    exit_code = 124
+                cycle_num += 1
+                cycle_deadline = time.monotonic() + schedule["timeout_minutes"] * 60
+                _log_message(f"\n=== Infinite Mode [Experimental]: Starting Cycle #{cycle_num} ===")
+                cycle_rc = _run_one_cycle(
+                    cycle_deadline=cycle_deadline,
+                    infinite_mode=True,
+                    cycle_number=cycle_num,
+                    prev_cycle_summary=prev_summary,
+                )
+                exit_code = cycle_rc
+                prev_summary = _read_log_tail_redacted(log_path, lines=25)
+                if cycle_rc == 0:
+                    consecutive_failures = 0
+                elif cycle_rc == 130:
+                    cancelled = True
                     break
-                with hsched.acquire_named_lock("local-inference") as acquired:
-                    if acquired:
-                        if hsched.get_schedule(schedule_id) != schedule or (not force and not hsched.is_scheduler_enabled()):
-                            raise RuntimeError("Schedule changed or paused while queued.")
-                        if run_when == "session_only" and not force and not hsched.has_active_session():
-                            raise RuntimeError("Harness session ended while queued.")
-                        hsched.record_run_start(schedule_id, os.getpid(), log_path, launch_token=launch_token)
-                        exit_code = _execute_body()
+                else:
+                    consecutive_failures += 1
+                    if consecutive_failures >= hsched.INFINITE_MAX_CONSECUTIVE_FAILURES:
+                        _log_message(
+                            f"[STOPPED] Infinite Mode halted after {consecutive_failures} consecutive failed cycles "
+                            f"(last exit code {cycle_rc}). Fix the issue and restart.",
+                            err=True,
+                        )
                         break
-                time.sleep(min(0.2, remaining))
+
+                # Refresh schedule state between cycles; stop cleanly if deleted, disabled, or paused.
+                latest = hsched.get_schedule(schedule_id)
+                if latest is None or not latest.get("approved", True):
+                    _log_message("[STOPPED] Schedule was removed or unapproved; ending Infinite Mode.")
+                    break
+                if not force and (not latest.get("enabled", True) or not hsched.is_scheduler_enabled()):
+                    _log_message("[STOPPED] Schedule was disabled or paused; ending Infinite Mode.")
+                    break
+                if run_when == "session_only" and not force and not hsched.has_active_session():
+                    _log_message("[STOPPED] Active Harness session ended; ending Infinite Mode.")
+                    break
+                schedule = latest
+
+                _log_message(
+                    f"=== Infinite Mode: Cycle #{cycle_num} finished (exit {cycle_rc}). "
+                    f"Next cycle in {cycle_pause}s (click Stop Run or press Ctrl+C to stop) ==="
+                )
+                remaining_pause = float(cycle_pause)
+                while remaining_pause > 0:
+                    step = min(0.25, remaining_pause)
+                    time.sleep(step)
+                    remaining_pause -= step
         else:
-            exit_code = _execute_body()
+            exit_code = _run_one_cycle(cycle_deadline=deadline)
     except SystemExit as exc:
         exit_code = exc.code if isinstance(exc.code, int) else (1 if exc.code else 0)
         if exit_code != 0:
@@ -6969,7 +7110,8 @@ def _prompt_schedule_timing(existing: Optional[dict] = None) -> Optional[dict]:
     hs.option(3, "Every N minutes (1-1440)")
     hs.option(4, "Once (YYYY-MM-DD at HH:MM)")
     hs.option(5, "Custom 5-field cron expression")
-    prompt = "Choose [0-5]: " if existing is not None else "Choose [1-5]: "
+    hs.option(6, "Infinite Mode [Experimental] (continuous multi-cycle loop until stopped)")
+    prompt = "Choose [0-6]: " if existing is not None else "Choose [1-6]: "
     choice = _read_prompt(prompt).strip()
     if existing is not None and choice in ("", "0"):
         return existing
@@ -6994,6 +7136,15 @@ def _prompt_schedule_timing(existing: Optional[dict] = None) -> Optional[dict]:
         if choice == "5":
             expr = _read_prompt("5-field cron (minute hour day month weekday): ").strip()
             return {"kind": "cron", "cron": " ".join(hsched.parse_cron5(expr))}
+        if choice == "6":
+            print("\n  [Experimental] Infinite Mode runs continuously across fresh sessions using")
+            print("  .opencode/infinite-mode.md until you click Stop Run or run 'harness schedule stop'.")
+            raw_pause = _read_prompt(
+                f"Pause between cycles in seconds ({hsched.MIN_CYCLE_PAUSE_SECONDS}-{hsched.MAX_CYCLE_PAUSE_SECONDS}) "
+                f"[{hsched.DEFAULT_CYCLE_PAUSE_SECONDS}]: "
+            ).strip()
+            pause = int(raw_pause) if raw_pause else hsched.DEFAULT_CYCLE_PAUSE_SECONDS
+            return hsched._validate_schedule_spec({"kind": "infinite", "cycle_pause_seconds": pause})
     except ValueError as exc:
         hs.notice(f"ERROR: {exc}")
         hs.pause_enter()

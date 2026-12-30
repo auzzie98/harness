@@ -310,6 +310,10 @@ class TestAgentDeleteRevertAndFactoryReset(unittest.TestCase):
             live = (cli.WORKSPACE / ".opencode" / "skills" / slug / "SKILL.md").read_text(encoding="utf-8")
             snap = (cli.WORKSPACE / "assets" / "defaults" / "skills" / slug / "SKILL.md").read_text(encoding="utf-8")
             self.assertEqual(live, snap, f"default skill snapshot drifted: {slug}")
+        self.assertEqual(
+            (cli.WORKSPACE / ".opencode" / "infinite-mode.md").read_text(encoding="utf-8"),
+            (cli.WORKSPACE / "assets" / "defaults" / "infinite-mode.md").read_text(encoding="utf-8"),
+        )
 
     def test_delete_agent_protects_core_seven_and_allows_others(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -617,6 +621,116 @@ class TestCustomStackScheduling(unittest.TestCase):
                 self.assertEqual(spawned["sid"], "watch-me")
                 self.assertEqual(spawned["wmode"], "open")
                 self.assertTrue(spawned["force"])
+
+    def test_infinite_mode_validation_agent_block_instructions_and_cycle_loop(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            proj = root / "proj"
+            proj.mkdir()
+            sched_file = root / "schedules.json"
+            state_file = root / "schedule-state.json"
+            locks_dir = root / "schedule-locks"
+            logs_dir = root / "schedule-logs"
+
+            with mock.patch.object(hsched, "SCHEDULES_FILE", sched_file), \
+                    mock.patch.object(hsched, "SCHEDULE_STATE_FILE", state_file), \
+                    mock.patch.object(hsched, "SCHEDULE_LOCKS_DIR", locks_dir), \
+                    mock.patch.object(hsched, "SCHEDULE_LOGS_DIR", logs_dir), \
+                    mock.patch.object(hsched, "detect_scheduler_backend", return_value="none"):
+                # Agent mode cannot create infinite schedules
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err), \
+                        mock.patch.object(cli, "is_project_trusted", return_value=True):
+                    rc = hsched.run_schedule_cli(
+                        ["add", "--name", "Loop", "--infinite", "--dir", str(proj), "--prompt", "Build app"],
+                        allow_run=False,
+                        agent_mode=True,
+                        default_project=str(proj),
+                    )
+                self.assertNotEqual(rc, 0)
+                self.assertIn("owner-only", err.getvalue().lower())
+
+                # Owner can create an infinite schedule (no OS timer registered)
+                saved = hsched.upsert_schedule(
+                    {
+                        "id": "big-build",
+                        "name": "Big Build",
+                        "enabled": True,
+                        "schedule": {"kind": "infinite", "cycle_pause_seconds": 5},
+                        "project": str(proj),
+                        "prompt": "Build an ambitious app",
+                        "stack": "team",
+                        "mode": "cloud",
+                        "exec_mode": "focused",
+                    },
+                    allowed_stacks={"team"},
+                )
+                self.assertEqual(saved["schedule"]["kind"], "infinite")
+                self.assertEqual(saved["schedule"]["cycle_pause_seconds"], 5)
+                self.assertIn("Infinite Mode [Experimental]", hsched.describe_schedule(saved["schedule"]))
+                self.assertIn("no OS timer", hsched.preview_os_trigger(saved["schedule"]))
+
+                # Sync excludes infinite schedules from OS timer count
+                sync_res = hsched.sync_os_scheduler()
+                self.assertEqual(sync_res["saved_enabled"], 0)
+
+                # Multi-cycle execution passes infinite-mode.md + cycle numbers and stops on cancel (130)
+                seen_cycles: list[dict] = []
+
+                def fake_run_opencode(target_dir, cfg_json, api_key, exec_mode, slots, **kwargs):
+                    seen_cycles.append({
+                        "infinite_mode": kwargs.get("infinite_mode"),
+                        "cycle_number": kwargs.get("cycle_number"),
+                        "prev_cycle_summary": kwargs.get("prev_cycle_summary"),
+                    })
+                    return 0 if len(seen_cycles) < 2 else 130
+
+                with mock.patch.object(cli, "_run_opencode", side_effect=fake_run_opencode), \
+                        mock.patch.object(cli, "is_project_trusted", return_value=True), \
+                        mock.patch.object(cli.hs, "find_opencode", return_value=Path("/usr/bin/opencode")), \
+                        mock.patch.object(cli, "_resolve_scheduled_api_profile", return_value={"name": "Demo", "base_url": "https://api.example/v1", "api_key": "sk-test", "model": "m1"}), \
+                        mock.patch.object(cli.time, "sleep", return_value=None), \
+                        contextlib.redirect_stdout(io.StringIO()), \
+                        contextlib.redirect_stderr(io.StringIO()):
+                    rc = cli.run_scheduled_task("big-build", force=True, in_window=True)
+                self.assertEqual(rc, 130)
+                self.assertEqual([c["cycle_number"] for c in seen_cycles], [1, 2])
+                self.assertTrue(all(c["infinite_mode"] for c in seen_cycles))
+                self.assertEqual(hsched.load_schedule_state()["big-build"]["status"], "cancelled")
+
+                # _run_opencode injects .opencode/infinite-mode.md into instructions when infinite_mode=True
+                captured: dict = {}
+
+                def fake_headless(cmd, cwd, env, **kwargs):
+                    captured["cmd"] = cmd
+                    captured["cfg"] = json.loads(env["OPENCODE_CONFIG_CONTENT"])
+                    task_path = Path(captured["cfg"]["instructions"][-1])
+                    captured["task_md"] = task_path.read_text(encoding="utf-8")
+                    return 0
+
+                cfg_json = cli.build_cloud_only_config(proj, "m1", "https://api.example/v1", stack="team")
+                with mock.patch.object(cli, "_run_opencode_headless", side_effect=fake_headless), \
+                        mock.patch.object(cli.hs, "find_opencode", return_value=Path("/usr/bin/opencode")), \
+                        mock.patch.object(cli, "is_project_trusted", return_value=True), \
+                        mock.patch.object(cli, "_set_terminal_title"), \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    rc2 = cli._run_opencode(
+                        proj,
+                        cfg_json,
+                        "sk-test",
+                        "focused",
+                        0,
+                        prompt="Build a unique app",
+                        unattended=True,
+                        schedule_meta=saved,
+                        infinite_mode=True,
+                        cycle_number=3,
+                        prev_cycle_summary="Shipped interactive graph view",
+                    )
+                self.assertEqual(rc2, 0)
+                self.assertIn(str(cli.WORKSPACE / ".opencode" / "infinite-mode.md"), captured["cfg"]["instructions"])
+                self.assertIn("Cycle:** `#3`", captured["task_md"])
+                self.assertIn("Shipped interactive graph view", captured["task_md"])
 
 
 if __name__ == "__main__":

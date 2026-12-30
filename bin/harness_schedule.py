@@ -63,12 +63,17 @@ DAY_TO_WIN_XML = {
 DAY_LABEL = {"mon": "Mon", "tue": "Tue", "wed": "Wed", "thu": "Thu", "fri": "Fri", "sat": "Sat", "sun": "Sun"}
 DOW_NAME_MAP = {name: idx for idx, name in enumerate(("sun", "mon", "tue", "wed", "thu", "fri", "sat"))}
 
-VALID_KINDS = ("daily", "weekly", "interval", "once", "cron")
+VALID_KINDS = ("daily", "weekly", "interval", "once", "cron", "infinite")
 VALID_MODES = ("local", "api", "cloud")
 VALID_EXEC_MODES = ("focused", "parallel")
 VALID_RUN_WHEN = ("background", "session_only")
 VALID_WINDOW_MODES = ("hidden", "minimized", "open")
 VALID_BACKENDS = ("auto", "systemd", "cron", "windows", "none")
+
+DEFAULT_CYCLE_PAUSE_SECONDS = 30
+MIN_CYCLE_PAUSE_SECONDS = 5
+MAX_CYCLE_PAUSE_SECONDS = 3600
+INFINITE_MAX_CONSECUTIVE_FAILURES = 3
 
 DEFAULT_TIMEOUT_MINUTES = 20
 DEFAULT_MAX_STEPS = 30
@@ -869,6 +874,23 @@ def _validate_schedule_spec(spec: dict) -> dict:
     elif kind == "cron":
         fields = parse_cron5(str(spec.get("cron", "")))
         out["cron"] = " ".join(fields)
+    elif kind == "infinite":
+        raw_pause = spec.get("cycle_pause_seconds", DEFAULT_CYCLE_PAUSE_SECONDS)
+        if isinstance(raw_pause, bool) or not isinstance(raw_pause, (int, str)):
+            raise ValueError(
+                f"cycle_pause_seconds must be an integer between {MIN_CYCLE_PAUSE_SECONDS} and {MAX_CYCLE_PAUSE_SECONDS}."
+            )
+        try:
+            pause = int(raw_pause)
+        except ValueError as exc:
+            raise ValueError(
+                f"cycle_pause_seconds must be an integer between {MIN_CYCLE_PAUSE_SECONDS} and {MAX_CYCLE_PAUSE_SECONDS}."
+            ) from exc
+        if pause < MIN_CYCLE_PAUSE_SECONDS or pause > MAX_CYCLE_PAUSE_SECONDS:
+            raise ValueError(
+                f"cycle_pause_seconds must be between {MIN_CYCLE_PAUSE_SECONDS} and {MAX_CYCLE_PAUSE_SECONDS}."
+            )
+        out["cycle_pause_seconds"] = pause
     return out
 
 
@@ -1015,6 +1037,9 @@ def describe_schedule(spec: dict) -> str:
         return f"Once on {spec.get('date', '????-??-??')} at {spec.get('time', '??:??')}"
     if kind == "cron":
         return f"Cron: {spec.get('cron', '')}"
+    if kind == "infinite":
+        pause = int(spec.get("cycle_pause_seconds", DEFAULT_CYCLE_PAUSE_SECONDS))
+        return f"Infinite Mode [Experimental] ({pause}s pause between cycles)"
     return "Unknown"
 
 
@@ -1105,13 +1130,14 @@ def _validate_for_save(entry: dict, allowed_stacks: Optional[set[str]] = None) -
     if allowed_stacks is not None:
         available.intersection_update(allowed_stacks)
     clean = validate_schedule(entry, allowed_stacks=available)
-    backend = detect_scheduler_backend()
-    if backend == "cron":
-        compile_cron5(clean["schedule"])
-    elif backend == "systemd":
-        compile_systemd_timer_lines(clean["schedule"])
-    elif backend == "windows":
-        compile_windows_task_xml(clean, sys.executable, Path(__file__).with_name("harness_cli.py"))
+    if clean["schedule"]["kind"] != "infinite":
+        backend = detect_scheduler_backend()
+        if backend == "cron":
+            compile_cron5(clean["schedule"])
+        elif backend == "systemd":
+            compile_systemd_timer_lines(clean["schedule"])
+        elif backend == "windows":
+            compile_windows_task_xml(clean, sys.executable, Path(__file__).with_name("harness_cli.py"))
     return clean
 
 
@@ -1260,17 +1286,17 @@ def _update_schedule_state(schedule_id: str, fields: dict) -> None:
 
 
 def record_run_start(schedule_id: str, pid: int, log_path: Optional[Path], *,
-                     status: str = "running", launch_token: str = "") -> None:
-    _update_schedule_state(
-        schedule_id,
-        {
-            "status": status,
-            "launch_token": launch_token,
-            "last_started_at": _utc_now_iso(),
-            "pid": int(pid),
-            "last_log": str(log_path) if log_path is not None else "",
-        },
-    )
+                     status: str = "running", launch_token: str = "", cycle: Optional[int] = None) -> None:
+    payload: dict = {
+        "status": status,
+        "launch_token": launch_token,
+        "last_started_at": _utc_now_iso(),
+        "pid": int(pid),
+        "last_log": str(log_path) if log_path is not None else "",
+    }
+    if cycle is not None:
+        payload["cycle"] = int(cycle)
+    _update_schedule_state(schedule_id, payload)
 
 
 def claim_window_launch(schedule_id: str, token: str, *, cancel: bool = False) -> bool:
@@ -2129,7 +2155,10 @@ def sync_os_scheduler(
             master_on = is_scheduler_enabled() if master_from_store is None else master_from_store
         else:
             master_on = _boolean(scheduler_enabled, "scheduler_enabled")
-        runnable = [s for s in all_scheds if s["enabled"] and s.get("approved", True)]
+        runnable = [
+            s for s in all_scheds
+            if s["enabled"] and s.get("approved", True) and s["schedule"].get("kind") != "infinite"
+        ]
         saved_enabled = len(runnable)
         if chosen == "none":
             return {
@@ -2159,6 +2188,8 @@ def sync_os_scheduler(
 
 def preview_os_trigger(spec: dict, backend: str = "auto") -> str:
     """Return a short preview of the OS trigger string for GUI/CLI display."""
+    if spec.get("kind") == "infinite":
+        return "Manual start (continuous until Stop Run — no OS timer)"
     chosen = detect_scheduler_backend(backend)
     try:
         if chosen == "systemd":
@@ -2207,10 +2238,11 @@ def _parse_timing_from_args(args: argparse.Namespace) -> Optional[dict]:
         ("interval", args.every),
         ("once", args.once),
         ("cron", args.cron),
+        ("infinite", True if getattr(args, "infinite", False) else None),
     ]
     chosen = [(k, v) for k, v in picks if v is not None]
     if len(chosen) > 1:
-        raise ValueError("Specify only one of --daily, --weekly, --every, --once, or --cron.")
+        raise ValueError("Specify only one of --daily, --weekly, --every, --once, --cron, or --infinite.")
     if not chosen:
         return None
     kind, raw = chosen[0]
@@ -2230,6 +2262,12 @@ def _parse_timing_from_args(args: argparse.Namespace) -> Optional[dict]:
         return {"kind": "once", "date": _parse_date_iso(date_part), "time": _parse_time_hhmm(time_part)}
     if kind == "cron":
         return {"kind": "cron", "cron": " ".join(parse_cron5(raw))}
+    if kind == "infinite":
+        pause = getattr(args, "cycle_pause", None)
+        return {
+            "kind": "infinite",
+            "cycle_pause_seconds": DEFAULT_CYCLE_PAUSE_SECONDS if pause is None else int(pause),
+        }
     return None
 
 
@@ -2242,6 +2280,20 @@ def _add_common_flags(p: argparse.ArgumentParser, *, is_edit: bool = False) -> N
     p.add_argument("--every", default=None, type=int, metavar="MINUTES", help="Run every N minutes (1-1440)")
     p.add_argument("--once", default=None, metavar="YYYY-MM-DD@HH:MM", help="Run once on date at HH:MM")
     p.add_argument("--cron", default=None, metavar="EXPR", help="5-field cron expression")
+    p.add_argument(
+        "--infinite",
+        action="store_true",
+        default=False,
+        help="Experimental: continuous multi-cycle Infinite Mode until stopped (owner-only)",
+    )
+    p.add_argument(
+        "--cycle-pause",
+        dest="cycle_pause",
+        type=int,
+        default=None,
+        metavar="SECONDS",
+        help=f"Seconds between Infinite Mode cycles ({MIN_CYCLE_PAUSE_SECONDS}-{MAX_CYCLE_PAUSE_SECONDS}, default {DEFAULT_CYCLE_PAUSE_SECONDS})",
+    )
     p.add_argument("--prompt", default=None, help="Task prompt sent to the agent")
     p.add_argument("--prompt-file", default=None, help="Read task prompt from file")
     p.add_argument("--dir", "--project", dest="project", default=None, help="Target project directory")
@@ -2532,7 +2584,9 @@ def run_schedule_cli(
         if action == "add":
             timing = _parse_timing_from_args(args)
             if timing is None:
-                raise ValueError("Specify a schedule timing: --daily, --weekly, --every, --once, or --cron.")
+                raise ValueError("Specify a schedule timing: --daily, --weekly, --every, --once, --cron, or --infinite.")
+            if agent_mode and timing["kind"] == "infinite":
+                raise ValueError("Infinite Mode is experimental and owner-only; agents cannot create infinite schedules.")
             project = str(Path(args.project or default_project or os.getcwd()).expanduser().resolve())
             check_project(project)
             prompt = _read_prompt_arg(args, scope=scope)
@@ -2588,6 +2642,13 @@ def run_schedule_cli(
                 raise ValueError("Cannot pass both --enable and --disable.")
             updated = dict(existing)
             timing = _parse_timing_from_args(args)
+            if timing is None and getattr(args, "cycle_pause", None) is not None:
+                if existing["schedule"].get("kind") == "infinite":
+                    timing = {"kind": "infinite", "cycle_pause_seconds": int(args.cycle_pause)}
+                else:
+                    raise ValueError("--cycle-pause is only valid with --infinite schedules.")
+            if agent_mode and timing is not None and timing["kind"] == "infinite":
+                raise ValueError("Infinite Mode is experimental and owner-only; agents cannot enable infinite schedules.")
             if timing is not None:
                 updated["schedule"] = timing
             if args.name is not None:

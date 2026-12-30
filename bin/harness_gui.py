@@ -4786,6 +4786,7 @@ class HarnessMainWindow(QMainWindow):
         self.sched_kind.addItem("Every N minutes", "interval")
         self.sched_kind.addItem("One-time", "once")
         self.sched_kind.addItem("Custom Cron", "cron")
+        self.sched_kind.addItem("Infinite Mode [Experimental] (continuous until stopped)", "infinite")
         self.sched_kind.currentIndexChanged.connect(self._on_sched_kind_changed)
         self.sched_kind.activated.connect(self._mark_sched_user_modified)
         timing_form.addRow("Frequency:", self.sched_kind)
@@ -4845,6 +4846,29 @@ class HarnessMainWindow(QMainWindow):
         self.sched_cron.textChanged.connect(self._on_sched_timing_changed)
         self.sched_cron.textEdited.connect(self._mark_sched_user_modified)
         timing_form.addRow(self.sched_cron_lbl, self.sched_cron)
+
+        self.sched_cycle_pause_lbl = QLabel("Cycle Pause:")
+        self.sched_cycle_pause = QSpinBox()
+        self.sched_cycle_pause.setRange(hsched.MIN_CYCLE_PAUSE_SECONDS, hsched.MAX_CYCLE_PAUSE_SECONDS)
+        self.sched_cycle_pause.setValue(hsched.DEFAULT_CYCLE_PAUSE_SECONDS)
+        self.sched_cycle_pause.setSuffix(" sec")
+        self.sched_cycle_pause.setToolTip(
+            "Breather between fresh Infinite Mode cycles. Each cycle runs a new session using .opencode/infinite-mode.md."
+        )
+        self.sched_cycle_pause.valueChanged.connect(self._on_sched_timing_changed)
+        self.sched_cycle_pause.valueChanged.connect(self._mark_sched_user_modified)
+        timing_form.addRow(self.sched_cycle_pause_lbl, self.sched_cycle_pause)
+
+        self.sched_infinite_banner = QLabel(
+            "Experimental: Infinite Mode runs continuously across fresh sessions using .opencode/infinite-mode.md "
+            "(guiding Chief to ship features, polish UI/infrastructure, and stay unique without looping on redundant tests) "
+            "until you click Stop Run or press Ctrl+C. Start manually with Run Now (no OS timer is registered); "
+            "auto-halts after 3 consecutive failed cycles."
+        )
+        self.sched_infinite_banner.setWordWrap(True)
+        self.sched_infinite_banner.setObjectName("bannerWarn")
+        self.sched_infinite_banner.hide()
+        timing_form.addRow("", self.sched_infinite_banner)
 
         self.sched_trigger_preview = QLabel("")
         self.sched_trigger_preview.setWordWrap(True)
@@ -5056,6 +5080,8 @@ class HarnessMainWindow(QMainWindow):
                 "date": self.sched_date.date().toString("yyyy-MM-dd"),
                 "time": self.sched_time.time().toString("HH:mm"),
             }
+        if kind == "infinite":
+            return {"kind": "infinite", "cycle_pause_seconds": self.sched_cycle_pause.value()}
         return {"kind": "cron", "cron": self.sched_cron.text().strip()}
 
     def _sched_current_state(self) -> dict:
@@ -5069,6 +5095,7 @@ class HarnessMainWindow(QMainWindow):
             "interval": self.sched_interval.value(),
             "date": self.sched_date.date().toString("yyyy-MM-dd"),
             "cron": self.sched_cron.text().strip(),
+            "cycle_pause": self.sched_cycle_pause.value(),
             "project": self._resolve_sched_project_path(),
             "prompt": self.sched_prompt.toPlainText().replace("\r\n", "\n").replace("\r", "\n").strip(),
             "stack": str(self.sched_stack.currentData() or hsched.DEFAULT_STACK),
@@ -5151,6 +5178,7 @@ class HarnessMainWindow(QMainWindow):
         show_interval = kind == "interval"
         show_date = kind == "once"
         show_cron = kind == "cron"
+        show_infinite = kind == "infinite"
 
         self.sched_time_lbl.setVisible(show_time)
         self.sched_time.setVisible(show_time)
@@ -5162,6 +5190,9 @@ class HarnessMainWindow(QMainWindow):
         self.sched_date.setVisible(show_date)
         self.sched_cron_lbl.setVisible(show_cron)
         self.sched_cron.setVisible(show_cron)
+        self.sched_cycle_pause_lbl.setVisible(show_infinite)
+        self.sched_cycle_pause.setVisible(show_infinite)
+        self.sched_infinite_banner.setVisible(show_infinite)
 
         self._update_sched_trigger_preview()
         self._update_sched_dirty_ui()
@@ -5356,6 +5387,7 @@ class HarnessMainWindow(QMainWindow):
             self.sched_interval,
             self.sched_date,
             self.sched_cron,
+            self.sched_cycle_pause,
             self.sched_project,
             self.sched_prompt,
             self.sched_stack,
@@ -5388,6 +5420,7 @@ class HarnessMainWindow(QMainWindow):
             self.sched_interval.setValue(60)
             self.sched_date.setDate(QDate.currentDate())
             self.sched_cron.setText("0 9 * * 1-5")
+            self.sched_cycle_pause.setValue(hsched.DEFAULT_CYCLE_PAUSE_SECONDS)
             if self.sched_project.count() > 0:
                 self.sched_project.setCurrentIndex(0)
             else:
@@ -5423,6 +5456,9 @@ class HarnessMainWindow(QMainWindow):
             parsed_d = QDate.fromString(d_str, "yyyy-MM-dd")
             self.sched_date.setDate(parsed_d if parsed_d.isValid() else QDate.currentDate())
             self.sched_cron.setText(str(spec.get("cron") or ""))
+            self.sched_cycle_pause.setValue(
+                int(spec.get("cycle_pause_seconds") or hsched.DEFAULT_CYCLE_PAUSE_SECONDS)
+            )
 
             proj = str(entry.get("project") or "")
             p_idx = self.sched_project.findData(proj)
@@ -5568,7 +5604,8 @@ class HarnessMainWindow(QMainWindow):
             self.sched_table.setItem(row, 0, name_item)
 
             if is_active:
-                status_text = "Running..."
+                cycle = st.get("cycle")
+                status_text = f"Running (cycle #{cycle})..." if cycle else "Running..."
             elif not entry.get("approved", True):
                 status_text = "Pending approval"
             elif entry.get("enabled"):
@@ -6051,7 +6088,8 @@ class HarnessMainWindow(QMainWindow):
             item = self.sched_table.item(row, 1)
             if item is not None:
                 if active:
-                    item.setText("Running...")
+                    cycle = (self._sched_state.get(sid) or {}).get("cycle")
+                    item.setText(f"Running (cycle #{cycle})..." if cycle else "Running...")
                 elif not entry.get("approved", True):
                     item.setText("Pending approval")
                 elif entry.get("enabled"):
