@@ -18,6 +18,8 @@ description: Use when the owner asks to create, list, inspect, edit, enable, dis
 - `harness-schedule delete <id> --yes`
 - `harness-schedule logs <id> [--lines N]`
 - `harness-schedule sync`
+- `harness-schedule pause` (turn off all OS timers without deleting saved schedules)
+- `harness-schedule resume` (re-enable OS timers for saved enabled schedules)
 
 ### Timing Flags (mutually exclusive)
 - `--daily HH:MM`

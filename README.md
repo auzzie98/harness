@@ -267,8 +267,8 @@ harness serve --model <id> --host 127.0.0.1 --port 8080
 
 Run recurring or one-shot Harness prompts unattended using native OS timers—no background Harness daemon required:
 
-- **Desktop GUI:** Open the **Schedules** tab to create, edit, enable/disable, delete, sync, and inspect logs for scheduled tasks.
-- **CLI (`harness schedule`):** Manage tasks from the terminal with `harness schedule list`, `show <id>`, `add`, `edit <id>`, `enable <id>`, `disable <id>`, `delete <id> --yes`, `logs <id>`, `sync`, or `run <id>`.
+- **Desktop GUI:** Open the **Schedules** tab to create, edit, enable/disable, delete, sync, and inspect logs for scheduled tasks. Use the **Schedule timer active** checkbox to pause all OS timers without deleting saved schedules.
+- **CLI (`harness schedule`):** Manage tasks from the terminal with `harness schedule list`, `show <id>`, `add`, `edit <id>`, `enable <id>`, `disable <id>`, `delete <id> --yes`, `logs <id>`, `sync`, `pause`, `resume`, or `run <id>`.
 - **Natural-Language Scheduling:** Ask `Chief`, `Dual Chief`, or `Solo` to schedule a task; they load the `schedule-management` skill and invoke the scoped `harness-schedule` wrapper (which intentionally forbids `run` to prevent recursive agent loops).
 - **OS Backends:** Uses `systemd --user` timers with a `crontab` fallback on Linux, and Windows Task Scheduler on Windows.
 - **Unattended Guardrails:** Project trust gate, `question` tool denied, per-schedule step (`--max-steps`, default `30`) and timeout (`--timeout`, default `20` min) caps, per-schedule lock to prevent overlapping runs, redacted log output, and single shared `llama.cpp` server reuse.

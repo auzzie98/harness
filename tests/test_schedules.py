@@ -258,6 +258,88 @@ class TestSyncBackends(TempScheduleEnv):
         delete_cmds = [c for c in calls if "/Delete" in c]
         self.assertEqual(delete_cmds, [["schtasks", "/Delete", "/TN", "\\Harness\\stale-one", "/F"]])
 
+    def test_master_pause_resume_preserves_saved_schedules_all_backends(self) -> None:
+        s1 = hsched.upsert_schedule(self._make_entry(id="job-on", enabled=True))
+        s2 = hsched.upsert_schedule(self._make_entry(id="job-off", enabled=False))
+        self.assertTrue(hsched.is_scheduler_enabled())
+
+        # Pausing persists across CRUD edits without touching individual enabled flags.
+        self.assertFalse(hsched.set_scheduler_enabled(False))
+        self.assertFalse(hsched.is_scheduler_enabled())
+        hsched.upsert_schedule(self._make_entry(id="job-on", name="Job On Updated", enabled=True))
+        self.assertFalse(hsched.is_scheduler_enabled())
+        by_id = {s["id"]: s for s in hsched.load_schedules()}
+        self.assertTrue(by_id["job-on"]["enabled"])
+        self.assertFalse(by_id["job-off"]["enabled"])
+
+        # systemd: pause removes managed timers; resume restores only individually-enabled ones.
+        self.systemd_dir.mkdir(parents=True)
+        for p_name in ("harness-schedule-job-on.timer", "harness-schedule-job-on.service"):
+            (self.systemd_dir / p_name).write_text(f"{hsched.SYSTEMD_MARKER}\n[Unit]\nDescription=On\n")
+        sys_calls: list[list[str]] = []
+        with mock.patch.object(hsched.subprocess, "run", side_effect=lambda cmd, **kw: (sys_calls.append(list(cmd)), subprocess.CompletedProcess(cmd, 0, "", ""))[1]):
+            paused_res = hsched.sync_os_scheduler(backend="systemd", harness_cli_path=Path("/opt/h/harness_cli.py"), python_exe="/usr/bin/python3")
+            self.assertFalse(paused_res["scheduler_enabled"])
+            self.assertEqual(paused_res["saved_enabled"], 1)
+            self.assertEqual(paused_res["synced"], [])
+            self.assertEqual(paused_res["removed"], ["job-on"])
+            self.assertFalse((self.systemd_dir / "harness-schedule-job-on.timer").exists())
+
+            hsched.set_scheduler_enabled(True)
+            resumed_res = hsched.sync_os_scheduler(backend="systemd", harness_cli_path=Path("/opt/h/harness_cli.py"), python_exe="/usr/bin/python3")
+            self.assertTrue(resumed_res["scheduler_enabled"])
+            self.assertEqual(resumed_res["synced"], ["job-on"])
+            self.assertTrue((self.systemd_dir / "harness-schedule-job-on.timer").exists())
+            self.assertFalse((self.systemd_dir / "harness-schedule-job-off.timer").exists())
+
+        # cron: pause clears managed block while preserving unrelated user cron lines.
+        cron_inputs: list[str] = []
+        existing_cron = f"0 3 * * * /bin/backup\n\n{hsched.CRON_BEGIN}\n30 8 * * * old\n{hsched.CRON_END}\n"
+        def fake_cron(cmd, **kw):
+            if cmd == ["crontab", "-l"]:
+                return subprocess.CompletedProcess(cmd, 0, existing_cron, "")
+            cron_inputs.append(kw.get("input", ""))
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        hsched.set_scheduler_enabled(False)
+        with mock.patch.object(hsched.subprocess, "run", side_effect=fake_cron):
+            cres = hsched.sync_os_scheduler(backend="cron", harness_cli_path=Path("/opt/h/harness_cli.py"), python_exe="/usr/bin/python3")
+        self.assertEqual(cres["synced"], [])
+        self.assertIn("/bin/backup", cron_inputs[0])
+        self.assertNotIn(hsched.CRON_BEGIN, cron_inputs[0])
+
+        # windows: pause deletes existing \Harness\ tasks without recreating them.
+        win_calls: list[list[str]] = []
+        def fake_win(cmd, **kw):
+            win_calls.append(list(cmd))
+            if cmd[:2] == ["schtasks", "/Query"]:
+                return subprocess.CompletedProcess(cmd, 0, '"\\Harness\\job-on","Ready"\n', "")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        with mock.patch.object(hsched.subprocess, "run", side_effect=fake_win):
+            wres = hsched.sync_os_scheduler(backend="windows", harness_cli_path=Path(r"C:\h\harness_cli.py"), python_exe="python.exe")
+        self.assertEqual(wres["synced"], [])
+        self.assertEqual(wres["removed"], ["job-on"])
+        self.assertIn(["schtasks", "/Delete", "/TN", "\\Harness\\job-on", "/F"], win_calls)
+
+        # CLI pause / list --json / resume round-trip.
+        def run_cli(*args: str) -> tuple[int, str, str]:
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = hsched.run_schedule_cli(list(args), allow_run=False, default_project=str(self.project))
+            return rc, out.getvalue(), err.getvalue()
+
+        rc, out, _ = run_cli("pause")
+        self.assertEqual(rc, 0)
+        self.assertIn("PAUSED", out)
+        rc, out, _ = run_cli("list", "--json")
+        self.assertEqual(rc, 0)
+        data = json.loads(out)
+        self.assertFalse(data["scheduler_enabled"])
+        self.assertEqual(len(data["schedules"]), 2)
+        rc, out, _ = run_cli("resume")
+        self.assertEqual(rc, 0)
+        rc, out, _ = run_cli("list", "--json")
+        self.assertTrue(json.loads(out)["scheduler_enabled"])
+
 
 class TestScheduleCliAndRedaction(TempScheduleEnv):
     def test_cli_crud_logs_redaction_and_forbids_run(self) -> None:

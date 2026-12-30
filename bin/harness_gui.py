@@ -4589,6 +4589,12 @@ class HarnessMainWindow(QMainWindow):
         self.sched_backend_banner = QLabel("OS Scheduler: detecting...")
         self.sched_backend_banner.setObjectName("banner")
         self.sched_backend_banner.setWordWrap(True)
+        self.sched_master_enabled = QCheckBox("Schedule timer active")
+        self.sched_master_enabled.setChecked(True)
+        self.sched_master_enabled.setToolTip(
+            "Uncheck to turn off all OS timers without deleting saved schedules. Recheck to re-enable them."
+        )
+        self.sched_master_enabled.toggled.connect(self._on_sched_master_toggled)
         self.btn_sched_new = QPushButton("+ New Schedule")
         self.btn_sched_new.setObjectName("primary")
         self.btn_sched_new.clicked.connect(self._sched_new_clicked)
@@ -4597,6 +4603,7 @@ class HarnessMainWindow(QMainWindow):
         self.btn_sched_refresh = QPushButton("Refresh")
         self.btn_sched_refresh.clicked.connect(self._sched_refresh_clicked)
         top_bar.addWidget(self.sched_backend_banner, 1)
+        top_bar.addWidget(self.sched_master_enabled)
         top_bar.addWidget(self.btn_sched_new)
         top_bar.addWidget(self.btn_sched_sync)
         top_bar.addWidget(self.btn_sched_refresh)
@@ -5239,17 +5246,27 @@ class HarnessMainWindow(QMainWindow):
         target_id = select_id if select_id is not None else self._sched_editing_id
 
         self._sched_backend = hsched.detect_scheduler_backend()
+        master_on = hsched.is_scheduler_enabled()
         self._sched_entries = hsched.load_schedules()
         self._sched_state = hsched.load_schedule_state()
         enabled_ids = [s["id"] for s in self._sched_entries if s.get("enabled")]
         self._sched_next_runs = (
             hsched.get_next_runs_systemd(enabled_ids)
-            if self._sched_backend == "systemd" and enabled_ids
+            if master_on and self._sched_backend == "systemd" and enabled_ids
             else {}
         )
 
+        self.sched_master_enabled.blockSignals(True)
+        self.sched_master_enabled.setChecked(master_on)
+        self.sched_master_enabled.blockSignals(False)
+
         label = hsched.backend_label(self._sched_backend)
-        if self._sched_backend == "none":
+        if not master_on:
+            self.sched_backend_banner.setObjectName("bannerWarn")
+            self.sched_backend_banner.setText(
+                f"OS Scheduler: {label} — PAUSED (all OS timers off; saved schedules kept)"
+            )
+        elif self._sched_backend == "none":
             self.sched_backend_banner.setObjectName("bannerWarn")
             self.sched_backend_banner.setText(
                 f"OS Scheduler: {label} — Schedules are saved locally in schedules.json only (no OS timer backend detected)."
@@ -5279,9 +5296,9 @@ class HarnessMainWindow(QMainWindow):
             if running and self._sched_running_id == sid:
                 status_text = "Running..."
             elif entry.get("enabled"):
-                status_text = "Enabled"
+                status_text = "On" if master_on else "Paused"
             else:
-                status_text = "Disabled"
+                status_text = "Off"
             self.sched_table.setItem(row, 1, QTableWidgetItem(status_text))
 
             when_text = hsched.describe_schedule(entry["schedule"])
@@ -5352,6 +5369,33 @@ class HarnessMainWindow(QMainWindow):
             return
         self._reload_schedules(preserve_dirty=False)
         self.status.showMessage("Refreshed scheduled tasks.", 3000)
+
+    def _on_sched_master_toggled(self, checked: bool) -> None:
+        if self._sched_guarding:
+            return
+        try:
+            hsched.set_scheduler_enabled(bool(checked))
+            res = hsched.sync_os_scheduler(harness_cli_path=SCRIPT_DIR / "harness_cli.py")
+        except (ValueError, RuntimeError, OSError) as exc:
+            self.sched_master_enabled.blockSignals(True)
+            self.sched_master_enabled.setChecked(not checked)
+            self.sched_master_enabled.blockSignals(False)
+            QMessageBox.warning(self, "Schedule Timer Toggle Failed", str(exc))
+            return
+        self._reload_schedules(preserve_dirty=True, reload_log=False)
+        label = hsched.backend_label(res["backend"])
+        warnings = res.get("warnings") or []
+        if checked:
+            msg = f"Schedule timer resumed ({label}): {res['enabled']} enabled, {len(res['synced'])} synced."
+        else:
+            msg = (
+                f"Schedule timer paused ({label}): OS timers turned off; "
+                f"{res.get('saved_enabled', 0)} saved schedule(s) kept."
+            )
+        if warnings:
+            QMessageBox.warning(self, "OS Scheduler Sync Warnings", msg + "\n\n" + "\n".join(warnings))
+        else:
+            self.status.showMessage(msg, 5000)
 
     def _sched_sync_clicked(self) -> None:
         try:

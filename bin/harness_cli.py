@@ -189,7 +189,7 @@ def usage() -> None:
   test, bench   Hardware check and local model speed benchmarks""")
 
     hs.section("Maintenance & Diagnostics")
-    print("""  schedule      OS-scheduled tasks: [list|show|add|edit|enable|disable|delete|run|logs|sync]
+    print("""  schedule      OS-scheduled tasks: [list|show|add|edit|enable|disable|delete|run|logs|sync|pause|resume]
   settings      Manage stack, API agents, compute mode, local model, and folders
   doctor        Check environment, hardware profile, and installed models
   bug [msg]     Generate a redacted diagnostic report for GitHub
@@ -6465,16 +6465,18 @@ def schedules_menu() -> None:
     while True:
         hs.clear_screen()
         schedules = hsched.load_schedules()
+        master_on = hsched.is_scheduler_enabled()
         state = hsched.load_schedule_state()
         backend = hsched.detect_scheduler_backend()
         next_runs = (
             hsched.get_next_runs_systemd([s["id"] for s in schedules if s["enabled"]])
-            if backend == "systemd"
+            if master_on and backend == "systemd"
             else {}
         )
 
         hs.section("Scheduled Jobs")
-        hs.field("Scheduler", hsched.backend_label(backend))
+        hs.field("Backend", hsched.backend_label(backend))
+        hs.field("Scheduler", "Active" if master_on else "PAUSED (OS timers off; saved tasks kept)")
         if schedules:
             table = hs.MenuTable(
                 ("ID", 20),
@@ -6504,9 +6506,10 @@ def schedules_menu() -> None:
         _menu_key("d", "Dry-run job (preview plan)")
         _menu_key("l", "View latest log (redacted)")
         _menu_key("x", "Delete job", danger=True)
+        _menu_key("p", "Pause all OS timers (keep saved tasks)" if master_on else "Resume all OS timers")
         _menu_key("s", "Re-sync OS scheduler")
         _menu_key("b", "Back")
-        choice = _read_prompt("Choose action [a/e/t/r/d/l/x/s/b]: ").strip().lower()
+        choice = _read_prompt("Choose action [a/e/t/r/d/l/x/p/s/b]: ").strip().lower()
         if choice == "a":
             _add_schedule_wizard()
         elif choice == "e":
@@ -6555,6 +6558,12 @@ def schedules_menu() -> None:
                 else:
                     print("Cancelled.")
                 hs.pause_enter()
+        elif choice == "p":
+            new_state = not master_on
+            hsched.set_scheduler_enabled(new_state)
+            print("Schedule timer resumed." if new_state else "Schedule timer paused (saved schedules kept).")
+            _sync_and_report_schedule()
+            hs.pause_enter()
         elif choice == "s":
             _sync_and_report_schedule()
             hs.pause_enter()
@@ -6610,6 +6619,12 @@ def project_menu(cli_local_model: str = "") -> int:
         elif choice == "j":
             schedules_menu()
             continue
+        elif choice == "p":
+            new_state = not master_on
+            hsched.set_scheduler_enabled(new_state)
+            print("Schedule timer resumed." if new_state else "Schedule timer paused (saved schedules kept).")
+            _sync_and_report_schedule()
+            hs.pause_enter()
         elif choice == "s":
             settings_menu()
             continue

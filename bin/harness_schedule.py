@@ -616,20 +616,24 @@ def describe_schedule(spec: dict) -> str:
 # Storage CRUD
 # ---------------------------------------------------------------------------
 
-def _read_schedules_unlocked() -> list[dict]:
+def _read_store_unlocked() -> tuple[bool, list[dict]]:
     if not SCHEDULES_FILE.is_file():
-        return []
+        return True, []
     if SCHEDULES_FILE.is_symlink():
         raise ValueError(f"Refusing to read symlinked schedules file: {SCHEDULES_FILE}")
     try:
         data = json.loads(SCHEDULES_FILE.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
         print(f"WARNING: Cannot read schedules ({exc}). Leaving {SCHEDULES_FILE} untouched.", file=sys.stderr)
-        return []
-    raw_list = data.get("schedules") if isinstance(data, dict) else None
+        return True, []
+    if not isinstance(data, dict):
+        print(f"WARNING: Invalid schedules format in {SCHEDULES_FILE}.", file=sys.stderr)
+        return True, []
+    scheduler_enabled = bool(data.get("scheduler_enabled", True))
+    raw_list = data.get("schedules")
     if not isinstance(raw_list, list):
         print(f"WARNING: Invalid schedules format in {SCHEDULES_FILE}.", file=sys.stderr)
-        return []
+        return scheduler_enabled, []
     out: list[dict] = []
     seen: set[str] = set()
     for item in raw_list:
@@ -642,7 +646,33 @@ def _read_schedules_unlocked() -> list[dict]:
             continue
         seen.add(clean["id"])
         out.append(clean)
-    return out
+    return scheduler_enabled, out
+
+
+def _write_store_unlocked(scheduler_enabled: bool, schedules: list[dict]) -> None:
+    payload = json.dumps(
+        {"version": 1, "scheduler_enabled": bool(scheduler_enabled), "schedules": schedules},
+        indent=2,
+    ) + "\n"
+    _atomic_write(SCHEDULES_FILE, payload, 0o600)
+
+
+def _read_schedules_unlocked() -> list[dict]:
+    _master_on, schedules = _read_store_unlocked()
+    return schedules
+
+
+def is_scheduler_enabled() -> bool:
+    master_on, _schedules = _read_store_unlocked()
+    return master_on
+
+
+def set_scheduler_enabled(enabled: bool) -> bool:
+    new_val = bool(enabled)
+    with _file_lock(SCHEDULES_FILE):
+        _old_val, existing = _read_store_unlocked()
+        _write_store_unlocked(new_val, existing)
+    return new_val
 
 
 def load_schedules() -> list[dict]:
@@ -658,9 +688,9 @@ def save_schedules(schedules: list[dict], *, allowed_stacks: Optional[set[str]] 
             raise ValueError(f"Duplicate schedule id: '{clean['id']}'.")
         seen.add(clean["id"])
         cleaned.append(clean)
-    payload = json.dumps({"version": 1, "schedules": cleaned}, indent=2) + "\n"
     with _file_lock(SCHEDULES_FILE):
-        _atomic_write(SCHEDULES_FILE, payload, 0o600)
+        master_on, _existing = _read_store_unlocked()
+        _write_store_unlocked(master_on, cleaned)
 
 
 def get_schedule(schedule_id: str) -> Optional[dict]:
@@ -672,7 +702,7 @@ def get_schedule(schedule_id: str) -> Optional[dict]:
 
 def upsert_schedule(entry: dict, *, allowed_stacks: Optional[set[str]] = None) -> dict:
     with _file_lock(SCHEDULES_FILE):
-        existing = _read_schedules_unlocked()
+        master_on, existing = _read_store_unlocked()
         now = _utc_now_iso()
         merged = dict(entry)
         sid = str(merged.get("id") or "").strip()
@@ -690,33 +720,30 @@ def upsert_schedule(entry: dict, *, allowed_stacks: Optional[set[str]] = None) -
             existing[idx] = clean
         else:
             existing.append(clean)
-        payload = json.dumps({"version": 1, "schedules": existing}, indent=2) + "\n"
-        _atomic_write(SCHEDULES_FILE, payload, 0o600)
+        _write_store_unlocked(master_on, existing)
         return clean
 
 
 def delete_schedule(schedule_id: str) -> bool:
     with _file_lock(SCHEDULES_FILE):
-        existing = _read_schedules_unlocked()
+        master_on, existing = _read_store_unlocked()
         remaining = [s for s in existing if s["id"] != schedule_id]
         if len(remaining) == len(existing):
             return False
-        payload = json.dumps({"version": 1, "schedules": remaining}, indent=2) + "\n"
-        _atomic_write(SCHEDULES_FILE, payload, 0o600)
+        _write_store_unlocked(master_on, remaining)
         return True
 
 
 def set_schedule_enabled(schedule_id: str, enabled: bool) -> dict:
     with _file_lock(SCHEDULES_FILE):
-        existing = _read_schedules_unlocked()
+        master_on, existing = _read_store_unlocked()
         for idx, item in enumerate(existing):
             if item["id"] == schedule_id:
                 updated = dict(item)
                 updated["enabled"] = bool(enabled)
                 updated["updated_at"] = _utc_now_iso()
                 existing[idx] = updated
-                payload = json.dumps({"version": 1, "schedules": existing}, indent=2) + "\n"
-                _atomic_write(SCHEDULES_FILE, payload, 0o600)
+                _write_store_unlocked(master_on, existing)
                 return updated
     raise ValueError(f"Schedule '{schedule_id}' not found.")
 
@@ -1371,27 +1398,37 @@ def sync_os_scheduler(
     harness_cli_path: Optional[Path] = None,
     python_exe: Optional[str] = None,
     backend: str = "auto",
+    scheduler_enabled: Optional[bool] = None,
 ) -> dict:
     """Sync enabled Harness schedules to the detected OS scheduler."""
     chosen = detect_scheduler_backend(backend)
     all_scheds = load_schedules() if schedules is None else [validate_schedule(s) for s in schedules]
+    master_on = is_scheduler_enabled() if scheduler_enabled is None else bool(scheduler_enabled)
+    saved_enabled = sum(1 for s in all_scheds if s["enabled"])
     if chosen == "none":
         return {
             "backend": "none",
-            "enabled": sum(1 for s in all_scheds if s["enabled"]),
+            "scheduler_enabled": master_on,
+            "saved_enabled": saved_enabled,
+            "enabled": saved_enabled if master_on else 0,
             "synced": [],
             "removed": [],
             "warnings": ["No OS scheduler backend detected; schedules are saved in schedules.json only."],
         }
     py_exe = python_exe or sys.executable
     cli_path = (harness_cli_path or (Path(__file__).resolve().parent / "harness_cli.py")).resolve()
+    effective_scheds = all_scheds if master_on else []
     if chosen == "systemd":
-        return _sync_systemd(all_scheds, py_exe, cli_path)
-    if chosen == "cron":
-        return _sync_crontab(all_scheds, py_exe, cli_path)
-    if chosen == "windows":
-        return _sync_windows(all_scheds, py_exe, cli_path)
-    raise ValueError(f"Unsupported backend: {chosen}")
+        res = _sync_systemd(effective_scheds, py_exe, cli_path)
+    elif chosen == "cron":
+        res = _sync_crontab(effective_scheds, py_exe, cli_path)
+    elif chosen == "windows":
+        res = _sync_windows(effective_scheds, py_exe, cli_path)
+    else:
+        raise ValueError(f"Unsupported backend: {chosen}")
+    res["scheduler_enabled"] = master_on
+    res["saved_enabled"] = saved_enabled
+    return res
 
 
 def preview_os_trigger(spec: dict, backend: str = "auto") -> str:
@@ -1502,7 +1539,17 @@ def _read_prompt_arg(args: argparse.Namespace) -> Optional[str]:
 
 def _print_sync_result(res: dict) -> None:
     label = backend_label(res["backend"])
-    print(f"OS scheduler ({label}): {res['enabled']} enabled, {len(res['synced'])} synced, {len(res['removed'])} removed.")
+    if not res.get("scheduler_enabled", True):
+        saved = res.get("saved_enabled", 0)
+        print(
+            f"OS scheduler ({label}): PAUSED — saved schedules preserved ({saved} enabled when resumed), "
+            f"{len(res['removed'])} removed from OS."
+        )
+    else:
+        print(
+            f"OS scheduler ({label}): {res['enabled']} enabled, "
+            f"{len(res['synced'])} synced, {len(res['removed'])} removed."
+        )
     for warn in res.get("warnings") or []:
         print(f"  [WARNING] {warn}", file=sys.stderr)
 
@@ -1572,6 +1619,8 @@ def run_schedule_cli(
     p_logs.add_argument("--lines", type=int, default=120, help="Number of tail lines (default 120)")
 
     sub.add_parser("sync", help="Re-sync all enabled schedules to the OS scheduler")
+    sub.add_parser("pause", help="Turn off all OS timers without deleting saved schedules")
+    sub.add_parser("resume", help="Re-enable OS timers for saved enabled schedules")
 
     if allow_run:
         p_run = sub.add_parser("run", help="Execute a scheduled task now")
@@ -1593,12 +1642,12 @@ def run_schedule_cli(
 
     try:
         if action == "list":
-            schedules = load_schedules()
+            master_on, schedules = _read_store_unlocked()
             state = load_schedule_state()
             backend = detect_scheduler_backend()
             next_runs = (
                 get_next_runs_systemd([s["id"] for s in schedules if s["enabled"]])
-                if backend == "systemd"
+                if master_on and backend == "systemd"
                 else {}
             )
             if args.json:
@@ -1606,6 +1655,7 @@ def run_schedule_cli(
                     json.dumps(
                         {
                             "backend": backend,
+                            "scheduler_enabled": master_on,
                             "schedules": schedules,
                             "state": state,
                             "next_runs": next_runs,
@@ -1614,7 +1664,8 @@ def run_schedule_cli(
                     )
                 )
             else:
-                print(f"OS scheduler backend: {backend_label(backend)}")
+                suffix = "" if master_on else " (PAUSED — saved schedules preserved)"
+                print(f"OS scheduler backend: {backend_label(backend)}{suffix}")
                 print(_format_schedule_table(schedules, state, next_runs))
             return 0
 
@@ -1776,6 +1827,20 @@ def run_schedule_cli(
 
         if action == "sync":
             sync_res = sync_os_scheduler(harness_cli_path=sync_cli_path)
+            _print_sync_result(sync_res)
+            return 0
+
+        if action == "pause":
+            set_scheduler_enabled(False)
+            sync_res = sync_os_scheduler(harness_cli_path=sync_cli_path)
+            print("Schedule timer paused (saved schedules preserved).")
+            _print_sync_result(sync_res)
+            return 0
+
+        if action == "resume":
+            set_scheduler_enabled(True)
+            sync_res = sync_os_scheduler(harness_cli_path=sync_cli_path)
+            print("Schedule timer resumed.")
             _print_sync_result(sync_res)
             return 0
 
