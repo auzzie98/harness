@@ -200,4 +200,15 @@ Confirm a 4.x version. Inspect exit status and output for parse errors, missing 
 
 The bounded run checks startup for 120 iterations. When interactive access is available, play through movement, contacts, scoring, win or loss, and restart. Check HUD readability and debug output. Use direct observation and file review only. Do not create test suites, test harnesses, or benchmarks.
 
+## Launching for the user
+
+Godot 4 is already installed by the Harness plugin at `${GODOT_PATH}`. Never tell the user to download or install Godot 4 (even if their system `godot` command is Godot 3).
+
+- To launch the game directly during the session, use `plg-godot4_run_project` (and `plg-godot4_stop_project` when done).
+- In your handoff report, always give the user the exact copy-pasteable terminal command using the installed binary so it works outside Harness's `PATH`:
+
+```sh
+"${GODOT_PATH}" --path <project_dir>
+```
+
 Report launch instructions, controls, goal, changed files, verification results, and any unresolved issues. Clearly identify gameplay or platform checks that could not be performed.
