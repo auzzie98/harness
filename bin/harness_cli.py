@@ -234,6 +234,8 @@ def usage() -> None:
   --local-model <id>              Override active local model for this run
   --api-profile <name>            Saved API profile ID or name (hybrid/api/cloud)
   --api-model <id>                Override API model ID (hybrid/api/cloud)
+  --agents <a1,a2,...>            Override active agents for this run (ephemeral)
+  --default-agent <agent>         Override primary agent for this run (ephemeral)
   --agent-model <agent>=<route>   Override one agent's route (local or api:<id>); repeatable
   --cli                           Open terminal menu even if GUI is default
   -y, --yes                       Skip confirmation for serve, update, wipe-traces
@@ -4851,30 +4853,78 @@ def _apply_agent_model_overrides(
     overrides: dict[str, str],
     run_mode: str = "api",
     api_profile_id: str = "",
+    *,
+    agents_override: Optional[list[str]] = None,
+    default_agent_override: str = "",
 ) -> dict:
-    """Apply CLI --agent-model overrides onto a stack spec, returning a spec with explicit agent_models."""
-    base_routes = dict(
-        resolve_effective_routes(spec, run_mode, api_profile_id=api_profile_id)["routes"]
-    )
+    """Apply ephemeral CLI --agents, --default-agent, and --agent-model overrides onto a stack spec."""
     slug_to_name = _agent_names()
-    name_to_key: dict[str, str] = {}
+    name_to_slug = {dn.casefold(): slug for slug, dn in slug_to_name.items()}
+    existing_by_key: dict[str, str] = {}
     for ag in spec.get("active_agents") or ():
+        existing_by_key[ag.casefold()] = ag
+        disp = slug_to_name.get(ag)
+        if disp:
+            existing_by_key[disp.casefold()] = ag
+        slug = name_to_slug.get(ag.casefold())
+        if slug:
+            existing_by_key[slug.casefold()] = ag
+
+    def _resolve_agent_key(raw: str) -> str:
+        low = raw.strip().casefold()
+        if low in existing_by_key:
+            return existing_by_key[low]
+        if low in {s.casefold() for s in slug_to_name}:
+            return next(s for s in slug_to_name if s.casefold() == low)
+        if low in name_to_slug:
+            return name_to_slug[low]
+        return raw.strip()
+
+    new_spec = dict(spec)
+    if agents_override:
+        resolved_agents = tuple(dict.fromkeys(_resolve_agent_key(a) for a in agents_override if a.strip()))
+        if not resolved_agents:
+            raise StackError("--agents must include at least one agent.")
+        new_spec["active_agents"] = resolved_agents
+        if "agent_models" in new_spec:
+            old_models = new_spec["agent_models"]
+            new_spec["agent_models"] = {
+                a: old_models.get(a, "local") for a in resolved_agents
+            }
+        cur_default = _resolve_agent_key(str(new_spec.get("default_agent") or ""))
+        if cur_default not in resolved_agents:
+            new_spec["default_agent"] = resolved_agents[0]
+
+    if default_agent_override:
+        resolved_def = _resolve_agent_key(default_agent_override)
+        if resolved_def not in (new_spec.get("active_agents") or ()):
+            raise StackError(
+                f"Default agent '{default_agent_override}' is not in active agents: "
+                f"{', '.join(new_spec.get('active_agents') or ())}"
+            )
+        new_spec["default_agent"] = resolved_def
+
+    base_routes = dict(
+        resolve_effective_routes(new_spec, run_mode, api_profile_id=api_profile_id)["routes"]
+    )
+    name_to_key: dict[str, str] = {}
+    for ag in new_spec.get("active_agents") or ():
         name_to_key[ag.casefold()] = ag
         disp = slug_to_name.get(ag)
         if disp:
             name_to_key[disp.casefold()] = ag
-        for slug, dn in slug_to_name.items():
-            if dn.casefold() == ag.casefold():
-                name_to_key[slug.casefold()] = ag
+        slug = name_to_slug.get(ag.casefold())
+        if slug:
+            name_to_key[slug.casefold()] = ag
     for raw_agent, route in overrides.items():
         key = name_to_key.get(raw_agent.strip().casefold())
         if key is None:
             raise StackError(
-                f"Unknown agent '{raw_agent}' for stack '{spec.get('label') or spec.get('id')}'. "
-                f"Active agents: {', '.join(spec.get('active_agents') or ())}"
+                f"Unknown agent '{raw_agent}' for stack '{new_spec.get('label') or new_spec.get('id')}'. "
+                f"Active agents: {', '.join(new_spec.get('active_agents') or ())}"
             )
         base_routes[key] = route
-    return {**spec, "agent_models": base_routes}
+    return {**new_spec, "agent_models": base_routes}
 
 
 def launch_local(
@@ -8910,6 +8960,8 @@ def _main(argv: list[str]) -> int:
     cli_local_model = ""
     cli_api_profile = ""
     cli_api_model = ""
+    cli_agents: list[str] = []
+    cli_default_agent = ""
     cli_agent_models: dict[str, str] = {}
     force_cli = False
     skip_splash = False
@@ -8919,7 +8971,7 @@ def _main(argv: list[str]) -> int:
         arg = argv[i]
         flag, sep, value = arg.partition("=")
         if sep and flag in ("--dir", "--project", "--stack", "--exec-mode", "--local-model",
-                            "--api-profile", "--api-model", "--agent-model"):
+                            "--api-profile", "--api-model", "--agents", "--default-agent", "--agent-model"):
             argv[i:i + 1] = [flag, value]
             continue
         if arg in ("--yes", "-y"):
@@ -8969,6 +9021,18 @@ def _main(argv: list[str]) -> int:
                 hs.notice("ERROR: --api-model requires a model id.", file=sys.stderr)
                 return 1
             cli_api_model = argv[i + 1]
+            i += 2
+        elif arg == "--agents":
+            if i + 1 >= len(argv) or not argv[i + 1].strip():
+                hs.notice("ERROR: --agents requires a comma-separated list of agent ids.", file=sys.stderr)
+                return 1
+            cli_agents.extend(a.strip() for a in argv[i + 1].split(",") if a.strip())
+            i += 2
+        elif arg == "--default-agent":
+            if i + 1 >= len(argv) or not argv[i + 1].strip():
+                hs.notice("ERROR: --default-agent requires an agent id.", file=sys.stderr)
+                return 1
+            cli_default_agent = argv[i + 1].strip()
             i += 2
         elif arg == "--agent-model":
             if i + 1 >= len(argv) or "=" not in argv[i + 1]:
@@ -9256,11 +9320,16 @@ def _main(argv: list[str]) -> int:
 
     effective_stack = get_agent_stack(load_env_vars(), cli_stack)
     effective_spec = get_agent_stack_spec(effective_stack)
-    if cli_agent_models:
+    if cli_agent_models or cli_agents or cli_default_agent:
         target_dir = init_target_dir_for_cli(cli_target_dir)
         cfg_now = load_env_vars()
         override_spec = _apply_agent_model_overrides(
-            effective_spec, cli_agent_models, run_mode=cmd, api_profile_id=cli_api_profile
+            effective_spec,
+            cli_agent_models,
+            run_mode=cmd,
+            api_profile_id=cli_api_profile,
+            agents_override=cli_agents or None,
+            default_agent_override=cli_default_agent,
         )
         return _launch_with_routes(
             target_dir, cfg_now, override_spec, cmd, None, cli_exec, cli_local_model

@@ -3045,19 +3045,15 @@ class HarnessMainWindow(QMainWindow):
         self.cs_routing_note.setObjectName("mutedSmall")
         vbox.addWidget(self.cs_routing_note)
 
-        self.cs_rows_scroll = QScrollArea()
-        self.cs_rows_scroll.setWidgetResizable(True)
-        self.cs_rows_scroll.setMinimumHeight(150)
-        self.cs_rows_scroll.setFrameShape(QFrame.StyledPanel)
-        rows_host = QWidget()
-        self.cs_rows_layout = QVBoxLayout(rows_host)
+        rows_frame = QFrame()
+        rows_frame.setFrameShape(QFrame.StyledPanel)
+        self.cs_rows_layout = QVBoxLayout(rows_frame)
         self.cs_rows_layout.setContentsMargins(6, 6, 6, 6)
         self.cs_rows_layout.setSpacing(4)
         self.cs_rows_layout.addStretch(1)
-        self.cs_rows_scroll.setWidget(rows_host)
         self.cs_primary_group = QButtonGroup(self)
         self.cs_primary_group.setExclusive(True)
-        vbox.addWidget(self.cs_rows_scroll, 1)
+        vbox.addWidget(rows_frame)
 
         bot = QHBoxLayout()
         self.cs_add_combo = QComboBox()
@@ -3472,9 +3468,39 @@ class HarnessMainWindow(QMainWindow):
         self._on_launch_stack_changed()
 
     def _on_cs_builder_changed(self) -> None:
-        if self.launch_stack.currentData() == CUSTOM_STACK_SENTINEL:
+        sid = self.launch_stack.currentData() or "team"
+        if sid == CUSTOM_STACK_SENTINEL:
             self._update_custom_draft_summary()
+        else:
+            self._update_active_roles_summary()
         self._update_launch_preview()
+
+    def _update_active_roles_summary(self) -> None:
+        sid = self.launch_stack.currentData() or "team"
+        agents = [r["agent"] for r in self._cs_rows]
+        if not agents:
+            return
+        slug_to_name, _ = _agent_slug_maps(self.agents)
+        display_agents = [slug_to_name.get(a, a) for a in agents]
+        main_roles = [r for r in display_agents if r not in UTILITY_ROLES]
+        util_roles = [r for r in display_agents if r in UTILITY_ROLES]
+        roles_text = ", ".join(main_roles) if main_roles else ", ".join(display_agents)
+        if main_roles and util_roles:
+            roles_text += f"  +  {', '.join(util_roles)} (utility roles)"
+        run_mode = self.launch_mode.currentData() or "local"
+        is_solo = len(main_roles) <= 1
+        execution = "focused" if is_solo else (self.launch_execution.currentData() or hc.get_execution_mode(self.cfg, sid, run_mode))
+        self.launch_execution.blockSignals(True)
+        self.launch_execution.setCurrentIndex(max(0, self.launch_execution.findData(execution)))
+        self.launch_execution.blockSignals(False)
+        self.launch_execution.setEnabled(not is_solo)
+        uses_local = self._launch_routes()["uses_local"]
+        slots = 0 if not uses_local else hc.requested_slots(sid, execution)
+        label = hc.EXECUTION_MODES[execution]["label"]
+        detail = f"{slots} local slot{'s' if slots != 1 else ''}"
+        if slots > 1:
+            detail += " requested, subject to memory"
+        self.launch_stack_info.setText(f"{roles_text}  ({label}, {detail})")
 
     def _update_custom_draft_summary(self) -> None:
         agents = [r["agent"] for r in self._cs_rows]
@@ -3726,9 +3752,22 @@ class HarnessMainWindow(QMainWindow):
         uses_local = "local" in routes.values() if routes else (mode == "local")
         if uses_local and self._launch_local_model_id:
             args.extend(["--local-model", self._launch_local_model_id])
-        if mode == "api" and not is_custom_draft and not self._cs_is_custom_stack_id(sid):
-            for ag, rt in routes.items():
-                args.extend(["--agent-model", f"{ag}={rt}"])
+        if not is_custom_draft and self._cs_rows:
+            spec = hc.get_all_stacks().get(sid, {})
+            _, name_to_slug = _agent_slug_maps(self.agents)
+            saved_roster = list(dict.fromkeys(
+                _canonical_agent_id(a, name_to_slug) for a in (spec.get("active_agents") or ())
+            ))
+            cur_roster = [r["agent"] for r in self._cs_rows]
+            if cur_roster != saved_roster:
+                args.extend(["--agents", ",".join(cur_roster)])
+            saved_primary = _canonical_agent_id(spec.get("default_agent") or "", name_to_slug)
+            cur_primary = next((r["agent"] for r in self._cs_rows if r["radio"].isChecked()), cur_roster[0])
+            if cur_primary != saved_primary:
+                args.extend(["--default-agent", cur_primary])
+            if mode == "api" or self._cs_dirty() or cur_roster != saved_roster:
+                for ag, rt in routes.items():
+                    args.extend(["--agent-model", f"{ag}={rt}"])
         args.append(mode)
         return args
 
@@ -3776,23 +3815,19 @@ class HarnessMainWindow(QMainWindow):
 
     def _update_launch_preview(self) -> None:
         sid = self.launch_stack.currentData() or "team"
-        unsaved_custom = (
-            sid == CUSTOM_STACK_SENTINEL
-            or (self._cs_is_custom_stack_id(sid) and self._cs_dirty())
-            or self._cs_structural_dirty()
-        )
+        unsaved_custom = sid == CUSTOM_STACK_SENTINEL
         if unsaved_custom:
             self.btn_launch.setEnabled(False)
             self._set_button_role(self.btn_launch, "")
             self.btn_launch.setToolTip(
-                "Save your stack changes first using 'Save Stack' before launching."
+                "Save your new custom stack first using 'Save Stack' before launching."
             )
             self._set_button_role(self.cs_btn_save, "primary")
         else:
             self.btn_launch.setEnabled(True)
             self._set_button_role(self.btn_launch, "primary")
             self.btn_launch.setToolTip(
-                "Launch Harness in a terminal window with the configuration above."
+                "Launch Harness in a terminal window with the active agents and models shown below."
             )
             self._set_button_role(self.cs_btn_save, "")
 
@@ -3897,19 +3932,6 @@ class HarnessMainWindow(QMainWindow):
                 self.cs_label.setFocus()
                 return
             if not self._save_custom_stack_inline():
-                return
-            sid = self.launch_stack.currentData() or "team"
-        elif self._cs_dirty() or self._cs_structural_dirty():
-            reply = QMessageBox.question(
-                self,
-                "Unsaved Stack Changes",
-                "Save your stack edits before launching?",
-                QMessageBox.Yes | QMessageBox.No | QMessageBox.Cancel,
-                QMessageBox.Yes,
-            )
-            if reply == QMessageBox.Cancel:
-                return
-            if reply == QMessageBox.Yes and not self._save_custom_stack_inline():
                 return
             sid = self.launch_stack.currentData() or "team"
 
