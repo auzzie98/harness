@@ -344,7 +344,7 @@ def stop_process_tree(proc: Optional[subprocess.Popen], timeout: float = 15.0) -
         if IS_WINDOWS:
             if proc.poll() is None:
                 subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"],
-                               capture_output=True, timeout=10, check=False)
+                               env=child_env(), capture_output=True, timeout=10, check=False)
         else:
             _signal_group(signal.SIGTERM)
             if proc.poll() is None:

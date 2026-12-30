@@ -16,6 +16,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import urllib.parse
 from pathlib import Path
 from typing import Optional
@@ -50,6 +52,7 @@ try:
         QMainWindow,
         QMessageBox,
         QPlainTextEdit,
+        QProgressBar,
         QPushButton,
         QRadioButton,
         QScrollArea,
@@ -1314,9 +1317,7 @@ class StackManagerDialog(QDialog):
         try:
             hc.delete_custom_stack(stack_id)
             if was_default:
-                cfg = hc.load_env_vars()
-                cfg["AGENT_STACK"] = "team"
-                hc.save_env_vars(cfg)
+                hc.update_env_vars({"AGENT_STACK": "team"})
         except (OSError, ValueError) as exc:
             QMessageBox.warning(self, "Delete Failed", str(exc))
             return
@@ -1327,6 +1328,869 @@ class StackManagerDialog(QDialog):
     def reject(self) -> None:
         if self._may_discard():
             super().reject()
+
+
+# ---------------------------------------------------------------------------
+# Model catalog and custom model downloads
+# ---------------------------------------------------------------------------
+
+# Parentless and referenced here so closing a dialog never destroys a running QThread.
+_LIVE_THREADS: set[QThread] = set()
+
+
+def _start_thread(thread: QThread) -> None:
+    _LIVE_THREADS.add(thread)
+    thread.finished.connect(lambda: _LIVE_THREADS.discard(thread))
+    thread.start()
+
+
+def _stop_live_threads() -> None:
+    for thread in list(_LIVE_THREADS):
+        cancel = getattr(thread, "cancel", None)
+        if callable(cancel):
+            cancel()
+        if not thread.wait(20000):
+            thread.terminate()
+            thread.wait(500)
+
+
+class _ModelDownloadThread(QThread):
+    progress = Signal(int, str)
+    status = Signal(str)
+    finished_result = Signal(bool, str)
+
+    def __init__(self, model: dict, models_dir: Path) -> None:
+        super().__init__()
+        self.model = dict(model)
+        self.models_dir = models_dir
+        self._cancel = threading.Event()
+        self._last_message = ""
+        self._last_emit = ("", 0.0)
+
+    def cancel(self) -> None:
+        self._cancel.set()
+
+    def _on_status(self, message: str) -> None:
+        self._last_message = str(message)
+        self.status.emit(self._last_message)
+
+    def _on_progress(self, downloaded: int, total: int, speed: float, stage: str) -> None:
+        now = time.monotonic()
+        if stage == self._last_emit[0] and now - self._last_emit[1] < 0.2 and downloaded < total:
+            return
+        self._last_emit = (stage, now)
+        percent = max(0, min(100, int(downloaded * 100 / total))) if total > 0 else 0
+        detail = {"metadata": "Reading metadata", "downloading": "Downloading",
+                  "verifying": "Verifying", "done": "Done"}.get(stage, stage)
+        if total > 0:
+            detail += f" — {downloaded / 1024**3:.2f} / {total / 1024**3:.2f} GiB"
+        if stage == "downloading" and speed > 0:
+            detail += f" at {speed:.1f} MB/s"
+        self.progress.emit(percent, detail)
+
+    def run(self) -> None:
+        try:
+            ok = hs.download_model(
+                self.model,
+                self.models_dir,
+                confirmed=True,
+                progress_cb=self._on_progress,
+                cancel_event=self._cancel,
+                status_cb=self._on_status,
+            )
+        except Exception as exc:
+            ok, self._last_message = False, str(exc) or type(exc).__name__
+        if ok:
+            self.finished_result.emit(True, "Download complete.")
+        elif self._cancel.is_set():
+            self.finished_result.emit(False, "Download cancelled.")
+        else:
+            self.finished_result.emit(False, self._last_message or "Download failed.")
+
+
+class _HfInspectThread(QThread):
+    files_ready = Signal(list)
+    file_ready = Signal(dict)
+    failed = Signal(str)
+
+    def __init__(self, mode: str, repo: str, filename: str = "", revision: str = "main") -> None:
+        super().__init__()
+        self.mode = mode
+        self.repo = repo
+        self.filename = filename
+        self.revision = revision or "main"
+
+    def run(self) -> None:
+        try:
+            if self.mode == "list":
+                self.files_ready.emit(hs.list_hf_gguf_files(self.repo, revision=self.revision))
+            else:
+                self.file_ready.emit(hs.inspect_hf_model_file(self.repo, self.filename, revision=self.revision))
+        except Exception as exc:
+            self.failed.emit(str(exc) or type(exc).__name__)
+
+
+def _clean_sha(raw: object) -> str:
+    return str(raw or "").strip().lower().removeprefix("sha256:")
+
+
+def _fit_result(model: dict, profile: Optional[dict], compute: str) -> Optional[dict]:
+    if not profile or not model.get("size_gib"):
+        return None
+    try:
+        return hw.evaluate_model(model, profile, compute_override=compute)
+    except Exception:
+        return None
+
+
+def _fit_text(result: Optional[dict]) -> str:
+    if result is None:
+        return "Unknown"
+    if not result["fits"]:
+        return "Too Big"
+    return f"Fits ({result['mode']})"
+
+
+def _plain_label(object_name: str = "") -> QLabel:
+    label = QLabel("")
+    label.setTextFormat(Qt.PlainText)
+    label.setWordWrap(True)
+    if object_name:
+        label.setObjectName(object_name)
+    return label
+
+
+class _ModelDialog(QDialog):
+    """Shared metadata lookup, confirmation, download and close handling."""
+
+    def __init__(self, parent: QWidget) -> None:
+        super().__init__(parent)
+        self.changed = False
+        cfg = hc.load_env_vars()
+        self.models_dir = hc.get_models_dir(cfg)
+        self.compute = hc.get_compute_mode(cfg)
+        self.profile = hw.load_hardware_profile()
+        hs.reload_local_models()
+        self._dl_thread: Optional[_ModelDownloadThread] = None
+        self._inspect_thread: Optional[_HfInspectThread] = None
+        self._dl_model: dict = {}
+        self._on_file = None
+        self._on_files = None
+        self._closed = False
+        self._close_pending = False
+
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(0)
+        self.status_label = _plain_label("muted")
+        self.btn_cancel = QPushButton("Cancel Download")
+        self.btn_cancel.setEnabled(False)
+        self.btn_cancel.clicked.connect(self._cancel_download)
+        self.btn_close = QPushButton("Close")
+        self.btn_close.clicked.connect(self.reject)
+
+    def _busy(self) -> bool:
+        return self._dl_thread is not None or self._inspect_thread is not None
+
+    def _sync_controls(self) -> None:
+        raise NotImplementedError
+
+    def _inspect(self, mode: str, repo: str, filename: str, revision: str, callback) -> None:
+        if self._busy():
+            return
+        if mode == "list":
+            self._on_files = callback
+        else:
+            self._on_file = callback
+        thread = _HfInspectThread(mode, repo, filename, revision)
+        thread.files_ready.connect(self._files_ready)
+        thread.file_ready.connect(self._file_ready)
+        thread.failed.connect(self._inspect_failed)
+        self._inspect_thread = thread
+        self.status_label.setText(f"Contacting Hugging Face about {repo}...")
+        self.progress_bar.setRange(0, 0)
+        self._sync_controls()
+        _start_thread(thread)
+
+    def _inspect_done(self) -> bool:
+        self._inspect_thread = None
+        if self._closed:
+            return False
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(0)
+        self.status_label.setText("")
+        self._sync_controls()
+        return True
+
+    def _files_ready(self, files: list) -> None:
+        if self._inspect_done():
+            self._on_files(files)
+
+    def _file_ready(self, info: dict) -> None:
+        if self._inspect_done():
+            self._on_file(info)
+
+    def _inspect_failed(self, message: str) -> None:
+        if self._inspect_done():
+            self.status_label.setText("Hugging Face lookup failed.")
+            QMessageBox.warning(self, "Metadata Lookup Failed", message)
+
+    def _sha_conflict(self, pinned: str, published: str) -> bool:
+        pinned, published = _clean_sha(pinned), _clean_sha(published)
+        if pinned and published and pinned != published:
+            QMessageBox.critical(
+                self,
+                "SHA256 Mismatch",
+                f"The pinned SHA256 does not match the one Hugging Face publishes.\n\n"
+                f"Pinned:    {pinned}\nPublished: {published}",
+            )
+            return True
+        return False
+
+    def _confirm_download(self, model: dict, info: dict) -> bool:
+        target = hs.model_file_path(model, self.models_dir)
+        if target is None:
+            QMessageBox.warning(self, "Unsafe Path", "The target path is not a safe .gguf path inside the models directory.")
+            return False
+        if self._sha_conflict(model.get("sha256", ""), info.get("sha256", "")):
+            return False
+        pinned = _clean_sha(model.get("sha256"))
+        published = _clean_sha(info.get("sha256"))
+        result = _fit_result({**model, "size_gib": info["size_gib"]}, self.profile, self.compute)
+        lines = [
+            f"Repository: {info['repo']}",
+            f"File: {info['filename']}",
+            f"Revision: {info['revision']}",
+            f"Size: {info['size_gib']:.2f} GiB",
+            f"Target: {target}",
+        ]
+        if published:
+            lines.append(f"SHA256: published ({published[:12]}…)")
+        elif pinned:
+            lines.append(f"SHA256: pinned ({pinned[:12]}…); none published by Hugging Face")
+        else:
+            lines.append("\nWARNING: No SHA256 is published or pinned. The file contents cannot be verified.")
+        if result is None:
+            lines.append("Hardware fit: unknown (run Hardware Bench to estimate)")
+        elif not result["fits"]:
+            lines.append("\n⚠ TOO BIG: this model will not fit the detected RAM/VRAM and may fail to load.")
+        else:
+            lines.append(f"Hardware fit: {_fit_text(result)}")
+        if target.exists():
+            lines.append("\nNote: a file already exists at the target path.")
+        risky = not (published or pinned) or (result is not None and not result["fits"])
+        box = QMessageBox(self)
+        box.setWindowTitle("Confirm Download")
+        box.setIcon(QMessageBox.Warning if risky else QMessageBox.Question)
+        box.setTextFormat(Qt.PlainText)
+        box.setText("\n".join(lines))
+        box.setStandardButtons(QMessageBox.Yes | QMessageBox.No)
+        box.setDefaultButton(QMessageBox.No)
+        return box.exec() == QMessageBox.Yes
+
+    def _start_download(self, model: dict) -> None:
+        thread = _ModelDownloadThread(model, self.models_dir)
+        thread.progress.connect(self._download_progress)
+        thread.status.connect(self.status_label.setText)
+        thread.finished_result.connect(self._download_finished)
+        self._dl_thread = thread
+        self._dl_model = dict(model)
+        self.progress_bar.setValue(0)
+        self.status_label.setText("Starting download...")
+        self._sync_controls()
+        _start_thread(thread)
+
+    def _download_progress(self, percent: int, detail: str) -> None:
+        self.progress_bar.setValue(percent)
+        self.status_label.setText(detail)
+
+    def _cancel_download(self) -> None:
+        if self._dl_thread is not None:
+            self._dl_thread.cancel()
+            self.btn_cancel.setEnabled(False)
+            self.status_label.setText("Cancelling...")
+
+    def _download_finished(self, ok: bool, message: str) -> None:
+        cancelled = self._dl_thread is not None and self._dl_thread._cancel.is_set()
+        self._dl_thread = None
+        if ok:
+            self.changed = True
+            self.progress_bar.setValue(100)
+        self.status_label.setText(message)
+        self._sync_controls()
+        if self._close_pending:
+            self.reject()
+            return
+        if ok:
+            self._download_succeeded(self._dl_model)
+        elif not cancelled:
+            QMessageBox.warning(self, "Download Failed", message)
+
+    def _download_succeeded(self, model: dict) -> None:
+        QMessageBox.information(self, "Download Complete", f"{model['label']} is ready.")
+
+    def _set_default(self, model: dict) -> bool:
+        try:
+            hc.update_env_vars({"LOCAL_MODEL_ID": model["id"]})
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, "Save Failed", str(exc))
+            return False
+        self.changed = True
+        self.status_label.setText(f"Default local model set to {model['id']}.")
+        return True
+
+    def reject(self) -> None:
+        # Also covers Escape and the window close button (QDialog.closeEvent calls reject).
+        if self._dl_thread is not None:
+            if not self._close_pending and QMessageBox.question(
+                self, "Download In Progress", "Cancel the active download and close?"
+            ) != QMessageBox.Yes:
+                return
+            # The download may have finished while the question was open.
+            if self._dl_thread is not None:
+                self._close_pending = True
+                self._cancel_download()
+                return
+        super().reject()
+
+    def done(self, result: int) -> None:
+        self._closed = True
+        super().done(result)
+
+
+class ModelCatalogDialog(_ModelDialog):
+    def __init__(self, parent: QWidget) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Browse & Download Models")
+        self.setMinimumSize(860, 560)
+        self._models: list[dict] = []
+        self._installed: list[bool] = []
+        layout = QVBoxLayout(self)
+
+        banner = _plain_label("banner")
+        banner.setStyleSheet("font-family: monospace;")
+        text = (
+            f"Hardware: {hs.hardware_summary(self.profile)}"
+            if self.profile
+            else "Hardware: not benchmarked yet (run Hardware Bench to see fit estimates)"
+        )
+        try:
+            live = hw.probe_live_memory(self.profile)
+            text += f"\nFree now: RAM {live['ram_avail_gib']:.1f} / {live['ram_total_gib']:.1f} GiB"
+            if live["vram_total_gib"]:
+                text += f"  ·  VRAM {live['vram_free_gib']:.1f} / {live['vram_total_gib']:.1f} GiB"
+        except Exception:
+            text += "\nFree memory: unavailable"
+        banner.setText(text)
+        layout.addWidget(banner)
+        if self.profile:
+            note = _plain_label("mutedSmall")
+            note.setText(
+                "\"Too Big\" means the model file plus its context memory is estimated to exceed the usable "
+                "RAM/VRAM in your hardware profile for the current Compute Mode."
+            )
+            layout.addWidget(note)
+
+        filters = QHBoxLayout()
+        self.tier_filter = QComboBox()
+        for label, key in (("All Tiers", ""), ("Starter Picks", "starter"),
+                           ("Installed Only", "installed"), ("Custom Models", "custom")):
+            self.tier_filter.addItem(label, key)
+        for key, label in hs.TIER_LABELS.items():
+            self.tier_filter.addItem(label, key)
+        self.search = QLineEdit()
+        self.search.setPlaceholderText("Search ID, label, role, or Hugging Face repo/file...")
+        filters.addWidget(self.tier_filter)
+        filters.addWidget(self.search, 1)
+        layout.addLayout(filters)
+
+        self.table = QTableWidget(0, 6)
+        self.table.setHorizontalHeaderLabels(["Model", "Tier", "Size", "Fit", "Tools", "Status"])
+        self.table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.table.setSelectionBehavior(QTableWidget.SelectRows)
+        self.table.setSelectionMode(QTableWidget.SingleSelection)
+        self.table.setAlternatingRowColors(True)
+        self.table.verticalHeader().setVisible(False)
+        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
+        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
+        layout.addWidget(self.table, 1)
+
+        self.detail = _plain_label("banner")
+        self.detail.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        layout.addWidget(self.detail)
+        layout.addWidget(self.progress_bar)
+        layout.addWidget(self.status_label)
+
+        buttons = QHBoxLayout()
+        self.btn_download = QPushButton("Download Selected")
+        self.btn_download.setObjectName("primary")
+        self.btn_download.clicked.connect(self._download_selected)
+        self.btn_default = QPushButton("Set as Default")
+        self.btn_default.clicked.connect(self._default_selected)
+        self.btn_delete = QPushButton("Delete Custom Entry")
+        self.btn_delete.setObjectName("danger")
+        self.btn_delete.clicked.connect(self._delete_selected)
+        for btn in (self.btn_download, self.btn_cancel, self.btn_default, self.btn_delete):
+            buttons.addWidget(btn)
+        buttons.addStretch(1)
+        buttons.addWidget(self.btn_close)
+        layout.addLayout(buttons)
+        for btn in self.findChildren(QPushButton):
+            btn.setAutoDefault(False)
+
+        self.tier_filter.currentIndexChanged.connect(self._apply_filter)
+        self.search.textChanged.connect(self._apply_filter)
+        self.table.itemSelectionChanged.connect(self._show_selected)
+        self._refresh()
+
+    def _selected(self) -> Optional[dict]:
+        rows = self.table.selectionModel().selectedRows()
+        return self._models[rows[0].row()] if rows else None
+
+    def _refresh(self) -> None:
+        current = self._selected()
+        self._models = list(hs.LOCAL_MODELS)
+        self._installed = [hs.is_model_installed(m, self.models_dir) for m in self._models]
+        self.table.blockSignals(True)
+        self.table.clearSelection()
+        self.table.setRowCount(len(self._models))
+        for row, (m, installed) in enumerate(zip(self._models, self._installed)):
+            tools = hs.model_supports_tools(m, self.models_dir if installed else None)
+            if installed:
+                state = "Installed (Custom)" if m.get("custom") else "Installed"
+            else:
+                state = "Custom" if m.get("custom") else "Available"
+            values = (
+                m["label"],
+                hs.TIER_LABELS.get(m.get("tier", ""), m.get("tier", "")),
+                f"{m['size_gib']:.2f} GiB" if m.get("size_gib") else "unknown",
+                _fit_text(_fit_result(m, self.profile, self.compute)),
+                "Yes" if tools else ("Unknown" if m.get("tools") is None else "No"),
+                state,
+            )
+            for col, value in enumerate(values):
+                self.table.setItem(row, col, QTableWidgetItem(value))
+            if current and m["id"] == current["id"]:
+                self.table.selectRow(row)
+        self.table.blockSignals(False)
+        self._apply_filter()
+
+    def _apply_filter(self) -> None:
+        key = self.tier_filter.currentData()
+        needle = self.search.text().strip().lower()
+        first = -1
+        for row, (m, installed) in enumerate(zip(self._models, self._installed)):
+            if key == "starter":
+                show = bool(m.get("starter"))
+            elif key == "installed":
+                show = installed
+            elif key == "custom":
+                show = bool(m.get("custom"))
+            else:
+                show = not key or m.get("tier") == key
+            haystack = " ".join(str(m.get(k) or "") for k in ("id", "label", "role", "hf_repo", "hf_file"))
+            show = show and needle in haystack.lower()
+            self.table.setRowHidden(row, not show)
+            if show and first < 0:
+                first = row
+        selected = self.table.selectionModel().selectedRows()
+        if not selected or self.table.isRowHidden(selected[0].row()):
+            self.table.clearSelection()
+            if first >= 0:
+                self.table.selectRow(first)
+        self._show_selected()
+
+    def _show_selected(self) -> None:
+        m = self._selected()
+        if m is None:
+            self.detail.setText("No model selected.")
+        else:
+            source = f"{m['hf_repo']} / {m.get('hf_file', '')}" if m.get("hf_repo") else "No Hugging Face source"
+            result = _fit_result(m, self.profile, self.compute)
+            fit = _fit_text(result)
+            if result and result["fits"]:
+                fit += f", {result['speed_display']}"
+            target = hs.model_file_path(m, self.models_dir)
+            self.detail.setText(
+                f"ID: {m['id']}\nLabel: {m['label']}\nSource: {source}\n"
+                f"Role: {m.get('role') or m.get('starter_blurb', '')}\n"
+                f"Hardware fit: {fit}\nTarget: {target or 'unsafe or invalid path'}"
+            )
+        self._sync_controls()
+
+    def _sync_controls(self) -> None:
+        m = self._selected()
+        idle = not self._busy()
+        installed = m is not None and self._installed[self.table.selectionModel().selectedRows()[0].row()]
+        custom = bool(m and m.get("custom"))
+        self.btn_download.setEnabled(idle and m is not None)
+        self.btn_default.setEnabled(idle and installed)
+        self.btn_delete.setVisible(custom)
+        self.btn_delete.setEnabled(idle and custom)
+        self.btn_cancel.setEnabled(self._dl_thread is not None)
+        for widget in (self.table, self.search, self.tier_filter):
+            widget.setEnabled(idle)
+
+    def _download_selected(self) -> None:
+        m = self._selected()
+        if m is None:
+            return
+        if hs.is_model_installed(m, self.models_dir):
+            QMessageBox.information(self, "Already Installed", f"{m['label']} is already installed.")
+            return
+        if not hs.is_model_downloadable(m) or not m.get("hf_file"):
+            QMessageBox.warning(self, "Not Downloadable", f"{m['label']} has no Hugging Face source to download from.")
+            return
+        model = dict(m)
+
+        def confirm(info: dict) -> None:
+            if self._confirm_download(model, info):
+                self._start_download(model)
+
+        self._inspect("inspect", model["hf_repo"], model["hf_file"], model.get("hf_revision") or "main", confirm)
+
+    def _download_succeeded(self, model: dict) -> None:
+        self._refresh()
+        if QMessageBox.question(
+            self, "Download Complete", f"{model['label']} is ready. Set it as the default Local Model?"
+        ) == QMessageBox.Yes:
+            self._set_default(model)
+
+    def _download_finished(self, ok: bool, message: str) -> None:
+        super()._download_finished(ok, message)
+        if not ok and not self._closed:
+            self._refresh()
+
+    def _default_selected(self) -> None:
+        m = self._selected()
+        if m is not None:
+            self._set_default(m)
+
+    def _delete_selected(self) -> None:
+        m = self._selected()
+        if m is None or not m.get("custom"):
+            return
+        if QMessageBox.question(
+            self,
+            "Delete Custom Entry",
+            f"Delete the custom model entry '{m['id']}'?\nDownloaded model files are not removed.",
+        ) != QMessageBox.Yes:
+            return
+        try:
+            deleted = hs.delete_custom_model(m["id"])
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, "Delete Failed", str(exc))
+            return
+        hs.reload_local_models()
+        if deleted:
+            self.changed = True
+            self.status_label.setText(f"Deleted custom entry {m['id']}.")
+        else:
+            QMessageBox.warning(self, "Delete Failed", f"No custom entry '{m['id']}' was found.")
+        self._refresh()
+
+
+class CustomModelDialog(_ModelDialog):
+    def __init__(self, parent: QWidget) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Download Custom Model")
+        self.setMinimumSize(760, 540)
+        self._info: Optional[dict] = None
+        self._files: dict[str, dict] = {}
+        self._applied_source = ""
+        self._id_edited = False
+        self._label_edited = False
+        self._tier_edited = False
+        self._sha_edited = False
+
+        layout = QVBoxLayout(self)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        content = QWidget()
+        form_layout = QVBoxLayout(content)
+
+        source_box = QGroupBox("Hugging Face Source")
+        source_form = QFormLayout(source_box)
+        self.source = QLineEdit()
+        self.source.setPlaceholderText("owner/repo or https://huggingface.co/.../model.gguf")
+        self.revision = QLineEdit("main")
+        self.btn_fetch = QPushButton("Fetch GGUF Files")
+        self.btn_fetch.clicked.connect(self._fetch)
+        self.file_combo = QComboBox()
+        self.file_combo.setEditable(True)
+        self.file_combo.setInsertPolicy(QComboBox.NoInsert)
+        self.file_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.info_label = _plain_label("muted")
+        source_form.addRow("Source:", self.source)
+        source_form.addRow("Revision:", self.revision)
+        source_form.addRow("", self.btn_fetch)
+        source_form.addRow("GGUF File:", self.file_combo)
+        source_form.addRow("", self.info_label)
+        form_layout.addWidget(source_box)
+
+        detail_box = QGroupBox("Custom Model Details")
+        detail_form = QFormLayout(detail_box)
+        self.model_id = QLineEdit()
+        self.label_edit = QLineEdit()
+        self.tier = QComboBox()
+        for key, label in hs.TIER_LABELS.items():
+            self.tier.addItem(label, key)
+        self.role = QLineEdit("Custom user model")
+        self.sha = QLineEdit()
+        self.sha.setPlaceholderText("Optional 64-hex SHA256 (auto-filled when available)")
+        detail_form.addRow("Model ID:", self.model_id)
+        detail_form.addRow("Display Label:", self.label_edit)
+        detail_form.addRow("Tier:", self.tier)
+        detail_form.addRow("Role:", self.role)
+        detail_form.addRow("Pinned SHA256:", self.sha)
+        form_layout.addWidget(detail_box)
+        form_layout.addStretch(1)
+        scroll.setWidget(content)
+        self._form = content
+        layout.addWidget(scroll, 1)
+
+        layout.addWidget(self.progress_bar)
+        layout.addWidget(self.status_label)
+        buttons = QHBoxLayout()
+        self.btn_download = QPushButton("Save && Download")
+        self.btn_download.setObjectName("primary")
+        self.btn_download.clicked.connect(self._save_and_download)
+        self.btn_save = QPushButton("Save Entry Only")
+        self.btn_save.clicked.connect(self._save_only)
+        for btn in (self.btn_download, self.btn_save, self.btn_cancel):
+            buttons.addWidget(btn)
+        buttons.addStretch(1)
+        buttons.addWidget(self.btn_close)
+        layout.addLayout(buttons)
+        for btn in self.findChildren(QPushButton):
+            btn.setAutoDefault(False)
+
+        self.source.textEdited.connect(self._source_edited)
+        self.revision.textEdited.connect(self._source_edited)
+        self.file_combo.currentTextChanged.connect(self._file_changed)
+        self.model_id.textEdited.connect(lambda _t: setattr(self, "_id_edited", True))
+        self.label_edit.textEdited.connect(self._label_typed)
+        self.tier.activated.connect(lambda _i: setattr(self, "_tier_edited", True))
+        self.sha.textEdited.connect(lambda t: setattr(self, "_sha_edited", bool(t.strip())))
+
+    def _sync_controls(self) -> None:
+        idle = not self._busy()
+        self._form.setEnabled(idle)
+        self.btn_download.setEnabled(idle)
+        self.btn_save.setEnabled(idle)
+        self.btn_cancel.setEnabled(self._dl_thread is not None)
+
+    def _filename(self) -> str:
+        index = self.file_combo.currentIndex()
+        text = self.file_combo.currentText()
+        if index >= 0 and text == self.file_combo.itemText(index):
+            return str(self.file_combo.itemData(index) or "")
+        return text.strip()
+
+    def _source_edited(self, _text: str) -> None:
+        # A fetched file list belongs to the previous repo/revision.
+        if self._files:
+            keep = self._filename() if self.sender() is self.revision else ""
+            self._files = {}
+            self.file_combo.clear()
+            self.file_combo.setEditText(keep)
+
+    def _label_typed(self, text: str) -> None:
+        self._label_edited = True
+        if not self._id_edited:
+            self.model_id.setText(_slugify(text))
+
+    def _file_changed(self, _text: str) -> None:
+        filename = self._filename()
+        stem = re.sub(r"\.gguf$", "", filename.rpartition("/")[2], flags=re.I)
+        if not self._label_edited:
+            self.label_edit.setText(stem)
+            if not self._id_edited:
+                self.model_id.setText(_slugify(stem))
+        if not self._sha_edited:
+            self.sha.clear()
+        self._show_file_info(self._files.get(filename))
+
+    def _show_file_info(self, info: Optional[dict]) -> None:
+        if not info:
+            self.info_label.setText("")
+            return
+        size = info["size_gib"]
+        published = _clean_sha(info.get("sha256"))
+        if not self._tier_edited:
+            key = next((k for limit, k in ((2.0, "1-Tiny"), (3.2, "2-Small"), (6.0, "3-Medium"), (11.0, "4-Mid"))
+                        if size <= limit), "5-Large")
+            self.tier.setCurrentIndex(max(0, self.tier.findData(key)))
+        if not self._sha_edited:
+            self.sha.setText(published)
+        fit = _fit_text(_fit_result({"id": self.model_id.text(), "size_gib": size}, self.profile, self.compute))
+        self.info_label.setText(
+            f"Size: {size:.2f} GiB  ·  SHA256: {'published' if published else 'NOT published'}  ·  Hardware fit: {fit}"
+        )
+
+    def _read_source(self) -> Optional[tuple[str, str, str]]:
+        text = self.source.text().strip()
+        try:
+            parsed = hs.parse_hf_source_input(text)
+        except ValueError as exc:
+            QMessageBox.warning(self, "Invalid Source", str(exc))
+            return None
+        # Apply values embedded in a URL once, so later manual edits win.
+        if text != self._applied_source:
+            self._applied_source = text
+            if parsed.get("filename"):
+                self.file_combo.setEditText(parsed["filename"])
+                self.revision.setText(parsed.get("revision") or "main")
+            elif parsed.get("revision") not in (None, "", "main"):
+                self.revision.setText(parsed["revision"])
+        return parsed["repo"], self._filename(), self.revision.text().strip() or "main"
+
+    def _fetch(self) -> None:
+        text = self.source.text().strip()
+        source = self._read_source()
+        if source is None:
+            return
+        repo, _, revision = source
+        filename = hs.parse_hf_source_input(text).get("filename")
+        if filename:
+            self._inspect("inspect", repo, source[1], revision, self._inspected)
+        else:
+            self._inspect("list", repo, "", revision, self._listed)
+
+    def _listed(self, files: list) -> None:
+        if not files:
+            QMessageBox.information(self, "No GGUF Files", "No downloadable GGUF files were found in that repository.")
+            return
+        self._files = {f["filename"]: f for f in files}
+        self.file_combo.blockSignals(True)
+        self.file_combo.clear()
+        for f in files:
+            sha = "SHA256 ✓" if f.get("sha256") else "no SHA256"
+            self.file_combo.addItem(f"{f['filename']}  ({f['size_gib']:.2f} GiB)  {sha}", f["filename"])
+        self.file_combo.blockSignals(False)
+        self._file_changed("")
+        self.status_label.setText(f"Found {len(files)} GGUF file(s).")
+
+    def _inspected(self, info: dict) -> None:
+        self._info = info
+        self._files[info["filename"]] = info
+        self._show_file_info(info)
+
+    def _cached_info(self, repo: str, filename: str, revision: str) -> Optional[dict]:
+        info = self._info
+        if info and (info["repo"], info["filename"], info["revision"]) == (repo, filename, revision):
+            return info
+        return None
+
+    def _build_entry(self) -> Optional[dict]:
+        source = self._read_source()
+        if source is None:
+            return None
+        repo, filename, revision = source
+        model_id = self.model_id.text().strip()
+        label = self.label_edit.text().strip()
+        sha = _clean_sha(self.sha.text())
+        name = filename.rpartition("/")[2]
+        problem = ""
+        if not filename.lower().endswith(".gguf") or ".." in filename.split("/"):
+            problem = "Choose or type a .gguf filename from the repository."
+        elif not model_id or not label:
+            problem = "Model ID and Display Label are required."
+        elif sha and not re.fullmatch(r"[0-9a-f]{64}", sha):
+            problem = "Pinned SHA256 must be exactly 64 hexadecimal characters (or empty)."
+        hs.reload_local_models()
+        existing = hs.get_model_by_id(model_id)
+        if not problem and existing and not existing.get("custom"):
+            problem = f"'{model_id}' is a built-in model ID. Choose a different Model ID."
+        if problem:
+            QMessageBox.warning(self, "Check Model Details", problem)
+            return None
+
+        # Keep different sources that share a filename from resolving to one local file.
+        rel_path = name
+        for other in hs.LOCAL_MODELS:
+            if (other["id"] != model_id and str(other.get("rel_path", "")).lower() == name.lower()
+                    and (other.get("hf_repo"), other.get("hf_file")) != (repo, filename)):
+                rel_path = f"{model_id}/{name}"
+                break
+        entry = {
+            "id": model_id,
+            "label": label,
+            "kind": "gguf",
+            "rel_path": rel_path,
+            "tier": self.tier.currentData(),
+            "role": self.role.text().strip() or "Custom user model",
+            "hf_repo": repo,
+            "hf_file": filename,
+            "hf_revision": revision,
+        }
+        if sha:
+            entry["sha256"] = sha
+        info = self._cached_info(repo, filename, revision) or self._files.get(filename)
+        if info:
+            entry["size_gib"] = round(info["size_gib"], 2)
+        if hs.model_file_path(entry, self.models_dir) is None:
+            QMessageBox.warning(self, "Unsafe Path", f"'{rel_path}' is not a safe path inside the models directory.")
+            return None
+        return entry
+
+    def _confirm_replace(self, model_id: str) -> Optional[bool]:
+        """False: new entry. True: replace approved. None: user declined."""
+        if not hs.get_model_by_id(model_id):
+            return False
+        answer = QMessageBox.question(self, "Replace Custom Model", f"Replace the existing custom model '{model_id}'?")
+        return True if answer == QMessageBox.Yes else None
+
+    def _save_entry(self, entry: dict, replace: bool) -> Optional[dict]:
+        try:
+            saved = hs.save_custom_model(entry, replace=replace)
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, "Save Failed", str(exc))
+            return None
+        hs.reload_local_models()
+        self.changed = True
+        return saved
+
+    def _save_only(self) -> None:
+        entry = self._build_entry()
+        if entry is None:
+            return
+        replace = self._confirm_replace(entry["id"])
+        if replace is None or self._save_entry(entry, replace) is None:
+            return
+        self.status_label.setText(f"Saved custom model '{entry['id']}'.")
+        QMessageBox.information(self, "Entry Saved", f"Saved custom model '{entry['id']}'.")
+
+    def _save_and_download(self) -> None:
+        entry = self._build_entry()
+        if entry is None:
+            return
+        key = (entry["hf_repo"], entry["hf_file"], entry["hf_revision"])
+        info = self._cached_info(*key)
+        if info is None:
+            self._inspect("inspect", *key, self._inspected_then_download)
+            return
+        entry["size_gib"] = round(info["size_gib"], 2)
+        if self._sha_conflict(entry.get("sha256", ""), info.get("sha256", "")):
+            return
+        replace = self._confirm_replace(entry["id"])
+        if replace is None or not self._confirm_download(entry, info):
+            return
+        saved = self._save_entry(entry, replace)
+        if saved is not None:
+            self._start_download(saved)
+
+    def _inspected_then_download(self, info: dict) -> None:
+        self._inspected(info)
+        filename, revision = self._filename(), self.revision.text().strip() or "main"
+        if self._cached_info(info["repo"], filename, revision) is None:
+            QMessageBox.warning(
+                self, "Metadata Mismatch",
+                f"Hugging Face returned different details than requested for {filename} @ {revision}.",
+            )
+            return
+        self._save_and_download()
 
 
 # ---------------------------------------------------------------------------
@@ -2089,9 +2953,7 @@ class HarnessMainWindow(QMainWindow):
         try:
             hc.delete_custom_stack(stack_id)
             if was_default:
-                cfg = hc.load_env_vars()
-                cfg["AGENT_STACK"] = "team"
-                hc.save_env_vars(cfg)
+                hc.update_env_vars({"AGENT_STACK": "team"})
         except (OSError, ValueError) as exc:
             QMessageBox.warning(self, "Delete Failed", str(exc))
             return
@@ -2188,9 +3050,11 @@ class HarnessMainWindow(QMainWindow):
         self._populate_stack_combos(dlg.saved_id or launch_id, pending_default)
 
     def _save_execution_mode(self) -> None:
-        self.cfg = hc.load_env_vars()
-        self.cfg["EXECUTION_MODE"] = self.launch_execution.currentData()
-        hc.save_env_vars(self.cfg)
+        try:
+            self.cfg = hc.update_env_vars({"EXECUTION_MODE": self.launch_execution.currentData()})
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, "Save Failed", str(exc))
+            return
         self._on_launch_stack_changed()
 
     def _build_launch_args(self) -> list[str]:
@@ -2921,13 +3785,16 @@ class HarnessMainWindow(QMainWindow):
         btn_doctor.clicked.connect(lambda: self._run_cli_console(["doctor"]))
         btn_bench = QPushButton("Run Hardware Bench")
         btn_bench.clicked.connect(lambda: self._run_cli_console(["bench"]))
-        btn_catalog = QPushButton("Browse / Download Models (Terminal)")
-        btn_catalog.clicked.connect(lambda: self._spawn_tool_terminal(["models"]))
+        btn_catalog = QPushButton("Browse / Download Models")
+        btn_catalog.clicked.connect(lambda: self._open_model_dialog(ModelCatalogDialog))
+        btn_custom = QPushButton("Download Custom Model")
+        btn_custom.clicked.connect(lambda: self._open_model_dialog(CustomModelDialog))
         btn_clear = QPushButton("Clear Output")
         btn_clear.clicked.connect(lambda: self.console.clear())
         btn_row.addWidget(btn_doctor)
         btn_row.addWidget(btn_bench)
         btn_row.addWidget(btn_catalog)
+        btn_row.addWidget(btn_custom)
         btn_row.addStretch(1)
         btn_row.addWidget(btn_clear)
         layout.addLayout(btn_row)
@@ -2939,6 +3806,13 @@ class HarnessMainWindow(QMainWindow):
         self.console.setPlaceholderText("Diagnostic output appears here...")
         layout.addWidget(self.console, 2)
         return root
+
+    def _open_model_dialog(self, dialog_class: type[_ModelDialog]) -> None:
+        dlg = dialog_class(self)
+        dlg.exec()
+        if dlg.changed:
+            self.reload_all()
+        dlg.deleteLater()
 
     # ----- Tab 4: Local API -----
 
@@ -3783,26 +4657,34 @@ class HarnessMainWindow(QMainWindow):
             app.setStyleSheet(get_theme_qss(self.set_theme.currentData() or "harness"))
 
     def _save_settings(self) -> None:
-        cfg = hc.load_env_vars()
-        cfg["INTERFACE"] = self.set_interface.currentData() or "cli"
-        cfg["GUI_THEME"] = self.set_theme.currentData() or "harness"
-        cfg["AGENT_STACK"] = self.set_stack.currentData() or "team"
-        selected_model = self.set_local_model.currentData()
-        if selected_model is not None and (
-            selected_model != ""
-            or (self._settings_snapshot is not None and self._settings_snapshot.get("local_model") != "")
-        ):
-            cfg["LOCAL_MODEL_ID"] = str(selected_model)
-        cfg["COMPUTE_MODE"] = self.set_compute.currentData() or "auto"
-        cfg["PROJECTS_DIR"] = self.set_projects_dir.text().strip()
-        cfg["MODELS_DIR"] = self.set_models_dir.text().strip()
-        cfg["AUTO_UPDATE_CHECK"] = "true" if self.set_auto_update.isChecked() else "false"
-        cfg["SHOW_SPLASH"] = "true" if self.set_show_splash.isChecked() else "false"
-        hc.save_env_vars(cfg)
+        # Write only fields edited here, so changes made elsewhere since the last reload survive.
+        state = self._current_settings_state()
+        before = self._settings_snapshot or {}
+        env_keys = {
+            "interface": "INTERFACE",
+            "theme": "GUI_THEME",
+            "stack": "AGENT_STACK",
+            "local_model": "LOCAL_MODEL_ID",
+            "compute": "COMPUTE_MODE",
+            "projects_dir": "PROJECTS_DIR",
+            "models_dir": "MODELS_DIR",
+            "auto_update": "AUTO_UPDATE_CHECK",
+            "show_splash": "SHOW_SPLASH",
+        }
+        updates = {}
+        for field, key in env_keys.items():
+            value = state[field]
+            if field not in before or before[field] != value:
+                updates[key] = ("true" if value else "false") if isinstance(value, bool) else str(value)
+        try:
+            cfg = hc.update_env_vars(updates) if updates else hc.load_env_vars()
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, "Save Failed", str(exc))
+            return
         self.cfg = cfg
         app = QApplication.instance()
         if app is not None:
-            app.setStyleSheet(get_theme_qss(cfg["GUI_THEME"]))
+            app.setStyleSheet(get_theme_qss(cfg.get("GUI_THEME", "harness")))
         self.reload_all()
         if not self.set_auto_update.isChecked():
             self._apply_update_status({"status": "disabled"})
@@ -3871,9 +4753,11 @@ class HarnessMainWindow(QMainWindow):
     def _switch_to_cli(self) -> None:
         if not self._confirm_discard_all_unsaved():
             return
-        cfg = hc.load_env_vars()
-        cfg["INTERFACE"] = "cli"
-        hc.save_env_vars(cfg)
+        try:
+            self.cfg = hc.update_env_vars({"INTERFACE": "cli"})
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, "Save Failed", str(exc))
+            return
         self.switch_to_cli_requested = True
         self.close()
 
@@ -4067,6 +4951,7 @@ def main() -> int:
     win = HarnessMainWindow()
     win.show()
     rc = app.exec()
+    _stop_live_threads()
     return 42 if win.switch_to_cli_requested else rc
 
 

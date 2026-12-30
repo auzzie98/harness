@@ -315,6 +315,17 @@ def save_env_vars(cfg: dict[str, str]) -> None:
             raise
 
 
+def update_env_vars(updates: dict[str, str], *, remove: tuple[str, ...] = ()) -> dict[str, str]:
+    """Merge only the caller's changes into the latest settings under the env lock."""
+    with _file_lock(ENV_FILE):
+        merged = load_env_vars()
+        merged.update(updates)
+        for key in remove:
+            merged.pop(key, None)
+        save_env_vars(merged)
+        return merged
+
+
 def get_models_dir(cfg: dict[str, str]) -> Path:
     raw = cfg.get("MODELS_DIR", "").strip()
     return Path(os.path.expanduser(raw)) if raw else hs.default_models_dir()
@@ -353,8 +364,7 @@ def _change_interface() -> None:
     if choice not in ("1", "2"):
         hs.notice("WARNING: Invalid selection. No change made.")
         return
-    cfg["INTERFACE"] = "cli" if choice == "1" else "frontend"
-    save_env_vars(cfg)
+    cfg = update_env_vars({"INTERFACE": "cli" if choice == "1" else "frontend"})
     hs.notice(f"Interface updated to: {cfg['INTERFACE']}")
     if cfg["INTERFACE"] == "frontend":
         ans = _read_prompt("Launch standalone desktop app now? [Y/n]: ").strip().lower()
@@ -1096,26 +1106,16 @@ def _is_valid_api_profile(item: object) -> bool:
 
 def _sync_env_with_active_profile(store: dict) -> None:
     """Keep legacy cloud-coder.env in sync with the active saved API profile."""
-    with _file_lock(ENV_FILE):
-        _write_env_for_active_profile(store)
-
-
-def _write_env_for_active_profile(store: dict) -> None:
-    cfg = load_env_vars()
     profiles = store.get("profiles") or []
     active_id = str(store.get("active_id") or "")
     active = next((p for p in profiles if p["id"] == active_id), None)
     if active is None and profiles:
         active = profiles[0]
-    if active is not None:
-        cfg["CLOUD_CODER_API_KEY"] = active["api_key"]
-        cfg["CLOUD_CODER_BASE_URL"] = active["base_url"]
-        cfg["CLOUD_CODER_MODEL"] = active["model"]
-    else:
-        cfg["CLOUD_CODER_API_KEY"] = ""
-        cfg["CLOUD_CODER_BASE_URL"] = ""
-        cfg["CLOUD_CODER_MODEL"] = ""
-    save_env_vars(cfg)
+    update_env_vars({
+        "CLOUD_CODER_API_KEY": active["api_key"] if active else "",
+        "CLOUD_CODER_BASE_URL": active["base_url"] if active else "",
+        "CLOUD_CODER_MODEL": active["model"] if active else "",
+    })
 
 
 def save_api_profiles(store: dict, sync_env: bool = True) -> None:
@@ -1408,13 +1408,13 @@ def delete_api_profile(profile_id: str) -> bool:
 
 
 def _persist_default_local_model(model_id: str) -> None:
-    cfg = load_env_vars()
-    models_dir = get_models_dir(cfg)
-    current = cfg.get("LOCAL_MODEL_ID", "").strip()
-    current_obj = hs.get_model_by_id(current) if current else None
-    if current_obj is None or not hs.is_model_installed(current_obj, models_dir):
-        cfg["LOCAL_MODEL_ID"] = model_id
-        save_env_vars(cfg)
+    with _file_lock(ENV_FILE):
+        cfg = load_env_vars()
+        models_dir = get_models_dir(cfg)
+        current = cfg.get("LOCAL_MODEL_ID", "").strip()
+        current_obj = hs.get_model_by_id(current) if current else None
+        if current_obj is None or not hs.is_model_installed(current_obj, models_dir):
+            update_env_vars({"LOCAL_MODEL_ID": model_id})
 
 
 def cleanup_server() -> None:
@@ -3740,8 +3740,7 @@ def _change_default_local_model() -> None:
         hs.notice("WARNING: Invalid selection. No change made.")
         return
     selected = installed[idx - 1]
-    cfg["LOCAL_MODEL_ID"] = selected["id"]
-    save_env_vars(cfg)
+    update_env_vars({"LOCAL_MODEL_ID": selected["id"]})
     print(f"Default local model updated to: {selected['id']} ({selected['label']})")
 
 
@@ -3753,9 +3752,7 @@ def _change_projects_dir() -> None:
     resolved = resolve_target_dir(raw)
     if resolved is None:
         return
-    cfg = load_env_vars()
-    cfg["PROJECTS_DIR"] = str(resolved)
-    save_env_vars(cfg)
+    update_env_vars({"PROJECTS_DIR": str(resolved)})
     print(f"Default projects directory updated to: {resolved}")
 
 
@@ -3770,9 +3767,7 @@ def _change_models_dir() -> None:
     except OSError as exc:
         hs.notice(f"ERROR: Could not create/access {target}: {exc}")
         return
-    cfg = load_env_vars()
-    cfg["MODELS_DIR"] = str(target.resolve())
-    save_env_vars(cfg)
+    cfg = update_env_vars({"MODELS_DIR": str(target.resolve())})
     print(f"Models storage directory updated to: {cfg['MODELS_DIR']}")
 
 
@@ -3791,8 +3786,7 @@ def _change_compute_mode() -> None:
     if choice not in mapping:
         hs.notice("WARNING: Invalid selection. No change made.")
         return
-    cfg["COMPUTE_MODE"] = mapping[choice]
-    save_env_vars(cfg)
+    cfg = update_env_vars({"COMPUTE_MODE": mapping[choice]})
     print(f"Compute mode updated to: {cfg['COMPUTE_MODE']}")
 
 
@@ -3814,8 +3808,7 @@ def select_execution_mode_menu() -> None:
     hs.option(3, "Back")
     choice = _read_prompt("Choose [1-3]: ").strip()
     if choice in ("1", "2"):
-        cfg["EXECUTION_MODE"] = tuple(EXECUTION_MODES)[int(choice) - 1]
-        save_env_vars(cfg)
+        update_env_vars({"EXECUTION_MODE": tuple(EXECUTION_MODES)[int(choice) - 1]})
     elif choice != "3":
         hs.notice("WARNING: Invalid selection. No change made.")
         hs.pause_enter()
@@ -3944,16 +3937,16 @@ def custom_stack_builder_menu() -> str:
                 if not editing:
                     draft["local_slots"] = min(MAX_LOCAL_SLOTS, max(1, list(routes.values()).count("local")))
                 saved = save_custom_stack(draft)
-                cfg["AGENT_STACK"] = saved["id"]
-                save_env_vars(cfg)
+                update_env_vars({"AGENT_STACK": saved["id"]})
                 return saved["id"]
             elif action == "6" and editing:
                 if _read_prompt(f"Delete stack '{spec['id']}'? [y/N]: ").strip().lower() in ("y", "yes"):
                     delete_custom_stack(spec["id"])
-                    if current == spec["id"]:
-                        cfg["AGENT_STACK"] = current = "team"
-                        save_env_vars(cfg)
-                    return current
+                    with _file_lock(ENV_FILE):
+                        cfg = load_env_vars()
+                        if cfg.get("AGENT_STACK", "").strip().lower() == spec["id"]:
+                            cfg = update_env_vars({"AGENT_STACK": "team"})
+                        return get_agent_stack(cfg)
             elif action == "7":
                 return current
             else:
@@ -3985,8 +3978,7 @@ def select_agent_stack_menu() -> str:
     if n is not None:
         if 1 <= n <= len(order):
             chosen = order[n - 1]
-            cfg["AGENT_STACK"] = chosen
-            save_env_vars(cfg)
+            update_env_vars({"AGENT_STACK": chosen})
             print(f"Agent stack updated to: {format_agent_stack(chosen)}")
             hs.pause_enter()
             return chosen
@@ -4670,15 +4662,13 @@ def settings_menu() -> None:
                 hs.notice("Unset HARNESS_NO_UPDATE_CHECK to enable startup checks.")
                 hs.pause_enter()
                 continue
-            cfg["AUTO_UPDATE_CHECK"] = "false" if enabled else "true"
-            save_env_vars(cfg)
+            update_env_vars({"AUTO_UPDATE_CHECK": "false" if enabled else "true"})
             if not enabled:
                 start_background_update_check()
         elif choice == "15":
             custom_stack_builder_menu()
         elif choice == "16":
-            cfg["SHOW_SPLASH"] = "false" if splash_on else "true"
-            save_env_vars(cfg)
+            update_env_vars({"SHOW_SPLASH": "false" if splash_on else "true"})
         elif choice in ("17", "q", "Q"):
             return
         else:
@@ -5917,12 +5907,13 @@ def _main(argv: list[str]) -> int:
                 relaunch_args.append("--cli")
             if _relaunch_in_terminal(relaunch_args, geometry=splash_geo):
                 return 0
-        if cli_stack:
-            cfg["AGENT_STACK"] = cli_stack
-        if cli_exec:
-            cfg["EXECUTION_MODE"] = cli_exec
         if cli_stack or cli_exec:
-            save_env_vars(cfg)
+            updates = {}
+            if cli_stack:
+                updates["AGENT_STACK"] = cli_stack
+            if cli_exec:
+                updates["EXECUTION_MODE"] = cli_exec
+            cfg = update_env_vars(updates)
         if plain:
             hs.apply_terminal_theme()
             atexit.register(hs.restore_terminal_theme)

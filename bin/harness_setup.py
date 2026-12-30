@@ -1310,13 +1310,18 @@ def _valid_repo(repo: str) -> bool:
     return isinstance(repo, str) and bool(re.fullmatch(r"[\w-][\w.-]*/[\w-][\w.-]*", repo))
 
 
+def _valid_revision(value: str) -> bool:
+    return (isinstance(value, str) and value not in (".", "..")
+            and bool(re.fullmatch(r"[A-Za-z0-9._-]+", value)))
+
+
 def _normalize_custom_model(entry: object) -> Optional[dict]:
     """Validate JSON types before using custom data in prompts, paths or commands."""
     if not isinstance(entry, dict):
         return None
     strings = ("id", "label", "name", "kind", "rel_path", "tier", "role", "speed",
                "reasoning", "orch", "review", "hf_repo", "repo", "hf_file", "filename",
-               "vram_hint", "starter_blurb")
+               "vram_hint", "starter_blurb", "hf_revision", "sha256")
     for key in strings:
         if key in entry and (not isinstance(entry[key], str) or not entry[key].isprintable()):
             return None
@@ -1344,6 +1349,10 @@ def _normalize_custom_model(entry: object) -> Optional[dict]:
     rel = entry.get("rel_path", "").replace("\\", "/")
     repo = entry.get("hf_repo", entry.get("repo", "")).strip()
     filename = entry.get("hf_file", entry.get("filename", "")).strip()
+    revision = entry.get("hf_revision") or "main"
+    digest = entry.get("sha256", "").lower()
+    if not _valid_revision(revision) or (digest and not re.fullmatch(r"(?:sha256:)?[0-9a-f]{64}", digest)):
+        return None
     if not mid or not label or not _relative_gguf(rel):
         return None
     if entry.get("tier", "5-Large") not in TIER_LABELS or entry.get("kind", "gguf") not in ("launcher", "gguf"):
@@ -1363,6 +1372,7 @@ def _normalize_custom_model(entry: object) -> Optional[dict]:
         "orch": entry.get("orch", "Very Good"), "review": entry.get("review", "Very Good"),
         "tools": entry.get("tools"), "extra_flags": entry.get("extra_flags", []),
         "starter": entry.get("starter", False), "hf_repo": repo, "hf_file": filename,
+        "hf_revision": revision, "sha256": digest.removeprefix("sha256:"),
         "hf_fallback_repos": entry.get("hf_fallback_repos", []), "quant_prefs": entry.get("quant_prefs", []),
         "size_gib": entry.get("size_gib", 0.0), "vram_hint": entry.get("vram_hint", ""),
         "starter_blurb": entry.get("starter_blurb", "Custom user model"), "custom": True,
@@ -1410,6 +1420,73 @@ def reload_local_models(custom_path: Optional[Path] = None) -> list[dict]:
 
 
 reload_local_models()
+
+
+def _edit_custom_models(target: Path, model_id: str, model: Optional[dict], replace: bool) -> bool:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    lock = target.with_suffix(target.suffix + ".lock")
+    _check_file(lock)
+    with open(lock, "a+b", opener=_nofollow) as handle:
+        if IS_WINDOWS:
+            import msvcrt
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+            os.fchmod(handle.fileno(), 0o600)
+            fcntl.flock(handle, fcntl.LOCK_EX)
+
+        _check_file(target)
+        try:
+            with open(target, encoding="utf-8", opener=_nofollow) as src:
+                raw = json.load(src)
+        except FileNotFoundError:
+            raw = []
+        except (ValueError, RecursionError) as exc:
+            raise ValueError(f"Refusing to overwrite invalid JSON in {target}: {exc}") from exc
+        items = raw.get("models") if isinstance(raw, dict) else raw
+        if not isinstance(items, list):
+            raise ValueError(f"Expected a model list in {target}")
+
+        # Preserve unrelated entries and any extra fields in the enclosing object.
+        matches = [i for i, item in enumerate(items) if isinstance(item, dict)
+                   and isinstance(item.get("id"), str) and item["id"].strip() == model_id]
+        if model is None and not matches:
+            reload_local_models(target)
+            return False
+        if matches and not replace:
+            raise ValueError(f"Custom model ID already exists: {model_id}")
+        for i in reversed(matches):
+            del items[i]
+        if model is not None:
+            items.insert(matches[0] if matches else len(items), model)
+
+        fd, tmp = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as out:
+                json.dump(raw, out, indent=2, allow_nan=False)
+                out.write("\n")
+            os.replace(tmp, target)
+        finally:
+            Path(tmp).unlink(missing_ok=True)
+        reload_local_models(target)
+        return True
+
+
+def save_custom_model(entry: dict, path: Optional[Path] = None, *, replace: bool = False) -> dict:
+    model = _normalize_custom_model(entry)
+    if model is None:
+        raise ValueError("Invalid custom model entry")
+    if any(m["id"] == model["id"] for m in BUILTIN_LOCAL_MODELS):
+        raise ValueError(f"Built-in model ID already exists: {model['id']}")
+    # An omitted tools flag means auto-detect. Explicit JSON flags must be booleans.
+    saved = {k: v for k, v in model.items() if v is not None}
+    _edit_custom_models(path or CUSTOM_MODELS_FILE, model["id"], saved, replace)
+    return model
+
+
+def delete_custom_model(model_id: str, path: Optional[Path] = None) -> bool:
+    return _edit_custom_models(path or CUSTOM_MODELS_FILE, model_id, None, True)
 
 
 def _enable_windows_ansi(stream) -> bool:
@@ -1851,7 +1928,7 @@ def augmented_env(
     base_env: Optional[dict[str, str]] = None,
     extra_paths: Optional[list[Path | str]] = None,
 ) -> dict[str, str]:
-    env = dict(os.environ if base_env is None else base_env)
+    env = hhw.child_env() if base_env is None else dict(base_env)
     prepend: list[str] = []
     if extra_paths:
         for p in extra_paths:
@@ -2022,7 +2099,7 @@ def get_hf_url(
     use_rev = str(revision or model.get("hf_revision") or "main").strip()
     if not use_repo or not _valid_repo(use_repo) or not _main_gguf(use_file):
         return None
-    if not re.fullmatch(r"[A-Za-z0-9._-]+", use_rev):
+    if not _valid_revision(use_rev):
         return None
     encoded_file = urllib.parse.quote(str(use_file), safe="/")
     return f"https://huggingface.co/{use_repo}/resolve/{use_rev}/{encoded_file}"
@@ -2048,35 +2125,108 @@ def _hf_open(url: str, token: str, headers: dict, timeout: int):
     return _urlopen(req, timeout=timeout)
 
 
-def _hf_metadata(repo: str, filename: str, token: str, revision: str = "main") -> tuple[int, str]:
-    if not _valid_repo(repo) or not _main_gguf(filename):
-        raise ValueError("Expected a single main GGUF filename and owner/repository")
-    use_rev = str(revision or "main").strip()
-    if not re.fullmatch(r"[A-Za-z0-9._-]+", use_rev):
-        raise ValueError("Invalid Hugging Face revision")
-    folder = filename.rpartition("/")[0]
-    url = f"https://huggingface.co/api/models/{repo}/tree/{use_rev}"
+def parse_hf_source_input(text: str) -> dict:
+    text = text.strip()
+    revision, filename = "main", ""
+    repo = text
+    if not _valid_repo(text):
+        parsed = urllib.parse.urlsplit(text)
+        if parsed.scheme != "https" or parsed.netloc.lower() != "huggingface.co" or not text.isprintable():
+            raise ValueError("Expected owner/repo or an HTTPS huggingface.co URL")
+        parts = parsed.path[1:].split("/", 4)
+        repo = "/".join(parts[:2])
+        if len(parts) == 4 and parts[2] == "tree":
+            revision = parts[3]
+        elif len(parts) == 5 and parts[2] in ("blob", "resolve"):
+            revision = parts[3]
+            filename = urllib.parse.unquote(parts[4], errors="strict")
+            if not _main_gguf(filename):
+                raise ValueError("Expected a safe single main GGUF filename")
+        elif len(parts) != 2 and parts[2:] != [""]:
+            raise ValueError("Invalid Hugging Face repository or file URL")
+    if not _valid_repo(repo) or not _valid_revision(revision):
+        raise ValueError("Invalid Hugging Face repository or revision")
+    return {"repo": repo, "filename": filename, "revision": revision}
+
+
+def _hf_token() -> str:
+    return (os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN") or "").strip()
+
+
+def _hf_tree(repo: str, revision: str, folder: str, token: str) -> list:
+    if not _valid_repo(repo) or not _valid_revision(revision):
+        raise ValueError("Invalid Hugging Face repository or revision")
+    url = f"https://huggingface.co/api/models/{repo}/tree/{revision}"
     if folder:
         url += "/" + urllib.parse.quote(folder)
     with _hf_open(url, token, {"Accept": "application/json"}, 15) as resp:
         entries = json.loads(resp.read(8 * 1024**2))
     if not isinstance(entries, list):
         raise ValueError("Invalid Hugging Face directory listing")
-    for entry in entries:
-        if not isinstance(entry, dict) or entry.get("type") != "file" or entry.get("path") != filename:
-            continue
-        lfs = entry.get("lfs") or {}
-        if not isinstance(lfs, dict):
-            raise ValueError("Invalid LFS metadata")
-        size = lfs.get("size", entry.get("size"))
-        if (type(size) is not int or size != entry.get("size", size)
-                or not 256 * 1024**2 <= size <= 128 * 1024**3):
-            raise ValueError("Missing or unsafe main model size (allowed 256 MiB to 128 GiB)")
-        digest = lfs.get("sha256") or lfs.get("oid") or ""
-        if not isinstance(digest, str) or (digest and not re.fullmatch(r"(?:sha256:)?[0-9a-fA-F]{64}", digest)):
-            raise ValueError("Invalid LFS SHA256")
-        return size, digest.removeprefix("sha256:").lower()
+    return entries
+
+
+def _hf_file_info(entry: dict, *, listing: bool = False) -> tuple[int, str]:
+    lfs = entry.get("lfs") or {}
+    if not isinstance(lfs, dict):
+        raise ValueError("Invalid LFS metadata")
+    size = lfs.get("size", entry.get("size"))
+    if (type(size) is not int or size != entry.get("size", size)
+            or not 256 * 1024**2 <= size <= 128 * 1024**3):
+        raise ValueError("Missing or unsafe main model size (allowed 256 MiB to 128 GiB)")
+    digest = lfs.get("sha256") or lfs.get("oid") or ""
+    if not isinstance(digest, str) or (digest and not re.fullmatch(r"(?:sha256:)?[0-9a-fA-F]{64}", digest)):
+        if listing:
+            return size, ""
+        raise ValueError("Invalid LFS SHA256")
+    return size, digest.removeprefix("sha256:").lower()
+
+
+def _hf_metadata(repo: str, filename: str, token: str, revision: str = "main") -> tuple[int, str]:
+    if not _main_gguf(filename):
+        raise ValueError("Expected a single main GGUF filename")
+    folder = filename.rpartition("/")[0]
+    for entry in _hf_tree(repo, revision, folder, token):
+        if isinstance(entry, dict) and entry.get("type") == "file" and entry.get("path") == filename:
+            return _hf_file_info(entry)
     raise ValueError(f"Exact file missing from {repo}: {filename}")
+
+
+def list_hf_gguf_files(repo: str, revision: str = "main", token: str = "") -> list[dict]:
+    token = token or _hf_token()
+    files = []
+    folders = [""]
+    remaining = 200
+    while folders and remaining:
+        folder = folders.pop(0)
+        entries = _hf_tree(repo, revision, folder, token)[:remaining]
+        remaining -= len(entries)
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            path = entry.get("path")
+            if not isinstance(path, str) or path.rpartition("/")[0] != folder or path.startswith("/"):
+                continue
+            if entry.get("type") == "directory":
+                if path.count("/") < 2 and "\\" not in path and _relative_gguf(path + "/file.gguf"):
+                    folders.append(path)
+            elif entry.get("type") == "file" and _main_gguf(path):
+                try:
+                    size, digest = _hf_file_info(entry, listing=True)
+                except ValueError:
+                    continue
+                files.append({"filename": path, "size_bytes": size,
+                              "size_gib": round(size / 1024**3, 2), "sha256": digest})
+    return sorted(files, key=lambda item: item["size_bytes"])
+
+
+def inspect_hf_model_file(repo: str, filename: str, revision: str = "main", token: str = "") -> dict:
+    url = get_hf_url({}, repo, filename, revision=revision)
+    if not url:
+        raise ValueError("Invalid Hugging Face model source")
+    size, digest = _hf_metadata(repo, filename, token or _hf_token(), revision=revision)
+    return {"repo": repo, "filename": filename, "revision": revision, "url": url,
+            "size_bytes": size, "size_gib": round(size / 1024**3, 2), "sha256": digest}
 
 
 def _pick_hf_gguf_from_repo(
@@ -2738,6 +2888,9 @@ def _resume_stream(url, token, identity, part, meta):
                 saved = json.loads(src.read(8192))
             etag = saved.get("etag") if isinstance(saved, dict) else None
             offset = part.stat().st_size
+            if offset == size and saved == {**identity, "etag": etag}:
+                # Cancelled while hashing. Reverify the complete file before publishing it.
+                return None, offset
             if (isinstance(etag, str) and re.fullmatch(r'"[!#-~]+"', etag)
                     and saved == {**identity, "etag": etag} and 4 <= offset < size):
                 headers = {"Range": f"bytes={offset}-", "If-Range": etag}
@@ -2760,17 +2913,37 @@ def _resume_stream(url, token, identity, part, meta):
     return _hf_open(url, token, {}, 60), 0
 
 
-def download_model(model: dict, models_dir: Path) -> bool:
+def download_model(model: dict, models_dir: Path, *, confirmed: bool = False,
+                   progress_cb=None, cancel_event=None, status_cb=None) -> bool:
     """Install one exact HF file, resuming only verifiable partial downloads."""
+    def report(message, *, file=None):
+        if status_cb is not None:
+            status_cb(message)
+        if not confirmed or status_cb is None:
+            if message.lstrip().startswith(("ERROR:", "WARNING:")):
+                notice(message, file=file)
+            else:
+                print(message, file=file)
+
+    def progress(stage, downloaded=0, total=0, speed=0.0):
+        if progress_cb is not None:
+            progress_cb(downloaded, total, speed, stage)
+
+    def cancelled():
+        if cancel_event is not None and cancel_event.is_set():
+            report("Download cancelled (partial file kept for resume).")
+            return True
+        return False
+
     dest = model_file_path(model, models_dir)
     source = resolve_hf_source(model)
     if dest is None or source is None:
-        notice(f"ERROR: Unsafe path or invalid source: {model.get('hf_repo')} / {model.get('hf_file')}", file=sys.stderr)
+        report(f"ERROR: Unsafe path or invalid source: {model.get('hf_repo')} / {model.get('hf_file')}", file=sys.stderr)
         return False
     repo, filename, url = source
     part = dest.with_suffix(dest.suffix + ".part")
     meta = part.with_suffix(".part.meta.json")
-    token = (os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN") or "").strip()
+    token = _hf_token()
 
     def check_paths():
         if model_file_path(model, models_dir) != dest:
@@ -2781,11 +2954,17 @@ def download_model(model: dict, models_dir: Path) -> bool:
     try:
         check_paths()
         if is_model_installed(model, models_dir):
-            print(f"Already installed: {model['label']}")
+            report(f"Already installed: {model['label']}")
+            progress("done")
             return True
-        if not _interactive_stdin():
-            notice("WARNING: Download requires interactive confirmation.")
+        if not confirmed and not _interactive_stdin():
+            report("WARNING: Download requires interactive confirmation.")
             return False
+        progress("metadata")
+        if cancelled():
+            return False
+        if status_cb is not None:
+            status_cb(f"Checking metadata for {repo} / {filename}...")
         revision = str(model.get("hf_revision") or "main").strip()
         total_bytes, hf_digest = _hf_metadata(repo, filename, token, revision=revision)
         pinned_sha = str(model.get("sha256") or "").strip().removeprefix("sha256:").lower()
@@ -2796,131 +2975,162 @@ def download_model(model: dict, models_dir: Path) -> bool:
                 f"SHA256 mismatch against pinned catalog hash (expected {pinned_sha[:12]}..., HF reports {hf_digest[:12]}...)"
             )
         digest = pinned_sha or hf_digest
-        section(f"Download {model['label']} from Hugging Face")
-        field("Source", f"{repo}@{revision} / {filename}")
-        field("Target", dest)
-        field("Size", _format_bytes(total_bytes))
+        if not confirmed:
+            section(f"Download {model['label']} from Hugging Face")
+            field("Source", f"{repo}@{revision} / {filename}")
+            field("Target", dest)
+            field("Size", _format_bytes(total_bytes))
         if not digest:
             if os.environ.get("HARNESS_ALLOW_UNVERIFIED_MODEL") != "1":
                 raise ValueError(
                     "Refusing unverified download: no published SHA256 digest in Hugging Face metadata. "
                     "Set HARNESS_ALLOW_UNVERIFIED_MODEL=1 to allow unverified downloads."
                 )
-            notice("WARNING: No published SHA256. Only file size and GGUF structure can be verified.")
-            if not _ask_yes_no("Proceed with UNVERIFIED model download?", default_yes=False):
+            report("WARNING: No published SHA256. Only file size and GGUF structure can be verified.")
+            if not confirmed and not _ask_yes_no("Proceed with UNVERIFIED model download?", default_yes=False):
                 return False
-        profile = hhw.load_hardware_profile()
-        if profile and not hhw.evaluate_model({**model, "size_gib": total_bytes / 1024**3}, profile)["fits"]:
-            _explain_memory(profile)
-            notice("WARNING: Too Big for available memory. This model may fail to load.")
-        if not _ask_yes_no(f"Download {_format_bytes(total_bytes)} now?", default_yes=False):
-            return False
+        if not confirmed:
+            profile = hhw.load_hardware_profile()
+            if profile and not hhw.evaluate_model({**model, "size_gib": total_bytes / 1024**3}, profile)["fits"]:
+                _explain_memory(profile)
+                report("WARNING: Too Big for available memory. This model may fail to load.")
+            if not _ask_yes_no(f"Download {_format_bytes(total_bytes)} now?", default_yes=False):
+                return False
 
         dest.parent.mkdir(parents=True, exist_ok=True)
         check_paths()
-        if shutil.disk_usage(dest.parent).free < total_bytes + 1024**3:
+        free = shutil.disk_usage(dest.parent).free
+        if confirmed and free < total_bytes + 512 * 1024**2:
+            raise OSError(f"Insufficient disk space: need {_format_bytes(total_bytes + 512 * 1024**2)}, "
+                          f"available {_format_bytes(free)}")
+        if not confirmed and free < total_bytes + 1024**3:
             if not _ask_yes_no("Low disk space. Continue anyway?", default_yes=False):
                 return False
+        if cancelled():
+            return False
         identity = {"url": url, "size": total_bytes, "sha256": digest}
         resp, offset = _resume_stream(url, token, identity, part, meta)
-        with resp:
-            if resp.status != (206 if offset else 200):
-                raise ValueError(f"Unexpected HTTP status {resp.status}")
-            _check_binary(resp, total_bytes - offset)
-            check_paths()
-            if offset:
-                print(f"Resuming from {_format_bytes(offset)}...")
-            else:
-                meta.unlink(missing_ok=True)
-                part.unlink(missing_ok=True)
-                with open(meta, "x", encoding="utf-8", opener=_nofollow) as out:
-                    json.dump({**identity, "etag": resp.headers.get("ETag")}, out)
-            downloaded = offset
-            start_time = time.monotonic()
-            session_bytes = 0
-            last_print = 0.0
+        if resp is not None:
+            with resp:
+                if resp.status != (206 if offset else 200):
+                    raise ValueError(f"Unexpected HTTP status {resp.status}")
+                _check_binary(resp, total_bytes - offset)
+                check_paths()
+                if cancelled():
+                    return False
+                if offset:
+                    report(f"Resuming from {_format_bytes(offset)}...")
+                else:
+                    meta.unlink(missing_ok=True)
+                    part.unlink(missing_ok=True)
+                    with open(meta, "x", encoding="utf-8", opener=_nofollow) as out:
+                        json.dump({**identity, "etag": resp.headers.get("ETag")}, out)
+                downloaded = offset
+                start_time = time.monotonic()
+                session_bytes = 0
+                last_print = 0.0
 
-            with open(part, "ab" if offset else "xb", opener=_nofollow) as out:
-                if os.fstat(out.fileno()).st_size != offset or os.fstat(out.fileno()).st_nlink != 1:
-                    raise OSError("Partial file changed")
-                while True:
-                    chunk = resp.read(DOWNLOAD_CHUNK_BYTES)
-                    if not chunk:
-                        break
-                    if downloaded + len(chunk) > total_bytes or (not downloaded and chunk[:4] != b"GGUF"):
-                        out.close()
-                        part.unlink()
-                        meta.unlink()
-                        raise ValueError("Invalid GGUF header or oversized response")
-                    out.write(chunk)
-                    n = len(chunk)
-                    downloaded += n
-                    session_bytes += n
-                    now = time.monotonic()
-                    if now - last_print >= 0.2:
-                        elapsed = max(now - start_time, 0.001)
-                        speed_bps = session_bytes / elapsed
-                        speed_mbps = speed_bps / (1024 * 1024)
-                        if total_bytes > 0:
-                            pct = min(downloaded * 100.0 / total_bytes, 100.0)
-                            bar_w = max(6, min(24, _width() - 60))
-                            filled = int(bar_w * pct / 100.0)
-                            full, empty = ("━", "─") if _unicode() else ("#", "-")
-                            bar = rgb(full * filled, *GLACIER) + empty * (bar_w - filled)
-                            eta = _format_eta((total_bytes - downloaded) / speed_bps) if speed_bps > 0 else "--:--"
-                            line = (
-                                f"\r  [{bar}] {pct:5.1f}%  "
-                                f"{_format_bytes(downloaded)} / {_format_bytes(total_bytes)}  "
-                                f"{speed_mbps:5.1f} MB/s  ETA {eta}   "
-                            )
-                        else:
-                            line = f"\r  {_format_bytes(downloaded)}  {speed_mbps:5.1f} MB/s   "
-                        sys.stdout.write(line if sys.stdout.isatty() else line.strip() + "\n")
-                        sys.stdout.flush()
-                        last_print = now
+                with open(part, "ab" if offset else "xb", opener=_nofollow) as out:
+                    if os.fstat(out.fileno()).st_size != offset or os.fstat(out.fileno()).st_nlink != 1:
+                        raise OSError("Partial file changed")
+                    progress("downloading", offset, total_bytes)
+                    while True:
+                        if cancelled():
+                            return False
+                        chunk = resp.read(DOWNLOAD_CHUNK_BYTES)
+                        if not chunk:
+                            break
+                        if downloaded + len(chunk) > total_bytes or (not downloaded and chunk[:4] != b"GGUF"):
+                            out.close()
+                            part.unlink()
+                            meta.unlink()
+                            raise ValueError("Invalid GGUF header or oversized response")
+                        out.write(chunk)
+                        n = len(chunk)
+                        downloaded += n
+                        session_bytes += n
+                        now = time.monotonic()
+                        if now - last_print >= 0.2:
+                            elapsed = max(now - start_time, 0.001)
+                            speed_bps = session_bytes / elapsed
+                            speed_mbps = speed_bps / (1024 * 1024)
+                            progress("downloading", downloaded, total_bytes, speed_mbps)
+                            last_print = now
+                            if confirmed:
+                                continue
+                            if total_bytes > 0:
+                                pct = min(downloaded * 100.0 / total_bytes, 100.0)
+                                bar_w = max(6, min(24, _width() - 60))
+                                filled = int(bar_w * pct / 100.0)
+                                full, empty = ("━", "─") if _unicode() else ("#", "-")
+                                bar = rgb(full * filled, *GLACIER) + empty * (bar_w - filled)
+                                eta = _format_eta((total_bytes - downloaded) / speed_bps) if speed_bps > 0 else "--:--"
+                                line = (
+                                    f"\r  [{bar}] {pct:5.1f}%  "
+                                    f"{_format_bytes(downloaded)} / {_format_bytes(total_bytes)}  "
+                                    f"{speed_mbps:5.1f} MB/s  ETA {eta}   "
+                                )
+                            else:
+                                line = f"\r  {_format_bytes(downloaded)}  {speed_mbps:5.1f} MB/s   "
+                            sys.stdout.write(line if sys.stdout.isatty() else line.strip() + "\n")
+                            sys.stdout.flush()
 
-        print("")
+        if cancelled():
+            return False
+        if not confirmed:
+            print("")
         check_paths()
         final_size = part.stat().st_size
         if final_size != total_bytes:
             raise OSError(f"Incomplete download ({final_size} of {total_bytes} bytes)")
+        progress("verifying", final_size, total_bytes)
+        if cancelled():
+            return False
         with open(part, "rb", opener=_nofollow) as src:
             valid = src.read(4) == b"GGUF"
             if valid and digest:
-                print("Verifying SHA256...")
+                report("Verifying SHA256...")
                 src.seek(0)
                 sha = hashlib.sha256()
                 for chunk in iter(lambda: src.read(DOWNLOAD_CHUNK_BYTES), b""):
+                    if cancelled():
+                        return False
                     sha.update(chunk)
                 valid = sha.hexdigest() == digest
         if valid and hhw.read_gguf_metadata(part) is None:
             valid = False
         check_paths()
+        if cancelled():
+            return False
         if not valid:
             part.unlink()
             meta.unlink()
             raise ValueError("GGUF metadata or SHA256 mismatch. Removed corrupt download.")
         meta.unlink()
         os.replace(part, dest)
-        print(f"  {status_badge(True)} {model['label']} ({_format_bytes(final_size)}) -> {dest}")
-        print(
-            f"Tip: Run 'harness bench --local-model {model['id']}' "
-            "(or Tests & Benchmarks) to optimize speed for your computer."
-        )
+        progress("done", final_size, total_bytes)
+        if status_cb is not None:
+            status_cb(f"Installed {model['label']} at {dest}")
+        if not confirmed:
+            print(f"  {status_badge(True)} {model['label']} ({_format_bytes(final_size)}) -> {dest}")
+            print(
+                f"Tip: Run 'harness bench --local-model {model['id']}' "
+                "(or Tests & Benchmarks) to optimize speed for your computer."
+            )
         return True
 
     except KeyboardInterrupt:
-        print(f"\nDownload paused. Partial file kept at:\n  {part}\nRe-run to resume.")
+        report(f"\nDownload paused. Partial file kept at:\n  {part}\nRe-run to resume.")
         return False
     except urllib.error.HTTPError as exc:
-        notice(
+        report(
             f"\nERROR: Hugging Face download failed (HTTP {exc.code}: {exc.reason}).\n"
             f"URL: {url}\nPartial file (if any) kept at {part} for resume.",
             file=sys.stderr,
         )
         return False
     except (OSError, ValueError, RecursionError, http.client.HTTPException) as exc:
-        notice(f"ERROR: Cannot install {repo} / {filename}: {exc}", file=sys.stderr)
+        report(f"ERROR: Cannot install {repo} / {filename}: {exc}", file=sys.stderr)
         return False
 
 
