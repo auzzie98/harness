@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="assets/harness-splash.jpg" alt="Harness — Local-First Multi-Agent Coding Team" width="100%" />
+<img src="assets/harness-header.jpg" alt="Harness — Local-First Multi-Agent Coding Team" width="100%" />
 
 <br />
 <br />
@@ -48,28 +48,25 @@ Harness turns your machine into a structured, least-privilege AI engineering tea
 
 ### Full Desktop & CLI Walkthrough (2m 30s)
 
-<!--
-  TIP FOR GITHUB INLINE VIDEO:
-  GitHub renders inline <video> players only for drag-and-drop user-attachments URLs.
-  To enable native inline playback on GitHub.com, edit README.md on GitHub, drag
-  `assets/showcase/ui_cli_demo.mp4` into this section, and replace the block below.
--->
+https://github.com/user-attachments/assets/6d3b4b2e-2824-4bab-ae10-8f231816c017
 
-<div align="center">
-  <a href="assets/showcase/ui_cli_demo.mp4" title="Watch the full Harness Desktop GUI & CLI walkthrough">
-    <img src="assets/showcase/ui-01-launch.png" alt="Watch Harness Desktop & CLI Demo Video" width="92%" />
-  </a>
-  <br />
-  <a href="assets/showcase/ui_cli_demo.mp4"><strong>▶ Watch the full Desktop GUI &amp; Terminal CLI Demo (ui_cli_demo.mp4)</strong></a>
-  <br />
-  <sub>Configuring a custom coding team in the Desktop GUI, inspecting agent permissions, browsing the model catalog, and handing off to the Terminal CLI.</sub>
-</div>
+<sub>Configuring a custom coding team in the Desktop GUI, inspecting agent permissions, browsing the model catalog, and handing off to the Terminal CLI.</sub>
 
 <br />
 
 ### Interface Highlights
 
 <table>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="assets/showcase/ui-01-launch.png" alt="Harness Desktop GUI Launchpad" width="100%" />
+      <p align="center"><strong>Desktop GUI Launchpad</strong><br /><sub>Pick your project, stack, execution mode, and local model or API profile with a live CLI command preview.</sub></p>
+    </td>
+    <td width="50%" valign="top">
+      <img src="assets/showcase/cli-01-menu.png" alt="Harness Terminal Main Menu" width="100%" />
+      <p align="center"><strong>Fast Terminal Menu</strong><br /><sub>Auto-detected hardware profile, saved projects, and one-key shortcuts for models, benchmarks, Local API, and custom stacks.</sub></p>
+    </td>
+  </tr>
   <tr>
     <td width="50%" valign="top">
       <img src="assets/showcase/ui-02-custom-stack-cloud.png" alt="Custom Agent Stack Builder in Desktop GUI" width="100%" />
@@ -86,16 +83,11 @@ Harness turns your machine into a structured, least-privilege AI engineering tea
       <p align="center"><strong>Scoped Agents &amp; Skills Editor</strong><br /><sub>Tune temperature, max tokens, deny-by-default tool permissions, and attached skills—or edit the <code>.md</code> files directly.</sub></p>
     </td>
     <td width="50%" valign="top">
-      <img src="assets/showcase/cli-01-menu.png" alt="Harness Terminal Main Menu" width="100%" />
-      <p align="center"><strong>Fast Terminal Menu</strong><br /><sub>Auto-detected hardware profile, saved projects, and one-key shortcuts for models, benchmarks, Local API, and custom stacks.</sub></p>
+      <img src="assets/showcase/cli-03-models.png" alt="Hardware-Ranked Offline Model Catalog" width="100%" />
+      <p align="center"><strong>Hardware-Ranked Model Catalog (53 Models)</strong><br /><sub>Filter by hardware fit or tier (<code>t1</code> Tiny through <code>t7</code> Frontier 120B+) with download size, compute mode, and estimated speed.</sub></p>
     </td>
   </tr>
 </table>
-
-<div align="center">
-  <img src="assets/showcase/cli-03-models.png" alt="Hardware-Ranked Offline Model Catalog" width="92%" />
-  <p><strong>Hardware-Ranked Offline Model Catalog (53 Models · Tiers 1–7)</strong><br /><sub>Filter by recommended hardware fit or tier (<code>t1</code> Tiny through <code>t7</code> Frontier 120B+) with size, compute mode, and estimated speed.</sub></p>
-</div>
 
 ---
 
