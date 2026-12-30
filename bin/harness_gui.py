@@ -1492,13 +1492,16 @@ class ScheduleAgentsDialog(QDialog):
     def __init__(self, parent, spec: dict, choices: dict, mode: str, profile_id: str) -> None:
         super().__init__(parent)
         self.setWindowTitle(f"Agents and models — {spec['label']}")
-        self.resize(850, 460)
+        self.resize(880, 540)
+        self.spec = spec
+        self.mode = mode
+        self.profile_id = profile_id
         self.rows = {}
         self.profiles = {p["id"]: p for p in hc.get_saved_api_profiles()}
         self.catalogs = {}
         self.pending = set()
         layout = QVBoxLayout(self)
-        hint = QLabel("The primary agent is required. Uncheck other roles to exclude them. "
+        hint = QLabel("Your stack is selected by default. Check any other installed agents to include them. "
                       "Select an API profile to fetch models or type a model ID. Blank uses the profile default.")
         hint.setWordWrap(True)
         layout.addWidget(hint)
@@ -1510,50 +1513,73 @@ class ScheduleAgentsDialog(QDialog):
         grid.setColumnStretch(2, 2)
         for col, label in enumerate(("Include", "Agent route", "API model")):
             grid.addWidget(QLabel(label), 0, col)
-        defaults = hc.resolve_effective_routes(spec, mode, api_profile_id=profile_id)["routes"]
-        for i, name in enumerate(spec["active_agents"], 1):
-            choice = choices.get(name, {})
-            primary = name == spec["default_agent"]
-            check = QCheckBox(name + (" (primary)" if primary else ""))
-            check.setChecked(primary or not choices or name in choices)
-            check.setEnabled(not primary)
-            source = QComboBox()
-            default = defaults[name]
-            if default.startswith("api:"):
-                pid = default[4:]
-                profile = hc.get_active_api_profile() if pid == "active" else self.profiles.get(pid)
-                default = f"{profile['name']} / {profile['model']}" if profile else f"{pid} (missing)"
-            source.addItem(f"Default · {default}", "inherit")
-            source.addItem("Local", "local")
-            for pid, p in self.profiles.items():
-                source.addItem(f"API · {p['name']}", f"api:{pid}")
-            route = choice.get("route", "inherit")
-            if source.findData(route) < 0:
-                source.addItem(f"{route} (missing)", route)
-            source.setCurrentIndex(source.findData(route))
-            model = QComboBox()
-            model.setEditable(True)
-            model.setInsertPolicy(QComboBox.NoInsert)
-            model.completer().setFilterMode(Qt.MatchContains)
-            for combo in (source, model):
-                combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
-                combo.setMinimumContentsLength(12)
-            fetch = QPushButton("Fetch models")
-            self.rows[name] = (check, source, model, fetch)
-            for col, widget in enumerate(self.rows[name]):
-                grid.addWidget(widget, i, col)
-            check.toggled.connect(lambda _, n=name: self._refresh(n))
-            source.currentIndexChanged.connect(lambda _, n=name: self._refresh(n, reset=True))
-            fetch.clicked.connect(lambda _, n=name: self._fetch(n))
-            self._refresh(name)
-            model.setEditText(choice.get("model", ""))
-        grid.setRowStretch(len(self.rows) + 1, 1)
+        grid.setAlignment(Qt.AlignTop)
+        self.grid = grid
+        self.scroll = scroll
         scroll.setWidget(body)
         layout.addWidget(scroll)
+        self._populate(choices)
         buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        create = buttons.addButton("+ Create Agent", QDialogButtonBox.ActionRole)
+        create.clicked.connect(self._create_agent)
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
+
+    def _populate(self, choices: dict) -> None:
+        labels = {agent["id"]: agent["name"] for agent in load_agents()}
+        options = hc.schedule_agent_options(self.spec, labels)
+        defaults = hc.resolve_effective_routes(options, self.mode, api_profile_id=self.profile_id)["routes"]
+        for name in options["active_agents"]:
+            if name in self.rows:
+                continue
+            checked = name in choices if choices else name in self.spec["active_agents"]
+            self._add_row(name, labels.get(name, name), defaults[name], checked, choices.get(name, {}))
+
+    def _create_agent(self) -> None:
+        slug = self.parent()._new_agent(parent=self)
+        if not slug:
+            return
+        self._populate(self.selection())
+        check = self.rows[slug][0]
+        check.setChecked(True)
+        QTimer.singleShot(0, lambda: self.scroll.ensureWidgetVisible(check))
+
+    def _add_row(self, name: str, label: str, default: str, checked: bool, choice: dict) -> None:
+        primary = name == self.spec["default_agent"]
+        check = QCheckBox(label + (" (primary)" if primary else ""))
+        check.setToolTip(name)
+        check.setChecked(primary or checked)
+        check.setEnabled(not primary)
+        source = QComboBox()
+        if default.startswith("api:"):
+            pid = default[4:]
+            profile = hc.get_active_api_profile() if pid == "active" else self.profiles.get(pid)
+            default = f"{profile['name']} / {profile['model']}" if profile else f"{pid} (missing)"
+        source.addItem(f"Default · {default}", "inherit")
+        source.addItem("Local", "local")
+        for pid, p in self.profiles.items():
+            source.addItem(f"API · {p['name']}", f"api:{pid}")
+        route = choice.get("route", "inherit")
+        if source.findData(route) < 0:
+            source.addItem(f"{route} (missing)", route)
+        source.setCurrentIndex(source.findData(route))
+        model = QComboBox()
+        model.setEditable(True)
+        model.setInsertPolicy(QComboBox.NoInsert)
+        model.completer().setFilterMode(Qt.MatchContains)
+        for combo in (source, model):
+            combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+            combo.setMinimumContentsLength(12)
+        fetch = QPushButton("Fetch models")
+        self.rows[name] = (check, source, model, fetch)
+        for col, widget in enumerate(self.rows[name]):
+            self.grid.addWidget(widget, len(self.rows), col)
+        check.toggled.connect(lambda _, n=name: self._refresh(n))
+        source.currentIndexChanged.connect(lambda _, n=name: self._refresh(n, reset=True))
+        fetch.clicked.connect(lambda _, n=name: self._fetch(n))
+        self._refresh(name)
+        model.setEditText(choice.get("model", ""))
 
     def _refresh(self, name: str, reset: bool = False) -> None:
         check, source, model, fetch = self.rows[name]
@@ -4204,13 +4230,14 @@ class HarnessMainWindow(QMainWindow):
 
     # ----- Agents tab: creation -----
 
-    def _new_agent(self) -> None:
+    def _new_agent(self, *, parent: Optional[QWidget] = None) -> Optional[str]:
         if not (self._confirm_discard_md() and self._confirm_discard_settings()):
             return
-        dlg = NewAgentDialog(self)
+        dlg = NewAgentDialog(parent or self)
         if dlg.exec() == QDialog.Accepted:
             self._reload_agents(select_id=dlg.created_id)
             self.status.showMessage(f"Created agent {dlg.created_id}.md", 4000)
+            return dlg.created_id
 
     def _delete_selected_agent(self) -> None:
         ag = self._current_agent()
@@ -5406,8 +5433,9 @@ class HarnessMainWindow(QMainWindow):
         self.sched_agents_button.setText(f"Choose agents and models… ({len(members)} selected)")
         self.sched_agents_button.setToolTip(", ".join(members))
         main_roles = [r for r in members if r not in UTILITY_ROLES]
-        is_solo = sid == "solo" or (bool(spec) and len(main_roles) <= 1)
-        defaults = hc.resolve_effective_routes(spec, mode)["routes"] if spec else {}
+        is_solo = bool(spec) and len(main_roles) <= 1
+        options = hc.schedule_agent_options(spec) if spec and self._sched_agents else spec
+        defaults = hc.resolve_effective_routes(options, mode)["routes"] if options else {}
         inherited = [name for name in members if self._sched_agents.get(name, {}).get("route", "inherit") == "inherit"]
         uses_local = any(defaults.get(name) == "local" for name in inherited) or any(
             choice["route"] == "local" for choice in self._sched_agents.values()

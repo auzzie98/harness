@@ -4491,14 +4491,30 @@ def _resolve_scheduled_api_profile(query: str) -> Optional[dict]:
     return get_active_api_profile()
 
 
+def schedule_agent_options(spec: dict, names: Optional[dict[str, str]] = None) -> dict:
+    """Keep stack keys stable and add installed agents once, keyed by file ID."""
+    if names is None:
+        names = _agent_names()
+    active = spec["active_agents"]
+    included = {names.get(agent, agent) for agent in active}
+    extra = [slug for slug, name in names.items() if name not in included]
+    options = {**spec, "active_agents": (*active, *extra)}
+    if "agent_models" in spec:
+        routes = spec["agent_models"]
+        default = _inherited_route(routes, spec["default_agent"])
+        options["agent_models"] = {**routes, **dict.fromkeys(extra, default)}
+    return options
+
+
 def scheduled_stack(spec: dict, schedule: dict) -> dict:
     """Resolve schedule-specific role choices without changing the shared stack."""
     choices = schedule.get("agents")
     if not choices:
         return spec
+    spec = schedule_agent_options(spec)
     unknown = set(choices).difference(spec["active_agents"])
     if unknown:
-        raise StackError("Agents unavailable in this stack: " + ", ".join(sorted(unknown)))
+        raise StackError("Agents no longer available: " + ", ".join(sorted(unknown)))
     if spec["default_agent"] not in choices:
         raise StackError(f"Keep the primary agent {spec['default_agent']} selected.")
     active = tuple(a for a in spec["active_agents"] if a in choices)
