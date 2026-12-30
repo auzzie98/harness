@@ -60,7 +60,6 @@ DAY_TO_WIN_XML = {
 }
 DAY_LABEL = {"mon": "Mon", "tue": "Tue", "wed": "Wed", "thu": "Thu", "fri": "Fri", "sat": "Sat", "sun": "Sun"}
 DOW_NAME_MAP = {name: idx for idx, name in enumerate(("sun", "mon", "tue", "wed", "thu", "fri", "sat"))}
-DOW_NAME_MAP["7"] = 0
 
 VALID_KINDS = ("daily", "weekly", "interval", "once", "cron")
 VALID_MODES = ("local", "api", "cloud")
@@ -76,6 +75,10 @@ MAX_TIMEOUT_MINUTES = 240
 MIN_MAX_STEPS = 1
 MAX_MAX_STEPS = 100
 MAX_PROMPT_CHARS = 16000
+MAX_PROMPT_FILE_BYTES = MAX_PROMPT_CHARS * 4
+MAX_LOG_BYTES = 2 * 1024 * 1024
+MAX_LOGS_PER_SCHEDULE = 30
+MAX_TOTAL_LOG_BYTES = 100 * 1024 * 1024
 MAX_NAME_CHARS = 80
 DEFAULT_STACK = "team"
 DEFAULT_MODE = "local"
@@ -125,6 +128,32 @@ def _scheduler_child_env() -> dict[str, str]:
         if key in os.environ:
             env[key] = os.environ[key]
     return env
+
+
+_BASE58 = r"[1-9A-HJ-NP-Za-km-z]"
+_PRIVATE_BLOCK = re.compile(
+    r"-----BEGIN (?:PGP )?PRIVATE KEY(?: BLOCK)?-----[\s\S]*?"
+    r"(?:-----END (?:PGP )?PRIVATE KEY(?: BLOCK)?-----|\Z)"
+    r"|(?:PuTTY-User-Key-File-[^\r\n]*|Private-Lines:[^\r\n]*)[\s\S]*?(?:Private-MAC:[^\r\n]*|\Z)"
+    r"|Private-MAC:[^\r\n]*", re.I,
+)
+_CREDENTIAL = re.compile(
+    r"(?<![\w-])((?:AccountKey|sig|token|access_token|api_key|secret|key|auth|password|passwd)"
+    r"""["']?[ \t]*[:=][ \t]*(?:\r?\n[ \t]*)?)"""
+    r"""(?:"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|[^\s"'&,;{}\[\]]+)""", re.I,
+)
+_PGPASS = re.compile(r"(?m)^(?:\\.|[^:\\\r\n])+:(?:\d+|\*|port):(?:(?:\\.|[^:\\\r\n])+:){2}[^\r\n]+")
+_PRIVATE_VALUE = re.compile(
+    rf"(?<!\w)(?:AGE-SECRET-KEY-1[a-zA-Z0-9]+|[5KL]{_BASE58}{{50,51}}(?!\w)|[xtyz]prv{_BASE58}{{16,}})"
+)
+
+
+def redact_credentials(text: str) -> str:
+    """Shared multiline credential filtering for diagnostics and scheduler output."""
+    text = _PRIVATE_BLOCK.sub("[REDACTED]", text)
+    text = _PGPASS.sub("[REDACTED]", text)
+    text = _PRIVATE_VALUE.sub("[REDACTED]", text)
+    return _CREDENTIAL.sub(r"\1[REDACTED]", text)
 
 
 _REDACT_PATTERNS: list[tuple[re.Pattern[str], str]] = [
@@ -212,22 +241,34 @@ _SECRET_ASSIGN_RE = re.compile(
 
 def _is_protected_prompt_path(path: Path) -> bool:
     """Return True if path looks like a secret file that should never be used as --prompt-file."""
-    norm = str(path).replace("\\", "/").lower()
-    parts = [p for p in norm.split("/") if p]
-    for seg in parts:
-        if seg == ".env.example":
-            continue
-        if seg in (".env", ".envrc", ".git-credentials") or seg.startswith(".env.") or seg.startswith(".git-credentials."):
-            return True
+    norm = str(path).replace("\\", "/").casefold()
+    norm = re.sub(r"^[a-z]:", "", norm)
+    parts = [p.split(":", 1)[0].rstrip(" .") for p in norm.split("/") if p]
+    if any(p.startswith((".env", ".git-credentials")) or p in (
+        ".gnupg", "private-keys-v1.d", ".password-store"
+    ) for p in parts):
+        return True
     name = parts[-1] if parts else ""
     parent = parts[-2] if len(parts) >= 2 else ""
+    if name in {
+        ".pgpass", "pgpass.conf", ".vault-token", "secring.gpg", "_netrc", ".rclone.conf",
+        ".s3cfg", ".boto", "api-profiles.json", "cloud-coder.env", "auth.json", "id.json",
+        "login data", "cookies", "local state", "web data", "logins.json", "key4.db",
+        "key3.db", "cookies.sqlite", "cert9.db",
+    } or name.startswith(("age-key", "terraform.tfstate")) or name.endswith(
+        (".tfvars", ".tfvars.json", ".ppk", ".agekey")
+    ):
+        return True
+    if (parent, name) in {
+        (".cargo", "credentials.toml"), ("age", "keys.txt"), (".m2", "settings.xml"),
+        (".nuget", "nuget.config"),
+    } or (parent == ".ssh" and name.startswith("id_")):
+        return True
     if parent in (".aws", ".kube") and (name in ("credentials", "config") or "config" in name):
         return True
     if parent == ".docker" and name == "config.json":
         return True
     if parent == "gh" and re.fullmatch(r"hosts\.ya?ml", name):
-        return True
-    if ".gnupg" in parts or "private-keys-v1.d" in parts:
         return True
     if name in (
         ".netrc", ".npmrc", ".pypirc", "credentials", "wallet.dat",
@@ -287,6 +328,9 @@ def _file_lock(path: Path, *, blocking: bool = True):
         held = {}
         _HELD_LOCKS.counts = held
     if held.get(key, 0) > 0:
+        if not blocking:
+            yield False
+            return
         held[key] += 1
         try:
             yield True
@@ -314,6 +358,8 @@ def _file_lock(path: Path, *, blocking: bool = True):
                 fcntl.flock(fd, mode)
                 acquired = True
             except BlockingIOError:
+                if blocking:
+                    raise
                 acquired = False
         elif msvcrt is not None:  # pragma: no cover - Windows
             mode = msvcrt.LK_LOCK if blocking else msvcrt.LK_NBLCK
@@ -362,122 +408,110 @@ def _active_sessions_dir() -> Path:
 
 @contextlib.contextmanager
 def register_active_session(project: Optional[Path] = None):
-    """Register a live interactive Harness session via an OS-held lock file.
-
-    When the session exits cleanly the lock is released and unlinked; if the process
-    crashes or is SIGKILLed, the OS releases the lock automatically so stale files
-    never block or falsely trigger `has_active_session()`.
-    """
-    sessions_dir = _active_sessions_dir()
-    lock_path: Optional[Path] = None
-    fd: Optional[int] = None
-    locked = False
+    """Publish only complete registrations. Windows cannot rename an open locked file."""
+    root = _active_sessions_dir()
+    token = secrets.token_hex(16)
+    path = root / f"session-{os.getpid()}-{token}.lock"
+    fd = None
+    published = None
+    temp = path if os.name == "nt" else root / f".registering-{token}"
     try:
-        sessions_dir.mkdir(parents=True, exist_ok=True)
-        if os.name != "nt":
-            with contextlib.suppress(OSError):
-                os.chmod(sessions_dir, 0o700)
-        lock_path = sessions_dir / f"session-{os.getpid()}-{secrets.token_hex(4)}.lock"
-        flags = os.O_CREAT | os.O_EXCL | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
-        fd = os.open(str(lock_path), flags, 0o600)
-        if fcntl is not None:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            locked = True
-        elif msvcrt is not None:  # pragma: no cover - Windows
-            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-            locked = True
-        else:  # pragma: no cover
-            locked = True
-        meta = json.dumps({
-            "pid": os.getpid(),
-            "project": str(project) if project is not None else "",
-            "started_at": _utc_now_iso(),
-        })
-        os.write(fd, meta.encode("utf-8"))
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with _file_lock(root / ".registration") if os.name == "nt" else contextlib.nullcontext():
+            fd = os.open(temp, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+            meta = json.dumps({
+                "magic": "harness-session-v1", "token": token, "pid": os.getpid(),
+                "uid": os.getuid() if os.name != "nt" else None,
+                "project": str(project or ""), "started_at": _utc_now_iso(),
+            }).encode()
+            if os.write(fd, meta) != len(meta):
+                raise OSError("Incomplete session registration")
+            if fcntl is not None:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                os.replace(temp, path)
+            else:  # Windows: lock beyond the metadata so the checker can read it.
+                os.lseek(fd, 65536, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            published = path
     except OSError:
         if fd is not None:
-            if locked:
-                if fcntl is not None:
-                    with contextlib.suppress(OSError):
-                        fcntl.flock(fd, fcntl.LOCK_UN)
-                elif msvcrt is not None:  # pragma: no cover - Windows
-                    with contextlib.suppress(OSError):
-                        os.lseek(fd, 0, os.SEEK_SET)
-                        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
-            with contextlib.suppress(OSError):
-                os.close(fd)
-            fd = None
-        if lock_path is not None:
-            with contextlib.suppress(OSError):
-                if not lock_path.is_symlink():
-                    lock_path.unlink()
-            lock_path = None
-        locked = False
-    try:
-        yield lock_path
-    finally:
-        if fd is not None:
-            if locked:
-                if fcntl is not None:
-                    with contextlib.suppress(OSError):
-                        fcntl.flock(fd, fcntl.LOCK_UN)
-                elif msvcrt is not None:  # pragma: no cover - Windows
-                    with contextlib.suppress(OSError):
-                        os.lseek(fd, 0, os.SEEK_SET)
-                        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
-            with contextlib.suppress(OSError):
-                os.close(fd)
-        if lock_path is not None:
-            with contextlib.suppress(OSError):
-                if not lock_path.is_symlink():
-                    lock_path.unlink()
-
-
-def has_active_session() -> bool:
-    """Return True if at least one live Harness interactive session holds a lock."""
-    sessions_dir = _active_sessions_dir()
-    if not sessions_dir.is_dir():
-        return False
-    found_live = False
-    for path in sessions_dir.glob("session-*.lock"):
-        if path.is_symlink():
-            continue
-        fd: Optional[int] = None
-        try:
-            flags = os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
-            fd = os.open(str(path), flags)
-            if fcntl is not None:
-                try:
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except BlockingIOError:
-                    found_live = True
-                    break
-                else:
-                    with contextlib.suppress(OSError):
-                        fcntl.flock(fd, fcntl.LOCK_UN)
-            elif msvcrt is not None:  # pragma: no cover - Windows
-                try:
-                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-                except OSError:
-                    found_live = True
-                    break
-                else:
-                    with contextlib.suppress(OSError):
-                        os.lseek(fd, 0, os.SEEK_SET)
-                        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
-            # Lock succeeded -> stale file left behind by a dead process; clean it up.
             os.close(fd)
             fd = None
             with contextlib.suppress(OSError):
-                if not path.is_symlink():
-                    path.unlink()
-        except OSError:
-            continue
+                temp.unlink()
+    try:
+        yield published
+    finally:
+        if fd is not None:
+            os.close(fd)
+            with contextlib.suppress(OSError):
+                path.unlink()
+
+
+def _live_pid(pid: int) -> bool:
+    if os.name == "nt":  # os.kill(pid, 0) terminates processes on Windows.
+        import ctypes
+        from ctypes import wintypes
+
+        kernel = ctypes.WinDLL("kernel32")
+        kernel.OpenProcess.restype = wintypes.HANDLE
+        handle = kernel.OpenProcess(0x100000, False, pid)  # SYNCHRONIZE
+        if not handle:
+            return False
+        try:
+            return kernel.WaitForSingleObject(wintypes.HANDLE(handle), 0) == 258  # WAIT_TIMEOUT
         finally:
-            if fd is not None:
-                with contextlib.suppress(OSError):
+            kernel.CloseHandle(wintypes.HANDLE(handle))
+    try:
+        os.kill(pid, 0)
+        return True
+    except (OSError, OverflowError):
+        return False
+
+
+def has_active_session() -> bool:
+    """Require both an OS-held lock and a matching live Harness registration."""
+    root = _active_sessions_dir()
+    if not root.is_dir():
+        return False
+    with _file_lock(root / ".registration") if os.name == "nt" else contextlib.nullcontext():
+        for path in root.glob("session-*.lock"):
+            try:
+                if path.is_symlink():
+                    continue
+                fd = os.open(path, os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+                try:
+                    info = os.fstat(fd)
+                    uid = os.getuid() if os.name != "nt" else None
+                    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                            or (uid is not None and info.st_uid != uid)):
+                        continue
+                    if fcntl is None:
+                        os.lseek(fd, 65536, os.SEEK_SET)
+                    try:
+                        if fcntl is not None:
+                            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        else:
+                            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                    except (BlockingIOError, PermissionError):
+                        os.lseek(fd, 0, os.SEEK_SET)
+                        meta = json.loads(os.read(fd, 65536))
+                        if not isinstance(meta, dict):
+                            continue
+                        pid, token = meta.get("pid"), meta.get("token")
+                        if (meta.get("magic") == "harness-session-v1" and meta.get("uid") == uid
+                                and type(pid) is int and pid > 0 and isinstance(token, str)
+                                and re.fullmatch("[a-f0-9]{32}", token)
+                                and path.name == f"session-{pid}-{token}.lock" and _live_pid(pid)):
+                            return True
+                        continue
+                finally:
                     os.close(fd)
-    return found_live
+                if os.path.samestat(info, path.lstat()):
+                    path.unlink()  # Stale, unlocked registration.
+            except (OSError, ValueError):
+                continue
+    return False
 
 
 # ---------------------------------------------------------------------------
@@ -557,7 +591,7 @@ def redact_output(text: str, extra_keys: Optional[list[str]] = None) -> str:
     """Redact API keys, tokens, private keys, CLI secrets, cookies, and transformed keys."""
     if not text:
         return ""
-    out = text
+    out = redact_credentials(text)
     keys = _load_key_literals()
     if extra_keys:
         keys = sorted(set(keys) | {k for k in extra_keys if k and len(k) >= 6}, key=len, reverse=True)
@@ -583,27 +617,73 @@ def redact_output(text: str, extra_keys: Optional[list[str]] = None) -> str:
     return _SECRET_ASSIGN_RE.sub(_sub_assign, out)
 
 
+_LOG_NAME = re.compile(r"([a-z0-9][a-z0-9_-]{0,47})-\d{8}-\d{6}(?:-[0-9a-f]{8,32})?\.log")
+_TRUNCATION = "\n[Harness log truncated at size limit]\n"
+
+
+def write_log(fh, text: str) -> None:
+    """Reserve room for one notice even when reopening the log."""
+    fh.flush()
+    remaining = MAX_LOG_BYTES - os.fstat(fh.fileno()).st_size
+    budget = remaining - len(_TRUNCATION)
+    if budget < 0:
+        return
+    data = text.encode("utf-8", errors="replace")
+    if len(data) > budget:
+        text = data[:budget].decode("utf-8", errors="ignore") + _TRUNCATION
+    fh.write(text)
+    fh.flush()
+
+
+def _schedule_logs():
+    for path in SCHEDULE_LOGS_DIR.glob("*.log"):
+        match = _LOG_NAME.fullmatch(path.name)
+        if not match and path.name != "cron.log":
+            continue
+        try:
+            info = path.lstat()
+        except OSError:
+            continue
+        if stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+            yield info.st_mtime_ns, path, info.st_size, match[1] if match else None
+
+
+def prune_schedule_logs() -> None:
+    counts = {}
+    total = 0
+    for _, path, size, sid in sorted(_schedule_logs(), reverse=True):
+        counts[sid] = counts.get(sid, 0) + 1
+        if counts[sid] > MAX_LOGS_PER_SCHEDULE or total + size > MAX_TOTAL_LOG_BYTES:
+            with contextlib.suppress(OSError):
+                path.unlink()
+        else:
+            total += size
+
+
 def make_schedule_log_path(schedule_id: str) -> Path:
-    if not VALID_ID_RE.match(schedule_id):
+    if not VALID_ID_RE.fullmatch(schedule_id):
         raise ValueError(f"Invalid schedule id: {schedule_id!r}")
     SCHEDULE_LOGS_DIR.mkdir(parents=True, exist_ok=True)
     if os.name != "nt":
         with contextlib.suppress(OSError):
             os.chmod(SCHEDULE_LOGS_DIR, 0o700)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
-    return SCHEDULE_LOGS_DIR / f"{schedule_id}-{stamp}-{secrets.token_hex(4)}.log"
+    while True:
+        path = SCHEDULE_LOGS_DIR / f"{schedule_id}-{stamp}-{secrets.token_hex(8)}.log"
+        try:
+            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError:
+            continue
+        os.close(fd)
+        prune_schedule_logs()
+        return path
 
 
 def latest_schedule_log(schedule_id: str) -> Optional[Path]:
-    if not VALID_ID_RE.match(schedule_id) or not SCHEDULE_LOGS_DIR.is_dir():
+    if not VALID_ID_RE.fullmatch(schedule_id):
         return None
-    matches = [
-        p for p in SCHEDULE_LOGS_DIR.glob(f"{schedule_id}-*.log")
-        if p.is_file() and not p.is_symlink()
-    ]
-    if not matches:
-        return None
-    return max(matches, key=lambda p: (p.name, p.stat().st_mtime_ns))
+    matches = ((mtime, path) for mtime, path, _, sid in _schedule_logs() if sid == schedule_id)
+    return max(matches, default=(0, None))[1]
 
 
 def read_schedule_log(schedule_id: str, lines: int = 120) -> tuple[Optional[Path], str]:
@@ -612,13 +692,13 @@ def read_schedule_log(schedule_id: str, lines: int = 120) -> tuple[Optional[Path
         return None, ""
     try:
         st = os.lstat(path)
-        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
             return None, ""
-        text = path.read_text(encoding="utf-8", errors="replace")
+        with path.open("rb") as fh:
+            text = fh.read(MAX_LOG_BYTES).decode("utf-8", errors="replace")
     except OSError:
         return path, ""
-    tail_lines = text.splitlines()[-max(1, lines):]
-    return path, redact_output("\n".join(tail_lines))
+    return path, "\n".join(redact_output(text).splitlines()[-max(1, lines):])
 
 
 # ---------------------------------------------------------------------------
@@ -721,6 +801,8 @@ def _validate_cron_field(field: str, min_v: int, max_v: int, *, is_dow: bool = F
         if rng == "*":
             continue
         bounds = rng.split("-")
+        if len(step_parts) == 2 and len(bounds) != 2:
+            raise ValueError("Cron steps require a wildcard or range.")
         if len(bounds) > 2:
             raise ValueError(f"Invalid range '{rng}' in cron field '{field}'.")
         for b in bounds:
@@ -734,8 +816,6 @@ def _validate_cron_field(field: str, min_v: int, max_v: int, *, is_dow: bool = F
         if len(bounds) == 2:
             lo = DOW_NAME_MAP[bounds[0].lower()] if is_dow and bounds[0].lower() in DOW_NAME_MAP else int(bounds[0])
             hi = DOW_NAME_MAP[bounds[1].lower()] if is_dow and bounds[1].lower() in DOW_NAME_MAP else int(bounds[1])
-            if is_dow and bounds[1] == "7":
-                hi = 7
             if lo > hi:
                 raise ValueError(f"Range start exceeds end in cron field '{field}'.")
     return tok
@@ -790,6 +870,12 @@ def _validate_schedule_spec(spec: dict) -> dict:
     return out
 
 
+def _boolean(value: bool, field: str) -> bool:
+    if not isinstance(value, bool):
+        raise ValueError(f"{field} must be a boolean.")
+    return value
+
+
 def validate_schedule(entry: dict, *, allowed_stacks: Optional[set[str]] = None) -> dict:
     """Validate and normalize a schedule dictionary."""
     if not isinstance(entry, dict):
@@ -803,8 +889,10 @@ def validate_schedule(entry: dict, *, allowed_stacks: Optional[set[str]] = None)
     if not name or len(name) > MAX_NAME_CHARS or _has_control_chars(name):
         raise ValueError(f"Schedule name must be 1-{MAX_NAME_CHARS} single-line characters.")
 
-    enabled = bool(entry.get("enabled", True))
-    approved = bool(entry.get("approved", True))
+    enabled = _boolean(entry.get("enabled", True), "enabled")
+    approved = _boolean(entry.get("approved", True), "approved")
+    if "revision" in entry and (type(entry["revision"]) is not int or entry["revision"] < 0):
+        raise ValueError("Invalid schedule revision.")
     created_by = "agent" if entry.get("created_by") == "agent" else "owner"
     sched = _validate_schedule_spec(entry.get("schedule") or {})
 
@@ -822,7 +910,7 @@ def validate_schedule(entry: dict, *, allowed_stacks: Optional[set[str]] = None)
     if len(prompt) > MAX_PROMPT_CHARS:
         raise ValueError(f"Task prompt exceeds maximum length of {MAX_PROMPT_CHARS} characters.")
 
-    stack = str(entry.get("stack") or DEFAULT_STACK).strip()
+    stack = str(entry.get("stack", DEFAULT_STACK)).strip()
     if _has_control_chars(stack) or not stack:
         raise ValueError("Invalid stack id.")
     if allowed_stacks is not None and stack not in allowed_stacks:
@@ -878,6 +966,7 @@ def validate_schedule(entry: dict, *, allowed_stacks: Optional[set[str]] = None)
         "enabled": enabled,
         "approved": approved,
         "created_by": created_by,
+        **({"revision": entry["revision"]} if "revision" in entry else {}),
         "schedule": sched,
         "project": project,
         "prompt": prompt,
@@ -972,13 +1061,14 @@ def _read_store_unlocked() -> tuple[bool, list[dict]]:
                 f"Duplicate schedule id '{clean['id']}' in {SCHEDULES_FILE}. Leaving file untouched."
             )
         seen.add(clean["id"])
+        clean.setdefault("revision", 0)  # Legacy records gain a token on their first update.
         out.append(clean)
     return raw_enabled, out
 
 
 def _write_store_unlocked(scheduler_enabled: bool, schedules: list[dict]) -> None:
     payload = json.dumps(
-        {"version": 1, "scheduler_enabled": bool(scheduler_enabled), "schedules": schedules},
+        {"version": 1, "scheduler_enabled": _boolean(scheduler_enabled, "scheduler_enabled"), "schedules": schedules},
         indent=2,
     ) + "\n"
     _atomic_write(SCHEDULES_FILE, payload, 0o600)
@@ -995,7 +1085,7 @@ def is_scheduler_enabled() -> bool:
 
 
 def set_scheduler_enabled(enabled: bool) -> bool:
-    new_val = bool(enabled)
+    new_val = _boolean(enabled, "scheduler_enabled")
     with _file_lock(SCHEDULES_FILE):
         _old_val, existing = _read_store_unlocked()
         _write_store_unlocked(new_val, existing)
@@ -1006,18 +1096,56 @@ def load_schedules() -> list[dict]:
     return _read_schedules_unlocked()
 
 
+def _validate_for_save(entry: dict, allowed_stacks: Optional[set[str]] = None) -> dict:
+    from harness_cli import get_all_stacks
+
+    available = set(get_all_stacks())
+    if allowed_stacks is not None:
+        available.intersection_update(allowed_stacks)
+    clean = validate_schedule(entry, allowed_stacks=available)
+    backend = detect_scheduler_backend()
+    if backend == "cron":
+        compile_cron5(clean["schedule"])
+    elif backend == "systemd":
+        compile_systemd_timer_lines(clean["schedule"])
+    elif backend == "windows":
+        compile_windows_task_xml(clean, sys.executable, Path(__file__).with_name("harness_cli.py"))
+    return clean
+
+
+def _check_revision(item: dict, expected: Optional[int]) -> None:
+    if item["revision"] != expected:
+        raise ValueError(f"Schedule '{item['id']}' changed. Reload before saving.")
+
+
+def _prepare_update(entry: dict, current: Optional[dict], allowed_stacks: Optional[set[str]]) -> dict:
+    clean = _validate_for_save(entry, allowed_stacks)
+    if current is None:
+        if "revision" in clean:
+            raise ValueError(f"Schedule '{clean['id']}' was deleted. Reload before saving.")
+        # A recreated ID must not accept a stale revision from its previous incarnation.
+        clean["revision"] = secrets.randbits(63) + 1
+    else:
+        _check_revision(current, clean.get("revision"))
+        clean["revision"] = current["revision"] + 1
+        clean["created_at"] = current["created_at"]
+    clean["updated_at"] = _utc_now_iso()
+    return clean
+
+
 def save_schedules(schedules: list[dict], *, allowed_stacks: Optional[set[str]] = None) -> None:
-    cleaned: list[dict] = []
-    seen: set[str] = set()
-    for item in schedules:
-        clean = validate_schedule(item, allowed_stacks=allowed_stacks)
-        if clean["id"] in seen:
-            raise ValueError(f"Duplicate schedule id: '{clean['id']}'.")
-        seen.add(clean["id"])
-        cleaned.append(clean)
     with _file_lock(SCHEDULES_FILE):
-        master_on, _existing = _read_store_unlocked()
-        _write_store_unlocked(master_on, cleaned)
+        master_on, existing = _read_store_unlocked()
+        current = {s["id"]: s for s in existing}
+        cleaned = {}
+        for item in schedules:
+            sid = str(item.get("id", "")).strip()
+            if sid in cleaned:
+                raise ValueError(f"Duplicate schedule id: '{sid}'.")
+            cleaned[sid] = _prepare_update(item, current.get(sid), allowed_stacks)
+        if current.keys() - cleaned.keys():
+            raise ValueError("Schedules changed. Reload before saving or use delete_schedule.")
+        _write_store_unlocked(master_on, list(cleaned.values()))
 
 
 def get_schedule(schedule_id: str) -> Optional[dict]:
@@ -1030,66 +1158,83 @@ def get_schedule(schedule_id: str) -> Optional[dict]:
 def upsert_schedule(entry: dict, *, allowed_stacks: Optional[set[str]] = None) -> dict:
     with _file_lock(SCHEDULES_FILE):
         master_on, existing = _read_store_unlocked()
-        now = _utc_now_iso()
         merged = dict(entry)
         sid = str(merged.get("id") or "").strip()
         if not sid:
             sid = slugify_schedule_id(str(merged.get("name") or "task"), [s["id"] for s in existing])
             merged["id"] = sid
         idx = next((i for i, s in enumerate(existing) if s["id"] == sid), None)
-        if idx is not None:
-            merged["created_at"] = existing[idx].get("created_at") or now
-        else:
-            merged.setdefault("created_at", now)
-        merged["updated_at"] = now
-        clean = validate_schedule(merged, allowed_stacks=allowed_stacks)
-        if idx is not None:
-            existing[idx] = clean
-        else:
+        clean = _prepare_update(merged, existing[idx] if idx is not None else None, allowed_stacks)
+        if idx is None:
             existing.append(clean)
+        else:
+            existing[idx] = clean
         _write_store_unlocked(master_on, existing)
         return clean
 
 
-def delete_schedule(schedule_id: str) -> bool:
+def save_and_sync(entry: dict, *, harness_cli_path: Optional[Path] = None,
+                  allowed_stacks: Optional[set[str]] = None) -> tuple[dict, dict]:
+    """Serialize validation, save and sync. Roll back a failed creation before releasing the lock."""
     with _file_lock(SCHEDULES_FILE):
-        master_on, existing = _read_store_unlocked()
-        remaining = [s for s in existing if s["id"] != schedule_id]
-        if len(remaining) == len(existing):
-            return False
-        _write_store_unlocked(master_on, remaining)
-        return True
+        saved = upsert_schedule(entry, allowed_stacks=allowed_stacks)
+        try:
+            result = sync_os_scheduler(harness_cli_path=harness_cli_path)
+            # Sync may have expired a past one-shot and advanced its revision.
+            if saved["schedule"]["kind"] == "once":
+                saved = get_schedule(saved["id"])
+            if (result["backend"] != "none" and result.get("scheduler_enabled", True)
+                    and saved["enabled"] and saved["approved"] and saved["id"] not in result["synced"]):
+                raise RuntimeError("Schedule sync failed: " + "; ".join(result.get("warnings") or []))
+        except Exception:
+            if "revision" not in entry:
+                delete_schedule(saved["id"])
+            elif saved["enabled"]:
+                set_schedule_enabled(saved["id"], False, revision=saved["revision"])
+            raise
+        return saved, result
 
 
-def set_schedule_enabled(schedule_id: str, enabled: bool) -> dict:
+def delete_schedule(schedule_id: str, *, revision: Optional[int] = None) -> bool:
     with _file_lock(SCHEDULES_FILE):
         master_on, existing = _read_store_unlocked()
-        for idx, item in enumerate(existing):
+        for item in existing:
             if item["id"] == schedule_id:
-                updated = dict(item)
-                updated["enabled"] = bool(enabled)
-                updated["updated_at"] = _utc_now_iso()
-                existing[idx] = updated
+                if revision is not None:
+                    _check_revision(item, revision)
+                existing.remove(item)
                 _write_store_unlocked(master_on, existing)
-                return updated
+                return True
+        return False
+
+
+def set_schedule_enabled(schedule_id: str, enabled: bool, *, revision: Optional[int] = None) -> dict:
+    with _file_lock(SCHEDULES_FILE):
+        master_on, existing = _read_store_unlocked()
+        for item in existing:
+            if item["id"] == schedule_id:
+                if revision is not None:
+                    _check_revision(item, revision)
+                if _boolean(enabled, "enabled"):
+                    if not item["approved"]:
+                        raise ValueError("Schedule is pending owner approval.")
+                    _validate_for_save(item)
+                item.update(enabled=enabled, updated_at=_utc_now_iso(), revision=item["revision"] + 1)
+                _write_store_unlocked(master_on, existing)
+                return item
     raise ValueError(f"Schedule '{schedule_id}' not found.")
 
 
-def approve_schedule(schedule_id: str, *, enable: bool = True) -> dict:
-    """Mark an agent-created schedule as owner-approved (and optionally enabled)."""
+def approve_schedule(schedule_id: str, *, enable: bool = True, revision: Optional[int] = None) -> dict:
+    """Approve only the version the owner reviewed."""
     with _file_lock(SCHEDULES_FILE):
-        master_on, existing = _read_store_unlocked()
-        for idx, item in enumerate(existing):
-            if item["id"] == schedule_id:
-                updated = dict(item)
-                updated["approved"] = True
-                if enable:
-                    updated["enabled"] = True
-                updated["updated_at"] = _utc_now_iso()
-                existing[idx] = updated
-                _write_store_unlocked(master_on, existing)
-                return updated
-    raise ValueError(f"Schedule '{schedule_id}' not found.")
+        item = get_schedule(schedule_id)
+        if item is None:
+            raise ValueError(f"Schedule '{schedule_id}' not found.")
+        if revision is not None:
+            _check_revision(item, revision)
+        item.update(approved=True, enabled=_boolean(enable, "enable"))
+        return upsert_schedule(item)
 
 
 def load_schedule_state() -> dict:
@@ -1112,16 +1257,31 @@ def _update_schedule_state(schedule_id: str, fields: dict) -> None:
         _atomic_write(SCHEDULE_STATE_FILE, payload, 0o600)
 
 
-def record_run_start(schedule_id: str, pid: int, log_path: Optional[Path]) -> None:
+def record_run_start(schedule_id: str, pid: int, log_path: Optional[Path], *,
+                     status: str = "running", launch_token: str = "") -> None:
     _update_schedule_state(
         schedule_id,
         {
-            "status": "running",
+            "status": status,
+            "launch_token": launch_token,
             "last_started_at": _utc_now_iso(),
             "pid": int(pid),
             "last_log": str(log_path) if log_path is not None else "",
         },
     )
+
+
+def claim_window_launch(schedule_id: str, token: str, *, cancel: bool = False) -> bool:
+    """A late terminal must not run after its parent has timed out."""
+    with _file_lock(SCHEDULE_STATE_FILE):
+        state = load_schedule_state().get(schedule_id, {})
+        if state.get("launch_token") != token or state.get("status") != "launching":
+            return False
+        if cancel:
+            record_run_finish(schedule_id, 1, 0, None, "Terminal launch timed out")
+        else:
+            _update_schedule_state(schedule_id, {"status": "queued", "pid": os.getpid()})
+        return True
 
 
 def record_run_finish(
@@ -1206,45 +1366,32 @@ def _systemd_quote(arg: str) -> str:
     return f'"{escaped}"'
 
 
+def _expand_cron_field(field: str, low: int, high: int) -> list[int]:
+    """Expand validated ranges before mapping weekday 7 to Sunday."""
+    values = set()
+    for part in field.lower().split(","):
+        base, _, step = part.partition("/")
+        if base == "*":
+            start, end = low, high
+        else:
+            bounds = [DOW_NAME_MAP[b] if b in DOW_NAME_MAP else int(b) for b in base.split("-")]
+            start, end = bounds[0], bounds[-1]
+        values.update(range(start, end + 1, int(step or 1)))
+    return sorted(values)
+
+
 def _cron_dow_to_systemd(field: str) -> str:
-    parts_out: list[str] = []
-    for part in field.split(","):
-        step = ""
-        if "/" in part:
-            part, step = part.split("/", 1)
-            step = "/" + step
-
-        def _conv(tok: str) -> str:
-            low = tok.lower()
-            if low in DOW_NAME_MAP:
-                return CRON_DOW_TO_SYSTEMD[DOW_NAME_MAP[low]]
-            return CRON_DOW_TO_SYSTEMD[int(tok)]
-
-        if part == "*":
-            parts_out.append("*" + step)
-        elif "-" in part:
-            a, b = part.split("-", 1)
-            parts_out.append(f"{_conv(a)}..{_conv(b)}{step}")
-        else:
-            parts_out.append(f"{_conv(part)}{step}")
-    return ",".join(parts_out)
+    days = sorted({d % 7 for d in _expand_cron_field(field, 0, 7)})
+    if len(days) == 7:
+        return ""
+    labels = [CRON_DOW_TO_SYSTEMD[d] for d in days]
+    if len(days) > 1 and days[0] > 0 and days[-1] - days[0] == len(days) - 1:
+        return f"{labels[0]}..{labels[-1]}"
+    return ",".join(labels)
 
 
-def _cron_num_to_systemd(field: str) -> str:
-    parts_out: list[str] = []
-    for part in field.split(","):
-        step = ""
-        if "/" in part:
-            part, step = part.split("/", 1)
-            step = "/" + step
-        if part == "*":
-            parts_out.append("*" + step)
-        elif "-" in part:
-            a, b = part.split("-", 1)
-            parts_out.append(f"{a}..{b}{step}")
-        else:
-            parts_out.append(f"{part}{step}")
-    return ",".join(parts_out)
+def _cron_num_to_systemd(field: str, low: int, high: int) -> str:
+    return "*" if field == "*" else ",".join(map(str, _expand_cron_field(field, low, high)))
 
 
 def compile_systemd_timer_lines(spec: dict) -> list[str]:
@@ -1272,20 +1419,19 @@ def compile_systemd_timer_lines(spec: dict) -> list[str]:
         return ["OnBootSec=1min", f"OnUnitActiveSec={mins}m"]
     if kind == "cron":
         minute, hour, dom, month, dow = parse_cron5(spec["cron"])
-        sm = _cron_num_to_systemd(minute)
-        sh = _cron_num_to_systemd(hour)
-        sd = _cron_num_to_systemd(dom)
-        smo = _cron_num_to_systemd(month)
-        if dom != "*" and dow != "*":
-            sdow = _cron_dow_to_systemd(dow)
+        sm = _cron_num_to_systemd(minute, 0, 59)
+        sh = _cron_num_to_systemd(hour, 0, 23)
+        sd = _cron_num_to_systemd(dom, 1, 31)
+        smo = _cron_num_to_systemd(month, 1, 12)
+        days = _cron_dow_to_systemd(dow)
+        prefix = days + " " if days else ""
+        if not dom.startswith("*") and not dow.startswith("*"):
+            # Cron uses OR when neither day field starts with a wildcard.
             return [
                 f"OnCalendar=*-{smo}-{sd} {sh}:{sm}:00",
-                f"OnCalendar={sdow} *-{smo}-* {sh}:{sm}:00",
+                f"OnCalendar={prefix}*-{smo}-* {sh}:{sm}:00",
             ]
-        if dow != "*":
-            sdow = _cron_dow_to_systemd(dow)
-            return [f"OnCalendar={sdow} *-{smo}-* {sh}:{sm}:00"]
-        return [f"OnCalendar=*-{smo}-{sd} {sh}:{sm}:00"]
+        return [f"OnCalendar={prefix}*-{smo}-{sd} {sh}:{sm}:00"]
     raise ValueError(f"Unsupported schedule kind: {kind}")
 
 
@@ -1327,13 +1473,28 @@ def compile_systemd_timer(schedule: dict) -> str:
 
 
 def _is_managed_unit(path: Path) -> bool:
-    if path.is_symlink() or not path.is_file():
-        return False
     try:
-        head = path.read_text(encoding="utf-8", errors="ignore")[:256]
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            return False
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+        try:
+            opened = os.fstat(fd)
+            return (os.path.samestat(info, opened) and opened.st_nlink == 1
+                    and SYSTEMD_MARKER.encode() in os.read(fd, 512).splitlines())
+        finally:
+            os.close(fd)
     except OSError:
         return False
-    return SYSTEMD_MARKER in head
+
+
+def _check_unit_collision(path: Path) -> None:
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return
+    if not _is_managed_unit(path):
+        raise RuntimeError(f"Refusing to overwrite unmanaged or unsafe systemd unit: {path}")
 
 
 def _sync_systemd(
@@ -1360,12 +1521,6 @@ def _sync_systemd(
         except ValueError as exc:
             warnings.append(f"compile {sid}: {exc}")
 
-    for sid, (svc_text, tmr_text) in compiled.items():
-        svc_path = unit_dir / f"harness-schedule-{sid}.service"
-        tmr_path = unit_dir / f"harness-schedule-{sid}.timer"
-        _atomic_write(svc_path, svc_text, 0o644)
-        _atomic_write(tmr_path, tmr_text, 0o644)
-
     target_ids = set(compiled)
     existing_managed: set[str] = set()
     for p in unit_dir.glob("harness-schedule-*.timer"):
@@ -1374,6 +1529,16 @@ def _sync_systemd(
     for p in unit_dir.glob("harness-schedule-*.service"):
         if _is_managed_unit(p):
             existing_managed.add(p.name[len("harness-schedule-") : -len(".service")])
+
+    # Preflight both halves of every pair before changing files or stopping timers.
+    for sid in sorted(target_ids | existing_managed):
+        for suffix in ("service", "timer"):
+            _check_unit_collision(unit_dir / f"harness-schedule-{sid}.{suffix}")
+    for sid, pair in compiled.items():
+        for suffix, content in zip(("service", "timer"), pair):
+            path = unit_dir / f"harness-schedule-{sid}.{suffix}"
+            _check_unit_collision(path)
+            _atomic_write(path, content, 0o644)
 
     stale_ids = sorted(existing_managed - target_ids)
     for sid in stale_ids:
@@ -1410,7 +1575,7 @@ def _sync_systemd(
         env=child_env,
     )
     if reload_res.returncode != 0:
-        warnings.append(f"systemctl daemon-reload failed: {reload_res.stderr.strip()}")
+        raise RuntimeError(f"systemctl daemon-reload failed: {reload_res.stderr.strip()}")
     if stale_ids:
         subprocess.run(
             ["systemctl", "--user", "reset-failed"],
@@ -1531,6 +1696,9 @@ def _update_crontab_block(existing: str, managed_lines: list[str]) -> str:
     lines = existing.splitlines()
     kept: list[str] = []
     inside = False
+    markers = [line.strip() for line in lines if line.strip() in (CRON_BEGIN, CRON_END)]
+    if markers and markers != [CRON_BEGIN, CRON_END]:
+        raise RuntimeError("Unbalanced or duplicate Harness crontab markers. Leaving crontab unchanged.")
     for line in lines:
         stripped = line.strip()
         if stripped == CRON_BEGIN:
@@ -1547,7 +1715,10 @@ def _update_crontab_block(existing: str, managed_lines: list[str]) -> str:
         if kept:
             kept.append("")
         kept.append(CRON_BEGIN)
-        kept.extend(managed_lines)
+        for line in managed_lines:
+            if _has_control_chars(line):
+                raise ValueError("Invalid control character in crontab command.")
+            kept.append(line.replace("%", r"\%"))
         kept.append(CRON_END)
     return ("\n".join(kept) + "\n") if kept else ""
 
@@ -1600,6 +1771,8 @@ def _win_build_cron_trigger(expr: str) -> ET.Element:
     today = datetime.now().strftime("%Y-%m-%d")
     if minute.startswith("*/") and hour == dom == month == dow == "*":
         step = int(minute[2:])
+        if 60 % step:
+            raise ValueError("Cron minutes must divide the hour on Windows.")
         trig = ET.Element("TimeTrigger")
         ET.SubElement(trig, "StartBoundary").text = f"{today}T00:00:00"
         rep = ET.SubElement(trig, "Repetition")
@@ -1609,6 +1782,8 @@ def _win_build_cron_trigger(expr: str) -> ET.Element:
         return trig
     if minute.isdigit() and hour.startswith("*/") and dom == month == dow == "*":
         step = int(hour[2:])
+        if 24 % step:
+            raise ValueError("Cron hours must divide the day on Windows.")
         trig = ET.Element("TimeTrigger")
         ET.SubElement(trig, "StartBoundary").text = f"{today}T00:{int(minute):02d}:00"
         rep = ET.SubElement(trig, "Repetition")
@@ -1641,24 +1816,8 @@ def _win_build_cron_trigger(expr: str) -> ET.Element:
 
 
 def _expand_cron_dow_names(field: str) -> list[str]:
-    names: list[str] = []
-    idx_to_day = ("sun", "mon", "tue", "wed", "thu", "fri", "sat")
-    for part in field.split(","):
-        if "-" in part:
-            a_s, b_s = part.split("-", 1)
-            a = DOW_NAME_MAP[a_s.lower()] if a_s.lower() in DOW_NAME_MAP else int(a_s)
-            b = DOW_NAME_MAP[b_s.lower()] if b_s.lower() in DOW_NAME_MAP else int(b_s)
-            if b == 7 and b_s == "7":
-                b = 7
-            for k in range(a, b + 1):
-                names.append(idx_to_day[k % 7])
-        else:
-            k = DOW_NAME_MAP[part.lower()] if part.lower() in DOW_NAME_MAP else int(part)
-            names.append(idx_to_day[k % 7])
-    seen: set[str] = set()
-    out = [d for d in names if not (d in seen or seen.add(d))]
-    out.sort(key=VALID_DAYS.index)
-    return out
+    days = {CRON_DOW_TO_SYSTEMD[d].lower() for d in _expand_cron_field(field, 0, 7)}
+    return [day for day in VALID_DAYS if day in days]
 
 
 def _win_quote_arg(value: str) -> str:
@@ -1819,13 +1978,18 @@ def sync_os_scheduler(
         chosen = detect_scheduler_backend(backend)
         if schedules is None:
             master_from_store, all_scheds = _read_store_unlocked()
+            expired = [s for s in all_scheds if s["enabled"] and is_once_expired(s["schedule"])]
+            if expired:
+                for item in expired:
+                    item.update(enabled=False, updated_at=_utc_now_iso(), revision=item["revision"] + 1)
+                _write_store_unlocked(master_from_store, all_scheds)
         else:
             master_from_store = None
             all_scheds = [validate_schedule(s) for s in schedules]
         if scheduler_enabled is None:
             master_on = is_scheduler_enabled() if master_from_store is None else master_from_store
         else:
-            master_on = bool(scheduler_enabled)
+            master_on = _boolean(scheduler_enabled, "scheduler_enabled")
         runnable = [s for s in all_scheds if s["enabled"] and s.get("approved", True)]
         saved_enabled = len(runnable)
         if chosen == "none":
@@ -1876,6 +2040,13 @@ def preview_os_trigger(spec: dict, backend: str = "auto") -> str:
         return describe_schedule(spec)
     except ValueError as exc:
         return f"Warning: {exc}"
+
+
+def is_once_expired(spec: dict, now: Optional[datetime] = None) -> bool:
+    # Allow the whole trigger minute for scheduler dispatch.
+    if spec.get("kind") != "once":
+        return False
+    return f"{spec['date']} {spec['time']}" < (now or datetime.now()).strftime("%Y-%m-%d %H:%M")
 
 
 def is_once_due_today(spec: dict, now: Optional[datetime] = None) -> bool:
@@ -1963,7 +2134,7 @@ def _add_common_flags(p: argparse.ArgumentParser, *, is_edit: bool = False) -> N
         p.add_argument("--disabled", action="store_true", help="Create schedule in disabled state")
 
 
-def _read_prompt_arg(args: argparse.Namespace) -> Optional[str]:
+def _read_prompt_arg(args: argparse.Namespace, *, scope: Optional[Path] = None) -> Optional[str]:
     if args.prompt is not None and args.prompt_file is not None:
         raise ValueError("Pass either --prompt or --prompt-file, not both.")
     if args.prompt_file is not None:
@@ -1973,19 +2144,29 @@ def _read_prompt_arg(args: argparse.Namespace) -> Optional[str]:
         resolved = p.resolve()
         if _is_protected_prompt_path(p) or _is_protected_prompt_path(resolved):
             raise ValueError(f"Refusing to read prompt from protected secret file: {p}")
-        if not p.is_file():
-            raise ValueError(f"Prompt file not found: {p}")
+        if scope is not None and not resolved.is_relative_to(scope):
+            raise ValueError("Agent prompt files must be inside the current project.")
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        fd = os.open(resolved, flags | getattr(os, "O_BINARY", 0))
         try:
-            st = os.lstat(p)
-        except OSError as exc:
-            raise ValueError(f"Cannot inspect prompt file '{p}': {exc}") from exc
-        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-            raise ValueError(f"Prompt file must be a regular non-symlink file: {p}")
-        if st.st_nlink > 1:
-            raise ValueError(f"Refusing hard-linked prompt file: {p}")
-        if st.st_size > MAX_PROMPT_CHARS * 4:
-            raise ValueError(f"Prompt file exceeds maximum allowed size: {p}")
-        text = p.read_text(encoding="utf-8")
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+                raise ValueError(f"Prompt file must be regular and not hard-linked: {p}")
+            if st.st_size > MAX_PROMPT_FILE_BYTES:
+                raise ValueError(f"Prompt file exceeds maximum allowed size: {p}")
+            if resolved.resolve() != resolved or not os.path.samestat(st, resolved.lstat()):
+                raise ValueError("Prompt file changed while opening it.")
+            data = bytearray()
+            while len(data) <= MAX_PROMPT_FILE_BYTES:
+                block = os.read(fd, MAX_PROMPT_FILE_BYTES + 1 - len(data))
+                if not block:
+                    break
+                data.extend(block)
+            if len(data) > MAX_PROMPT_FILE_BYTES:
+                raise ValueError(f"Prompt file exceeds maximum allowed size: {p}")
+            text = data.decode("utf-8")
+        finally:
+            os.close(fd)
         if redact_output(text) != text:
             raise ValueError(
                 "Prompt file appears to contain secret/credential material; remove secrets before scheduling."
@@ -2009,6 +2190,14 @@ def _print_sync_result(res: dict) -> None:
         )
     for warn in res.get("warnings") or []:
         print(f"  [WARNING] {warn}", file=sys.stderr)
+
+
+def _public_run_state(state: dict) -> dict:
+    # Old summaries may predate the current redaction rules.
+    public = {k: v for k, v in state.items() if k != "launch_token"}
+    if public.get("last_summary"):
+        public["last_summary"] = redact_output(str(public["last_summary"]))
+    return public
 
 
 def _format_schedule_table(schedules: list[dict], state: dict, next_runs: dict[str, str]) -> str:
@@ -2043,7 +2232,7 @@ def run_schedule_cli(
     *,
     allow_run: bool = True,
     agent_mode: bool = False,
-    run_handler: Optional[Callable[[str, bool], int]] = None,
+    run_handler: Optional[Callable[..., int]] = None,
     sync_cli_path: Optional[Path] = None,
     allowed_stacks: Optional[set[str]] = None,
     default_project: Optional[str] = None,
@@ -2095,12 +2284,13 @@ def run_schedule_cli(
         p_app.add_argument("-y", "--yes", action="store_true", help="Skip confirmation prompt")
         p_app.add_argument("--no-enable", dest="no_enable", action="store_true", help="Approve without enabling yet")
 
-    if allow_run:
+    if allow_run and not agent_mode:
         p_run = sub.add_parser("run", help="Execute a scheduled task now")
         p_run.add_argument("id", help="Schedule id")
         p_run.add_argument("--dry-run", action="store_true", help="Print plan without executing")
         p_run.add_argument("--force", action="store_true", help="Run even if set to session_only with no active session")
         p_run.add_argument("--in-window", dest="in_window", action="store_true", help=argparse.SUPPRESS)
+        p_run.add_argument("--launch-token", default="", help=argparse.SUPPRESS)
 
     if not argv:
         argv = ["list"]
@@ -2115,7 +2305,26 @@ def run_schedule_cli(
         print("ERROR: 'run' is not permitted via harness-schedule.", file=sys.stderr)
         return 1
 
+    scope = Path(default_project or os.getcwd()).resolve() if agent_mode else None
+
+    def check_project(project: str) -> None:
+        target = Path(project).expanduser().resolve()
+        if agent_mode:
+            from harness_cli import is_project_trusted
+
+            if target != scope or not target.is_dir():
+                raise ValueError("Agents may schedule only the current project.")
+            if not is_project_trusted(target) or (trust_checker and not trust_checker(target)):
+                raise ValueError("Project is not trusted for scheduling.")
+        elif trust_checker and target.is_dir() and not trust_checker(target):
+            print("WARNING: Project is not yet trusted; unattended runs will fail until approved.", file=sys.stderr)
+
     try:
+        if agent_mode:
+            if action in ("enable", "disable", "pause", "resume", "sync"):
+                raise ValueError(f"'{action}' is owner-only. Agent proposals remain pending owner approval.")
+            if allowed_stacks is None:
+                allowed_stacks = {"team", "dual"}
         if action == "list":
             master_on, schedules = _read_store_unlocked()
             state = load_schedule_state()
@@ -2126,14 +2335,14 @@ def run_schedule_cli(
                 else {}
             )
             if args.json:
-                safe_schedules = [{**s, "prompt": redact_output(s["prompt"])} for s in schedules]
+                safe_schedules = [{**s, "prompt": "[REDACTED]"} for s in schedules]
                 print(
                     json.dumps(
                         {
                             "backend": backend,
                             "scheduler_enabled": master_on,
                             "schedules": safe_schedules,
-                            "state": state,
+                            "state": {sid: _public_run_state(st) for sid, st in state.items() if isinstance(st, dict)},
                             "next_runs": next_runs,
                         },
                         indent=2,
@@ -2150,8 +2359,8 @@ def run_schedule_cli(
             if sched is None:
                 print(f"ERROR: Schedule '{args.id}' not found.", file=sys.stderr)
                 return 1
-            state = load_schedule_state().get(args.id, {})
-            safe_sched = {**sched, "prompt": redact_output(sched["prompt"])}
+            state = _public_run_state(load_schedule_state().get(args.id, {}))
+            safe_sched = {**sched, "prompt": "[REDACTED]"}
             if args.json:
                 print(json.dumps({"schedule": safe_sched, "state": state}, indent=2))
             else:
@@ -2182,13 +2391,14 @@ def run_schedule_cli(
             timing = _parse_timing_from_args(args)
             if timing is None:
                 raise ValueError("Specify a schedule timing: --daily, --weekly, --every, --once, or --cron.")
-            prompt = _read_prompt_arg(args)
+            project = str(Path(args.project or default_project or os.getcwd()).expanduser().resolve())
+            check_project(project)
+            prompt = _read_prompt_arg(args, scope=scope)
             if not prompt:
                 raise ValueError("Specify a task prompt with --prompt or --prompt-file.")
             name = (args.name or "").strip()
             if not name:
                 raise ValueError("Specify a schedule name with --name.")
-            project = args.project or default_project or os.getcwd()
             entry = {
                 "id": args.schedule_id or "",
                 "name": name,
@@ -2198,7 +2408,7 @@ def run_schedule_cli(
                 "schedule": timing,
                 "project": project,
                 "prompt": prompt,
-                "stack": args.stack or DEFAULT_STACK,
+                "stack": args.stack if args.stack is not None else DEFAULT_STACK,
                 "mode": args.mode or DEFAULT_MODE,
                 "exec_mode": args.exec_mode or DEFAULT_EXEC_MODE,
                 "run_when": args.run_when or DEFAULT_RUN_WHEN,
@@ -2208,25 +2418,15 @@ def run_schedule_cli(
                 "timeout_minutes": args.timeout if args.timeout is not None else DEFAULT_TIMEOUT_MINUTES,
                 "max_steps": args.max_steps if args.max_steps is not None else DEFAULT_MAX_STEPS,
             }
-            if args.schedule_id and get_schedule(args.schedule_id) is not None:
-                raise ValueError(f"Schedule '{args.schedule_id}' already exists. Use 'edit' to update it.")
-            clean = validate_schedule(
-                {**entry, "id": entry["id"] or slugify_schedule_id(name, [s["id"] for s in load_schedules()])},
-                allowed_stacks=allowed_stacks,
-            )
-            if trust_checker is not None:
-                proj_path = Path(clean["project"])
-                if proj_path.is_dir() and not trust_checker(proj_path):
-                    print("WARNING: Project is not yet trusted; unattended runs will fail until approved.", file=sys.stderr)
-            saved = upsert_schedule(clean, allowed_stacks=allowed_stacks)
             if agent_mode:
+                saved = upsert_schedule(entry, allowed_stacks=allowed_stacks)
                 print(
                     f"Created schedule '{saved['id']}' ({describe_schedule(saved['schedule'])}) "
                     "as PENDING OWNER APPROVAL (disabled; not synced to OS scheduler)."
                 )
                 print(f"Owner must run 'harness schedule approve {saved['id']}' or approve it in the Schedules tab.")
             else:
-                sync_res = sync_os_scheduler(harness_cli_path=sync_cli_path)
+                saved, sync_res = save_and_sync(entry, harness_cli_path=sync_cli_path, allowed_stacks=allowed_stacks)
                 print(f"Created schedule '{saved['id']}' ({describe_schedule(saved['schedule'])}).")
                 _print_sync_result(sync_res)
             return 0
@@ -2236,6 +2436,12 @@ def run_schedule_cli(
             if existing is None:
                 print(f"ERROR: Schedule '{args.id}' not found.", file=sys.stderr)
                 return 1
+            if agent_mode:
+                if existing["created_by"] != "agent" or existing["approved"]:
+                    raise ValueError("Only the owner may edit an approved or owner-created schedule.")
+                check_project(existing["project"])
+                if args.enable:
+                    raise ValueError("Only the owner may enable a schedule.")
             if args.enable and args.disable:
                 raise ValueError("Cannot pass both --enable and --disable.")
             updated = dict(existing)
@@ -2244,25 +2450,32 @@ def run_schedule_cli(
                 updated["schedule"] = timing
             if args.name is not None:
                 updated["name"] = args.name
-            prompt = _read_prompt_arg(args)
+            prompt = _read_prompt_arg(args, scope=scope)
             if prompt is not None:
                 updated["prompt"] = prompt
             if args.project is not None:
-                updated["project"] = args.project
+                updated["project"] = str(Path(args.project).expanduser().resolve())
+                check_project(updated["project"])
             if args.stack is not None:
                 updated["stack"] = args.stack
-            if args.mode is not None:
-                updated["mode"] = args.mode
+            if args.mode is not None and args.mode != existing["mode"]:
+                updated.update(mode=args.mode, local_model="", api_profile="")
             if args.exec_mode is not None:
                 updated["exec_mode"] = args.exec_mode
-            if args.run_when is not None:
-                updated["run_when"] = args.run_when
+            if args.run_when is not None and args.run_when != existing["run_when"]:
+                updated.update(run_when=args.run_when, window_mode=DEFAULT_WINDOW_MODE)
             if args.window_mode is not None:
                 updated["window_mode"] = args.window_mode
             if args.local_model is not None:
                 updated["local_model"] = args.local_model
             if args.api_profile is not None:
                 updated["api_profile"] = args.api_profile
+            if updated["mode"] == "local":
+                updated["api_profile"] = ""
+            if updated["mode"] == "cloud":
+                updated["local_model"] = ""
+            if updated["run_when"] != "background":
+                updated["window_mode"] = DEFAULT_WINDOW_MODE
             if args.timeout is not None:
                 updated["timeout_minutes"] = args.timeout
             if args.max_steps is not None:
@@ -2279,16 +2492,16 @@ def run_schedule_cli(
                 updated["enabled"] = True
             elif args.disable:
                 updated["enabled"] = False
-            saved = upsert_schedule(updated, allowed_stacks=allowed_stacks)
-            sync_res = sync_os_scheduler(harness_cli_path=sync_cli_path)
             if agent_mode:
+                saved = upsert_schedule(updated, allowed_stacks=allowed_stacks)
                 print(
                     f"Updated schedule '{saved['id']}' ({describe_schedule(saved['schedule'])}) "
                     "as PENDING OWNER APPROVAL (disabled until owner re-approves)."
                 )
             else:
+                saved, sync_res = save_and_sync(updated, harness_cli_path=sync_cli_path, allowed_stacks=allowed_stacks)
                 print(f"Updated schedule '{saved['id']}' ({describe_schedule(saved['schedule'])}).")
-            _print_sync_result(sync_res)
+                _print_sync_result(sync_res)
             return 0
 
         if action == "approve" and allow_run and not agent_mode:
@@ -2314,7 +2527,7 @@ def run_schedule_cli(
                 if ans not in ("y", "yes"):
                     print("Cancelled.")
                     return 0
-            saved = approve_schedule(args.id, enable=not args.no_enable)
+            saved = approve_schedule(args.id, enable=not args.no_enable, revision=existing["revision"])
             sync_res = sync_os_scheduler(harness_cli_path=sync_cli_path)
             state_lbl = "approved and enabled" if saved["enabled"] else "approved (still disabled)"
             print(f"Schedule '{saved['id']}' {state_lbl}.")
@@ -2333,7 +2546,7 @@ def run_schedule_cli(
                     file=sys.stderr,
                 )
                 return 1
-            saved = set_schedule_enabled(args.id, True)
+            saved = set_schedule_enabled(args.id, True, revision=existing["revision"])
             sync_res = sync_os_scheduler(harness_cli_path=sync_cli_path)
             print(f"Enabled schedule '{saved['id']}'.")
             _print_sync_result(sync_res)
@@ -2351,6 +2564,10 @@ def run_schedule_cli(
             if existing is None:
                 print(f"ERROR: Schedule '{args.id}' not found.", file=sys.stderr)
                 return 1
+            if agent_mode:
+                if existing["created_by"] != "agent" or existing["approved"]:
+                    raise ValueError("Only the owner may delete an approved or owner-created schedule.")
+                check_project(existing["project"])
             if not args.yes:
                 if not sys.stdin.isatty():
                     print(
@@ -2362,10 +2579,10 @@ def run_schedule_cli(
                 if ans not in ("y", "yes"):
                     print("Cancelled.")
                     return 0
-            delete_schedule(args.id)
-            sync_res = sync_os_scheduler(harness_cli_path=sync_cli_path)
+            delete_schedule(args.id, revision=existing["revision"])
             print(f"Deleted schedule '{args.id}'.")
-            _print_sync_result(sync_res)
+            if not agent_mode:
+                _print_sync_result(sync_os_scheduler(harness_cli_path=sync_cli_path))
             return 0
 
         if action == "logs":
@@ -2391,9 +2608,6 @@ def run_schedule_cli(
             return 0
 
         if action == "resume":
-            if agent_mode:
-                print("ERROR: 'resume' is owner-only; run 'harness schedule resume' directly.", file=sys.stderr)
-                return 1
             set_scheduler_enabled(True)
             sync_res = sync_os_scheduler(harness_cli_path=sync_cli_path)
             print("Schedule timer resumed.")
@@ -2404,11 +2618,12 @@ def run_schedule_cli(
             if run_handler is None:
                 print("ERROR: No run handler configured.", file=sys.stderr)
                 return 1
-            return int(run_handler(args.id, bool(args.dry_run), bool(args.force), bool(args.in_window)))
+            kwargs = {"launch_token": args.launch_token} if args.launch_token else {}
+            return int(run_handler(args.id, args.dry_run, args.force, args.in_window, **kwargs))
 
         parser.print_help()
         return 1
-    except (ValueError, RuntimeError, OSError) as exc:
+    except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
 

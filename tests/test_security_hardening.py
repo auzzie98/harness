@@ -18,8 +18,11 @@ import shutil
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
+import warnings
+import zipfile
 from pathlib import Path
 from unittest import mock
 
@@ -31,6 +34,7 @@ if str(BIN_DIR) not in sys.path:
     sys.path.insert(0, str(BIN_DIR))
 
 import harness_cli as cli  # noqa: E402
+import harness_setup as hs  # noqa: E402
 
 
 def load_session_trace():
@@ -347,6 +351,7 @@ const api = {
   shell: { hook: async (name, fn) => (hooks[name] = fn) },
 }
 await plugin.setup(api)
+api.location.directory = process.env.PROJECT_ROOT || process.cwd()
 const results = JSON.parse(readFileSync(0, "utf8")).map(([hook, ctx]) => {
   try {
     hooks[hook](ctx)
@@ -708,6 +713,583 @@ class TestPlugin(unittest.TestCase):  # #32, #34, #37
                "OPENCODE_CONFIG_CONTENT": "d", "PATH": "/bin"}
         result = self.run_hooks([["create.before", {"env": env}]])
         self.assertEqual(result[0]["ctx"]["env"], {"PATH": "/bin"})
+
+
+@unittest.skipUnless(_node_strips_types(), "needs Node 22.6+ to execute the TypeScript plugin")
+class PluginCase(unittest.TestCase):
+    """A fresh project, outside directory and HOME per test."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name).resolve()
+        self.host, self.home, self.project, self.outside = (
+            root / n for n in ("host", "home", "project", "outside"))
+        stub = self.host / "node_modules" / "@opencode" / "plugin"
+        stub.mkdir(parents=True)
+        (stub / "package.json").write_text('{"type":"module","exports":"./index.js"}')
+        (stub / "index.js").write_text("export const Plugin = { define: (p) => p }\n")
+        (self.host / "package.json").write_text('{"type":"module"}')
+        shutil.copy(PLUGIN, self.host / "index.ts")
+        (self.host / "driver.mjs").write_text(DRIVER)
+        for directory in (self.home, self.project, self.outside):
+            directory.mkdir()
+        self.install = root / "harness"
+        (self.install / "brain").mkdir(parents=True)
+
+    def put(self, name: str, body: str = "plain text", base: Path | None = None) -> Path:
+        path = (base or self.project) / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(body)
+        return path
+
+    def run_hooks(self, calls):
+        env = {**os.environ, "HOME": str(self.home), "HARNESS_INSTALL_DIR": str(self.install),
+               "PROJECT_ROOT": str(self.project)}
+        run = subprocess.run(
+            ["node", "--experimental-strip-types", "--no-warnings", str(self.host / "driver.mjs")],
+            input=json.dumps(calls), capture_output=True, text=True, cwd=str(self.project), env=env, timeout=120)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        return json.loads(run.stdout)
+
+    def assert_calls(self, tool, blocked=(), fine=(), agent="developer"):
+        inputs = [*blocked, *fine]
+        calls = [["execute.before", {"tool": tool, "agent": agent,
+                                     "input": {"command": i} if isinstance(i, str) else i}] for i in inputs]
+        for index, (given, result) in enumerate(zip(inputs, self.run_hooks(calls))):
+            with self.subTest(agent=agent, tool=tool, input=given):
+                self.assertEqual("error" in result, index < len(blocked), result)
+
+    def shell(self, blocked=(), fine=(), agent="developer"):
+        self.assert_calls("shell", blocked, fine, agent)
+
+    def after(self, result, tool="shell", **inp):
+        return self.run_hooks([["execute.after", {"tool": tool, "input": inp, "result": result}]])[0]["ctx"]["result"]
+
+
+class TestShellLeaks(PluginCase):  # #44
+    def test_globs_expand_against_real_files(self) -> None:
+        for name in (".env", ".envrc", "credentials.json", ".editorconfig", ".eslintrc", "package.json",
+                     "notes.txt", "a.txt", "src/b.ts", "conf/app.json", "conf/credentials.json"):
+            self.put(name)
+        self.shell(
+            ["cat .e*", "cat .*rc", "cat *.json", "cat *", "head -n1 .[e]n?", "cat conf/*.json", "cat c*/*", "cat */*.json",
+             "cat **/*.json", "cat {conf,src}/*", "cat < cred*", "cd conf && cat *.json", "cd src && cat ../*.json",
+             "for f in *.json; do cat $f; done", "f='*.json'; cat $f", "bash -c 'cat *.json'", "echo $(cat *.json)",
+             "ls *.json | xargs cat", "cat $(ls *.json)", "shopt -s dotglob; cat *", "python3 dump.py *.json",
+             "tar -cf - conf/*.json"],
+            ["cat *.txt", "cat src/*.ts", "cat src/*", "ls *.json", "ls -la .*", "rm -f *.json", "echo *",
+             "find . -name '*.json'", "git add *.json", "[[ a == *.json ]] && ls",
+             "case x in *.json) echo y;; *) echo n;; esac", "curl 'http://localhost/?q=*'", "grep -E 'a.*b' a.txt"])
+
+    def test_everyday_commands_stay_allowed(self) -> None:
+        self.put(".env", "K=v")
+        for name in ("credentials.json", "a.txt", "src/main.py"):
+            self.put(name, "{}")
+        bullets = "* one\n* see *.json\n"
+        self.shell(
+            ["bash <<'EOF'\ncat .e*\nEOF", "cat <<EOF\n$(cat .e*)\nEOF", "find . | xargs cat"],
+            [f"cat <<'EOF' > notes.md\n{bullets}EOF", f"cat <<EOF > notes.md\n{bullets}EOF",
+             f"git commit -m \"$(cat <<'EOF'\n{bullets}EOF\n)\"", "python3 - <<'EOF'\nx = 2 * 3\nEOF",
+             "find . | xargs ls", "find . -type f | xargs wc -l", "npm test 2>&1 | tail -20",
+             "for f in src/*.py; do echo $f; done", "diff <(sort a.txt) <(sort src/main.py)",
+             "x=$(git rev-parse --show-toplevel); cat \"$x/a.txt\""])
+
+    def test_symlinked_and_quoted_glob_matches(self) -> None:
+        self.put(".env")
+        (self.project / "innocent.log").symlink_to(".env")
+        self.put("sp ace/.env")
+        self.shell(["cat *.log", "cat inno*", 'cat "sp ace"/.e*'], ["ls *.log"])
+
+    def test_huge_glob_is_refused(self) -> None:
+        for directory in range(60):
+            for name in range(100):
+                self.put(f"big/{directory}/{name}")
+        self.shell(["cat big/*/* big/*/* big/*/* big/*/* big/*/* big/*/* big/*/* big/*/* big/*/*"], ["cat big/1/*"])
+
+    def test_constructed_file_names(self) -> None:
+        self.put("a.txt")
+        self.shell(
+            ["cat ${x:-.env}", "cat ${x-.env}", "cat ${x:=.env}", 'cat "${x:-.env}"', "cat ${x:-$(printf .env)}",
+             r"cat $(printf '\x2eenv')", r"cat $(printf '\56env')", "cat $(printf '%s%s' .e nv)", "cat $(echo .e)nv",
+             "cat .$(echo env)", "cat `printf '.%s' env`", r"cat $(echo -e '\x2eenv')", "cat .e${empty}nv",
+             'cat ".e$(:)nv"', "a=.e; b=nv; cat $a$b", "f=$(printf '\\x2eenv'); cat \"$f\"", "f=.e; f+=nv; cat $f",
+             "export f=.env; cat $f", "printf -v f '\\x2eenv'; cat $f", r"eval $(printf 'cat \x2eenv')",
+             r"""bash -c "cat $(printf '\x2eenv')" """, "for f in .env; do cat $f; done", r"cat < $(printf '\x2eenv')",
+             r"printf '\x2eenv' | xargs cat", "echo .env | xargs -I{} cat {}",
+             "echo LmVudg== | base64 -d | xargs cat", "cat $(echo LmVudg== | base64 -d)", "cat $(echo vne. | rev)",
+             "x=abc; cat ${x/abc/.env}", "cat $(printf 'cred%sjson' entials.)"],
+            ["cat ${x:-a.txt}", "cat $(echo a).txt", "cat $(printf '%s' a.txt)", "cat $(pwd)/a.txt",
+             "f=a.txt; cat $f", 'echo "$(date)"', "cat $(git ls-files | head -1)", "echo abc | rev",
+             "printf 'a.txt' | xargs cat", 'jq ".$field.key" a.txt', 'for s in dev prod; do cat "config/$s.yaml"; done',
+             "echo $((1+2))", "cd $(pwd) && cat a.txt"])
+
+    def test_archive_and_database_dumps(self) -> None:
+        self.put("a.zip")
+        self.put("plain.db", "SQLite format 3\x00CREATE TABLE items(id, name)")
+        self.put("app.db", "SQLite format 3\x00CREATE TABLE users(id, password_hash)")
+        self.put("Cookies")
+        self.shell(
+            ["unzip -p a.zip", "unzip -qp a.zip", "unzip -c a.zip", "unzip -p a.zip '*'", "unzip -p a.zip .env",
+             "unzip -p a.zip dir/id_rsa", "tar -xOf a.tar", "tar xOf a.tar", "tar -x -O -f a.tar",
+             "tar --to-stdout -xf a.tar", "tar -xf a.tar --to-command=cat", "tar -xOf a.tar .env",
+             "tar -xOf a.tar --wildcards 'x*'", "7z x -so a.7z", "sqlite3 app.db 'select * from users'",
+             "sqlite3 app.db", "sqlite3 app.db < q.sql", "sqlite3 plain.db .dump",
+             "sqlite3 plain.db 'select password from x'", "sqlite3 Cookies 'select 1'",
+             "sqlite3 plain.db '.shell cat x'", "echo a.zip | xargs unzip -p"],
+            ["unzip -l a.zip", "unzip a.zip -d out", "unzip -p a.zip word/document.xml", "tar -xf a.tar",
+             "tar -tf a.tar", "tar -xOf a.tar README.md", "sqlite3 plain.db 'select * from items'",
+             "sqlite3 app.db 'select count(1) from users'", "sqlite3 plain.db .tables"])
+
+    def git(self, *args: str) -> None:
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args],
+                       cwd=self.project, check=True, capture_output=True,
+                       env={**os.environ, "HOME": str(self.home)})
+
+    def test_git_dumps_with_a_committed_secret(self) -> None:
+        self.git("init", "-q")
+        self.put(".env", "TOKEN=deleted-secret-123")
+        self.put("main.py", "print(1)")
+        self.git("add", "-f", ".")
+        self.git("commit", "-qm", "one")
+        self.git("rm", "-q", ".env")
+        self.git("commit", "-qm", "two")
+        self.put("main.py", "print(2)")
+        self.shell(
+            ["git log -p", "git log --patch", "git log -u -1", "git --no-pager log -p --all", "git log -p -- .env",
+             "git log -p -- .", "git log -G TOKEN -p", "git show HEAD", "git show", "git diff HEAD~1",
+             "git diff HEAD~1 HEAD", "git show HEAD:.env", "git show HEAD~1:./.env", "git show :0:.env",
+             "git -C . show HEAD~1:.env", "git cat-file --batch-all-objects --batch", "git cat-file --batch",
+             "git cat-file -p HEAD~1:.env", "git cat-file -p 1234abcd", "git cat-file blob 1234abcd",
+             "git grep . HEAD~1", "git fast-export --all", "git diff -- .env"],
+            ["git status", "git log --oneline", "git log --oneline -5 --stat", "git diff", "git diff --cached",
+             "git diff -- main.py", "git log -p -- main.py", "git show HEAD~1:main.py", "git show --stat HEAD",
+             "git cat-file -p HEAD:main.py", "git cat-file -t HEAD", "git cat-file --batch-check",
+             "git grep print", "git branch -a"])
+
+    def test_git_is_unrestricted_without_secrets(self) -> None:
+        self.git("init", "-q")
+        self.put("main.py", "print(1)")
+        self.git("add", ".")
+        self.git("commit", "-qm", "one")
+        self.shell(fine=["git log -p", "git show", "git show HEAD", "git diff HEAD", "git grep print"])
+
+    def test_git_diff_before_the_first_commit(self) -> None:
+        self.git("init", "-q")
+        self.put("main.py", "print(1)")
+        self.git("add", ".")
+        self.shell(fine=["git diff", "git diff --cached"])
+
+    def test_tracked_secret_blocks_working_diff(self) -> None:
+        self.git("init", "-q")
+        self.put(".env", "A=1")
+        self.git("add", "-f", ".env")
+        self.git("commit", "-qm", "one")
+        self.put(".env", "A=22222")
+        self.shell(["git diff", "git diff HEAD", "git stash show -p", "git grep A"], ["git diff --stat"])
+
+    def test_find_exec_reader(self) -> None:
+        self.put(".env")
+        self.put("src/a.py")
+        self.shell(["find . -type f -exec cat {} +", "find . -name '.e*' -exec cat {} ;",
+                    "find . -type f | xargs cat"],
+                   ["find . -name '*.py' -exec cat {} +", "find . -type f"])
+
+    def test_shell_output_drops_stored_secret_values(self) -> None:
+        self.put(".env", "DB_HOST=db.internal.example\nSECRET_THING=hunter2hunter\nOPAQUE=Zx81Qq99aaLL\n"
+                         "DATABASE_URL=postgres://u:pw99word@h/db\nNODE_ENV=development\n")
+        self.put("conf/credentials.json", '{"private_token_value": "tok-abcdef-123456", "name": "demo"}')
+        self.put(".pgpass", "host:5432:db:user:pgsecretvalue\n")
+        leaked = ["hunter2hunter", "Zx81Qq99aaLL", "pw99word", "tok-abcdef-123456", "pgsecretvalue"]
+        text = " | ".join(leaked) + " development demo"
+        for tool in ("shell", "bash", "execute"):
+            out = json.dumps(self.after({"output": {"output": text}, "content": [{"type": "text", "text": text}],
+                                         "title": text, "extra": {"deep": [text]}}, tool=tool))
+            for secret in leaked:
+                self.assertNotIn(secret, out, tool)
+            self.assertIn("development demo", out)
+        self.put(".env", "AWS_REGION=us-east-1\nAUTH_PROVIDER=github\nAPP=my-app-v2\n")
+        self.put("conf/credentials.json", '{"auth_uri": "https://accounts.example/o/auth"}')
+        settings = "us-east-1 github my-app-v2 https://accounts.example/o/auth"
+        self.assertEqual(self.after({"content": settings})["content"], settings)
+
+
+class TestWriteTargets(PluginCase):  # #45
+    SCOPED = ("writer", "chief-of-staff", "dual-chief", "session-trace", "researcher", "reviewer", "prompter",
+              "my-custom-agent", "")
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.victim = self.put("victim.md", "keep", self.outside)
+        self.put(".env", "K=v")
+        self.put("notes.md")
+        (self.project / "leak.md").symlink_to(self.victim)
+        (self.project / "outdir").symlink_to(self.outside, target_is_directory=True)
+        (self.project / "envlink.md").symlink_to(".env")
+        (self.project / "dangling.md").symlink_to(self.outside / "new.md")
+        (self.project / "sub").mkdir()
+
+    def test_redirections_for_scoped_agents(self) -> None:
+        v = self.victim
+        outside = [f"ls > {v}", f"ls >> {v}", f"ls >| {v}", f"ls <> {v}", f"ls &> {v}", f"ls &>> {v}",
+                   f"ls 1> {v}", f"ls 2> {v}", f"ls 2>> {v}", f"ls >& {v}", f"> {v}", f"ls | tee {v}",
+                   f"ls | tee -a notes.md {v}", "ls > ../outside/victim.md", "ls > leak.md", "ls > outdir/x",
+                   "ls > outdir/../victim.md", "ls > dangling.md", "cd .. && ls > x", "ls > ~/.bashrc",
+                   'ls > "$TARGET"', 'cd "$D" && ls > x', f"f={v}; ls > $f", "(ls) > leak.md",
+                   "bash -c 'ls > leak.md'", "echo $(ls > leak.md)"]
+        secret = ["ls > .env", "ls >> envlink.md", "ls | tee envlink.md", "ls > .e*", "ls > new.key",
+                  "ls > credentials.json.", "cd sub && ls > ../.env"]
+        fine = ["ls > out.txt", "ls >> sub/out.txt", "ls 2>&1", "ls >&2", "ls > /dev/null", "ls 2>/dev/null",
+                "ls &> /dev/null", "ls | tee sub/log.txt", "cd sub && ls > ../out.txt", "cat < notes.md"]
+        for agent in self.SCOPED:
+            self.shell(outside + secret, fine, agent)
+        for agent in ("developer", "worker", "solo"):
+            self.shell(secret + ["ls > leak.md", "ls > outdir/x", "ls > dangling.md", "ls | tee leak.md"],
+                       fine + [f"ls > {self.outside}/log.txt", 'ls > "$TARGET"'], agent)
+
+    def test_workdir_does_not_move_the_project_root(self) -> None:
+        for agent, blocked in (("writer", True), ("developer", False)):
+            call = {"command": "ls > x.txt", "workdir": str(self.outside)}
+            self.assert_calls("shell", [call] if blocked else [], [] if blocked else [call], agent)
+
+    def patches(self, path: str):
+        return [
+            {"patchText": f"*** Begin Patch\n*** Add File: {path}\n+x\n*** End Patch"},
+            {"patchText": f"*** Begin Patch\n*** Update File: {path}\n@@\n-a\n+b\n*** End Patch"},
+            {"patchText": f"*** Begin Patch\n*** Delete File: {path}\n*** End Patch"},
+            {"patchText": f"*** Begin Patch\n*** Update File: notes.md\n*** Move to: {path}\n*** End Patch"},
+            {"patchText": f"--- a/{path}\n+++ b/{path}\n@@ -1 +1 @@\n-a\n+b\n"},
+        ]
+
+    def test_edit_write_patch_escapes(self) -> None:
+        escapes = ["leak.md", "outdir/victim.md", "outdir/new/deep.md", "outdir/../victim.md", "dangling.md"]
+        secrets = [".env", "envlink.md", str(self.project / "envlink.md"), "sub/../.env", "new/.env.local",
+                   ".env::$DATA"]
+        fine = ["notes.md", "sub/new/file.md", str(self.project / "new.md"), ".env.example"]
+        for agent in ("writer", "chief-of-staff", "dual-chief", "session-trace", "developer", "worker", "solo"):
+            for tool in ("edit", "write"):
+                self.assert_calls(tool, [{"path": p} for p in escapes + secrets], [{"path": p} for p in fine], agent)
+            self.assert_calls("write", [{"filePath": "leak.md"}], [], agent)
+            for tool in ("patch", "apply_patch"):
+                self.assert_calls(tool, [c for p in escapes + secrets for c in self.patches(p)],
+                                  [c for p in fine for c in self.patches(p)], agent)
+        self.assert_calls("patch", [{"patchText": "garbage"}, {}], [], "developer")
+
+    def test_outside_paths_and_brain_exception(self) -> None:
+        brain = str(self.install / "brain" / "note.md")
+        self.assert_calls("write", [{"path": str(self.victim)}, {"path": brain}], [], "writer")
+        self.assert_calls("write", [{"path": str(self.victim)}], [{"path": brain}], "session-trace")
+        self.shell([f"ls > {self.victim}"], [f"ls > {brain}"], "session-trace")
+        # Full agents may name an outside file openly; OpenCode's own permissions decide that.
+        self.assert_calls("write", [], [{"path": str(self.victim)}], "developer")
+
+
+class TestSecretStores(PluginCase):  # #46
+    STORES = {
+        "postgres": [".pgpass", "cfg/pgpass.conf"],
+        "cargo": [".cargo/credentials", ".cargo/credentials.toml"],
+        "solana": [".config/solana/id.json", "solana/keys/id.json"],
+        "opencode": [".local/share/opencode/auth.json", "opencode/auth.json"],
+        "vault": [".vault-token"],
+        "terraform": ["prod.tfvars", "prod.tfvars.json", "terraform.tfstate", "terraform.tfstate.backup"],
+        "keys": ["host.ppk", "db.kdbx", ".gnupg/pubring.kbx", "secring.gpg", "private-keys-v1.d/a.key"],
+        "browser": ["p/Login Data", "p/Cookies", "p/Local State", "p/Web Data", "p/logins.json", "p/key4.db",
+                    "p/key3.db", "p/cookies.sqlite", "p/cert9.db"],
+        "age": ["age/keys.txt", "x.agekey", "age-key.txt"],
+        "standard": [".netrc", "_netrc", ".git-credentials", ".npmrc", ".pypirc", ".docker/config.json",
+                     ".kube/config", ".aws/credentials", ".aws/config", ".ssh/id_ed25519_sk", ".composer/auth.json",
+                     ".gem/credentials", "gh/hosts.yml", ".rclone.conf", "rclone/rclone.conf", ".s3cfg", ".boto",
+                     ".m2/settings.xml", ".nuget/NuGet.Config", ".password-store/site.gpg"],
+        "harness": ["api-profiles.json", "cloud-coder.env", "cfg/.cloud-coder.env.tmp"],
+    }
+    BENIGN = ["id.json", "auth.json", "keys.txt", "settings.xml", "config.json", "src/Cookies.tsx", "age-keygen.md",
+              "main.tf", ".ssh/id_ed25519.pub", ".ssh/known_hosts"]
+
+    def test_each_store_class(self) -> None:
+        for name in [*sum(self.STORES.values(), []), *self.BENIGN]:
+            self.put(name, "{}")
+        for label, names in self.STORES.items():
+            with self.subTest(store=label):
+                for tool in ("read", "grep", "glob"):
+                    self.assert_calls(tool, [{"path": n} for n in names], [{"path": n} for n in self.BENIGN])
+                self.shell([f"cat '{n}'" for n in names], [f"cat '{n}'" for n in self.BENIGN])
+                self.assert_calls("write", [{"path": n} for n in names], [], "developer")
+                entries = [{"path": n} for n in names + self.BENIGN]
+                listing = "\n".join(str(self.project / n) for n in names + self.BENIGN)
+                out = self.after({"output": entries, "content": listing}, tool="glob", pattern="**/*")
+                self.assertEqual([e["path"] for e in out["output"]], self.BENIGN)
+                self.assertEqual(out["content"].split("\n"), [str(self.project / n) for n in self.BENIGN])
+
+    def test_patterns_aimed_at_stores(self) -> None:
+        blocked = [".pgpass", "*.tfvars", "*.ppk", "*.kdbx", "*.agekey", ".vault-*", "**/solana/*.json",
+                   "cloud-coder.*", "api-profiles*", "*.rclone.conf", "key[34].db", "cookies.sqlite"]
+        for tool, key in (("glob", "pattern"), ("grep", "include")):
+            self.assert_calls(tool, [{key: g} for g in blocked],
+                              [{key: g} for g in ("*.json", "*.db", "*.conf", "*.xml", "*.sqlite", "*.tf", "c*", "*")])
+        self.shell(fine=["grep -rn cookies src", "grep 'local state' a.txt", "npm i cookies",
+                         "python3 -c 'print(response.cookies)'"])
+
+    def test_windows_spellings(self) -> None:
+        blocked = [".env::$DATA", ".ENV::$data", "credentials.json::$DATA", ".env:stream", "credentials.json.",
+                   "credentials.json ", "credentials.json. .", ".env.", ".npmrc ", "Credentials.JSON.",
+                   r"C:\Users\a\.aws\credentials.", r"dir\.env::$DATA", "id_rsa::$DATA", ".pgpass."]
+        fine = ["notes.txt.", "a.txt::$DATA", r"C:\work\main.py", "host:8080", "src/..."]
+        for tool in ("read", "grep", "glob"):
+            self.assert_calls(tool, [{"path": p} for p in blocked], [{"path": p} for p in fine])
+        self.assert_calls("write", [{"path": p} for p in blocked], [], "developer")
+        self.shell([f"cat '{p}'" for p in blocked], [f"cat '{p}'" for p in fine])
+
+    def test_stock_agents_deny_every_store(self) -> None:
+        resources = ["*.pgpass", "*pgpass.conf", "*.cargo/credentials*", "*solana/*id.json", "*opencode/auth.json",
+                     "*.vault-token", "*.tfvars", "*.tfvars.json", "*.ppk", "*secring.gpg", "*.password-store/*",
+                     "Login Data", "*/Login Data", "Cookies", "*/Cookies", "Local State", "*/Local State", "Web Data",
+                     "*/Web Data", "logins.json", "*/logins.json", "*key4.db", "*key3.db", "*cookies.sqlite",
+                     "*cert9.db", "age/keys.txt", "*/age/keys.txt", "*.agekey", "age-key*", "*/age-key*", "_netrc",
+                     "*/_netrc", "*.ssh/id_*", "*composer/auth.json", "*.gem/credentials*", "*.rclone.conf",
+                     "*rclone/rclone.conf", "*.s3cfg", "*.boto", "*.m2/settings.xml", "*.nuget/NuGet.Config",
+                     "*api-profiles.json*", "*cloud-coder.env*"]
+        for path in AGENTS.glob("*.md"):
+            _, lines, _, _, _ = cli.split_agent(path.read_text())
+            rules = [(r["action"], r["resource"], r["effect"]) for r in cli.read_rules(lines)["rules"]]
+            for tool in ("read", "glob", "grep", "edit"):
+                allows = [i for i, (t, _, e) in enumerate(rules) if t == tool and e == "allow"]
+                if not allows:
+                    continue
+                for resource in resources:
+                    with self.subTest(agent=path.name, tool=tool, resource=resource):
+                        self.assertIn((tool, resource, "deny"), rules[allows[0]:])
+
+
+PEM_BODY = "b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQ"
+WIF = "5Hwgr3u458GLafKBgxtssHSPqJnYoGrSzgQsPwLFhLNYskDPyyA"
+XPRV = ("xprv9s21ZrQH143K3QTDL4LXw2F7HEK3wJUD2nW2nRk4stbPy6cq3jPPqjiChkVvvNKmPGJxWUtg6LnF5kejMRNNU3TGtRBeJgk33yuGBxrMPHi")
+# (text holding a secret, the secret)
+LEAKS = [
+    ("DefaultEndpointsProtocol=https;AccountName=a;AccountKey=Zm9vYmFyc2VjcmV0a2V5MTIz==;x", "Zm9vYmFyc2VjcmV0"),
+    ("https://a.blob.core.windows.net/c?sv=2021&sig=abc%2Fdefsecret%3D", "defsecret"),
+    ("sv=2021-08-06&se=2030&sig=Qm9ndXNTaWduYXR1cmU", "Qm9ndXNTaWdu"),
+    ("GET /a?token=qrystringsecret&x=1", "qrystringsecret"),
+    ("retry with token=plainline4ssigned", "plainline4ssigned"),
+    ("https://h/p?access_token=accsecret99", "accsecret99"),
+    ("https://h/p?a=1&api_key=apisecret99", "apisecret99"),
+    ("https://h/p?secret=plainsecretvalue", "plainsecretvalue"),
+    ('{"token": "tk9aQ8bW7cX6"}', "tk9aQ8bW7cX6"),
+    ('{"key":"k3yMaterial99xx"}', "k3yMaterial99xx"),
+    ('{"auths":{"r":{"auth": "dXNlcjpwYXNzd29yZA=="}}}', "dXNlcjpwYXNzd29yZA"),
+    ("password:\n  nextlinesecret1", "nextlinesecret1"),
+    ("token=\nnextlinesecret2", "nextlinesecret2"),
+    ("api_key: |\r\n  nextlinesecret3\r\n", "nextlinesecret3"),
+    ("db.example.com:5432:appdb:appuser:pgpassw0rd!", "pgpassw0rd!"),
+    ("1: *:*:*:postgres:pgstarsecret", "pgstarsecret"),
+    ("AGE-SECRET-KEY-1QQPQYQSZQGPQYQSZQGPQYQSZQGPQYQSZQGPQYQSZQGPQYQSZQGPQ", "QQPQYQSZQGPQ"),
+    ("-----BEGIN PGP PRIVATE KEY BLOCK-----\nComment: x\n\nlQOYBFpgpsecretbody\n=ab12\n"
+     "-----END PGP PRIVATE KEY BLOCK-----", "pgpsecretbody"),
+    ("-----BEGIN PGP PRIVATE KEY BLOCK-----\n\nlQOYBFtruncatedpgpbody0000", "truncatedpgpbody"),
+    ("-----BEGIN RSA PRIVATE KEY-----\n" + (PEM_BODY + "\n") * 800 + "-----END RSA PRIVATE KEY-----", PEM_BODY),
+    ("PuTTY-User-Key-File-3: ssh-ed25519\nEncryption: none\nPublic-Lines: 1\nAAAApublic\nPrivate-Lines: 1\n"
+     "AAAAputtyprivate\nPrivate-MAC: 0123456789abcdef0123456789abcdef", "puttyprivate"),
+    ("Private-Lines: 2\nAAAAputtyfragment1\nAAAAputtyfragment2", "puttyfragment"),
+    ("Private-MAC: 0123456789abcdef0123456789abcdef", "0123456789abcdef"),
+    (f"wallet {WIF} end", WIF),
+    ("KxFC1jmwwCoACiCAWZ3eXa96mBM6tb3TYzGmf6YwgdGWZgawvrtJ", "KxFC1jmwwCoACi"),
+    (f"root {XPRV}", XPRV[4:40]),
+]
+LEAK_BENIGN = [
+    "AccountName=devstoreaccount1", "https://h/p?page=2&sort=key", "url = `?token=${token}`", "?token=<token>",
+    '{"key": "Enter"}', '{"key": "ctrl+s"}', '{"token": "identifier"}', '{"auth": "none"}', '{"key": "user.name"}',
+    "password:\n  type: string", "token:\n\nSee the docs.", "secrets:\n  inherit", "password:\n  - name",
+    "src/main.c:12:5:error:expected", "12:34:56:78:90", "app.py:120:def main():",
+    "a PRIVATE KEY is required", "xprv format", "sig=short words only", "token = response.token",
+]
+# session-trace already redacted any quoted "key"/"token" and any "password:" next word before #51.
+TRACE_BENIGN = [
+    "AccountName=devstoreaccount1", "https://h/p?page=2&sort=key", '{"auth": "none"}', "secrets:\n  inherit",
+    "src/main.c:12:5:error:expected", "12:34:56:78:90", "app.py:120:def main():", "a PRIVATE KEY is required",
+    "xprv format", "sig=short words only",
+]
+
+
+class TestBroadRedaction(PluginCase):  # #51
+    def test_plugin_forms(self) -> None:
+        calls = [["execute.after", {"tool": "read", "input": {}, "result": {"content": text}}]
+                 for text in [*(t for t, _ in LEAKS), *LEAK_BENIGN]]
+        results = [r["ctx"]["result"]["content"] for r in self.run_hooks(calls)]
+        for (text, secret), out in zip(LEAKS, results):
+            with self.subTest(text=text[:60]):
+                self.assertNotIn(secret, out)
+        for text, out in zip(LEAK_BENIGN, results[len(LEAKS):]):
+            self.assertEqual(out, text)
+
+    def test_every_field_and_depth(self) -> None:
+        deep = {"password": "deepsecret1", "note": "FOO_API_KEY=deepsecret2", "key": "deepK3ymaterial"}
+        for _ in range(500):
+            deep = {"n": [deep]}
+        result = self.after({"output": {"output": "x"}, "title": "FOO_API_KEY=titlesecret",
+                             "metadata": deep, "attachments": [{"url": "https://u:extrasecret@h"}],
+                             "sessionID": "ses_abc123"}, tool="fetch")
+        out = json.dumps(result)
+        for secret in ("deepsecret1", "deepsecret2", "deepK3ymaterial", "titlesecret", "extrasecret"):
+            self.assertNotIn(secret, out)
+        self.assertEqual(result["sessionID"], "ses_abc123")
+
+    def test_errors_are_redacted(self) -> None:
+        ctx = {"tool": "shell", "input": {}, "error": {"message": "FOO_API_KEY=errsecret1",
+                                                       "data": {"stderr": "token=errsecret2"}}}
+        out = json.dumps(self.run_hooks([["execute.after", ctx]])[0]["ctx"])
+        self.assertNotIn("errsecret", out)
+
+    def test_grep_crlf_lines(self) -> None:
+        self.put(".env", "K=v")
+        self.put("a.txt")
+        for text in (f"Found 2 matches\r\n{self.project}/.env:\r\n  Line 1: zzcrlf\r\n\r\n"
+                     f"{self.project}/a.txt:\r\n  Line 1: kept\r\n",
+                     ".env:1:zzcrlf\r\na.txt:1:kept\r\n", ".env\r\na.txt:1:kept\r\n"):
+            out = self.after({"content": [{"type": "text", "text": text}]}, tool="grep", pattern="x")
+            with self.subTest(text=text):
+                self.assertNotIn("zzcrlf", out["content"][0]["text"])
+                self.assertNotIn(".env", out["content"][0]["text"])
+                self.assertIn("kept", out["content"][0]["text"])
+
+    def test_private_key_past_sixteen_mebibytes(self) -> None:
+        mib = 1024 * 1024
+        pem = f"-----BEGIN OPENSSH PRIVATE KEY-----\n{PEM_BODY}\n-----END OPENSSH PRIVATE KEY-----\n"
+        overlap, step = 8192, mib - 8192
+        for name, offset in (("late.log", 20 * mib), ("straddle.log", 17 * step + overlap - 20),
+                             ("edge.log", 18 * step - 5)):
+            self.put(name, "x" * (offset - 1) + "\n" + pem)
+        self.put("clean.log", "x" * (20 * mib))
+        with (self.project / "huge.log").open("wb") as stream:
+            stream.truncate(600 * mib)
+        self.assert_calls("read", [{"path": n} for n in ("late.log", "straddle.log", "edge.log", "huge.log")],
+                          [{"path": "clean.log"}, {"path": "missing.log"}])
+
+
+class TestTraceBroadRedaction(TempHome):  # #51
+    def test_forms(self) -> None:
+        trace = load_session_trace()
+        for text, secret in LEAKS:
+            with self.subTest(text=text[:60]):
+                out = trace.redact(text)
+                self.assertNotIn(secret, out)
+                self.assertEqual(trace.redact(out), out)
+        for text in TRACE_BENIGN:
+            with self.subTest(text=text):
+                self.assertEqual(trace.redact(text), text)
+
+
+class TestArchiveExtraction(unittest.TestCase):  # #51
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        self.out = self.tmp / "out"
+        self.out.mkdir()
+        for name, value in {"ARCHIVE_MEMBER_LIMIT": 50, "ARCHIVE_FILE_LIMIT": 1 << 20,
+                            "ARCHIVE_TOTAL_LIMIT": 3 << 20}.items():
+            patcher = mock.patch.object(hs, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def extract(self, archive: Path, names=("tool",)):
+        hs._extract_release_binaries(archive, names, self.out)
+
+    def zip(self, members, compression=zipfile.ZIP_DEFLATED) -> Path:
+        path = self.tmp / "a.zip"
+        with warnings.catch_warnings(), zipfile.ZipFile(path, "w", compression) as zf:
+            warnings.simplefilter("ignore")
+            for name, data in members:
+                zf.writestr(name, data)
+        return path
+
+    def tar(self, members, mode="w:gz") -> Path:
+        path = self.tmp / "a.tar"
+        with tarfile.open(path, mode) as tf:
+            for name, data, *kind in members:
+                info = tarfile.TarInfo(name)
+                if kind:
+                    info.type, info.linkname = kind[0], "elsewhere"
+                    tf.addfile(info)
+                else:
+                    info.size = len(data)
+                    tf.addfile(info, io.BytesIO(data))
+        return path
+
+    def assert_refused(self, archive: Path, names=("tool",)) -> None:
+        with self.assertRaises(ValueError):
+            self.extract(archive, names)
+        for path in self.out.iterdir():
+            self.assertLessEqual(path.stat().st_size, 1 << 20)
+            path.unlink()
+
+    def test_valid_archives(self) -> None:
+        for make in (self.zip, self.tar, lambda m: self.tar(m, "w:xz"), lambda m: self.tar(m, "w")):
+            archive = make([("d/tool", b"binary"), ("d/extra", b"more"), ("d/readme", b"hi")])
+            self.extract(archive, ("tool", "extra"))
+            self.assertEqual((self.out / "tool").read_bytes(), b"binary")
+            self.assertEqual((self.out / "extra").read_bytes(), b"more")
+            for path in self.out.iterdir():
+                path.unlink()
+        # Real releases carry harmless alias links beside the binary; they are never created.
+        self.extract(self.tar([("d/tool", b"binary"), ("d/tool-alias", b"", tarfile.SYMTYPE)]))
+        self.assertEqual([p.name for p in self.out.iterdir()], ["tool"])
+
+    def test_missing_binary(self) -> None:
+        for archive in (self.zip([("d/other", b"x")]), self.tar([("d/other", b"x")])):
+            self.assert_refused(archive)
+
+    def test_oversized_streams(self) -> None:
+        big = b"\0" * (8 << 20)
+        self.assert_refused(self.zip([("tool", big)]))
+        self.assert_refused(self.tar([("tool", big)]))
+        # A bomb in a member nobody asked for still has to be decompressed to get past it.
+        self.assert_refused(self.tar([("junk", big), ("tool", b"x")]))
+        self.assert_refused(self.tar([("junk", b"\0" * (1 << 20))] * 4 + [("tool", b"x")], "w:xz"))
+        self.assert_refused(self.zip([("tool", b"\0" * (900 << 10)), ("b", b"\0" * (900 << 10)),
+                                      ("c", b"\0" * (900 << 10)), ("d", b"\0" * (900 << 10))]),
+                            ("tool", "b", "c", "d"))
+
+    def test_forged_zip_metadata(self) -> None:
+        archive = self.zip([("tool", b"\0" * (8 << 20))])
+        real = (8 << 20).to_bytes(4, "little")
+        data = archive.read_bytes()
+        self.assertEqual(data.count(real), 2)
+        archive.write_bytes(data.replace(real, (10).to_bytes(4, "little")))
+        self.assert_refused(archive)
+
+    def test_actual_bytes_are_counted_not_declared_size(self) -> None:
+        class Member(io.BytesIO):
+            def __init__(self):
+                super().__init__(b"\0" * (4 << 20))
+
+        archive = self.zip([("tool", b"x")])
+        with mock.patch.object(zipfile.ZipFile, "open", lambda *a, **k: Member()):
+            self.assert_refused(archive)
+
+    def test_member_count(self) -> None:
+        many = [(f"f{i}", b"") for i in range(60)] + [("tool", b"x")]
+        self.assert_refused(self.zip(many))
+        self.assert_refused(self.tar(many))
+
+    def test_traversal(self) -> None:
+        for name in ("../tool", "d/../../tool", "/tool", "C:/tool", "C:tool", "..\\tool", "\\\\host\\tool"):
+            with self.subTest(name=name):
+                self.assert_refused(self.zip([(name, b"x"), ("tool", b"x")]))
+                self.assert_refused(self.tar([(name, b"x"), ("tool", b"x")]))
+        self.assertFalse((self.tmp / "tool").exists())
+
+    def test_links_and_devices(self) -> None:
+        for kind in (tarfile.SYMTYPE, tarfile.LNKTYPE):
+            self.assert_refused(self.tar([("d/tool", b"", kind)]))
+        for kind in (tarfile.FIFOTYPE, tarfile.CHRTYPE, tarfile.BLKTYPE):
+            self.assert_refused(self.tar([("d/pipe", b"", kind), ("tool", b"x")]))
+        for name, mode in (("tool", stat.S_IFLNK), ("pipe", stat.S_IFIFO), ("dev", stat.S_IFCHR)):
+            path = self.tmp / "l.zip"
+            with zipfile.ZipFile(path, "w") as zf:
+                info = zipfile.ZipInfo(name)
+                info.external_attr = (mode | 0o644) << 16
+                zf.writestr(info, "elsewhere")
+            with self.subTest(name=name):
+                self.assert_refused(path)
 
 
 if __name__ == "__main__":

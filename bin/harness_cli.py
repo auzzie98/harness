@@ -3260,7 +3260,7 @@ def _open_private_log_append(path: Path):
             if info.st_uid != os.getuid():
                 raise OSError(f"Refusing log file owned by another user: {path}")
             os.fchmod(fd, 0o600)
-        return os.fdopen(fd, "a", encoding="utf-8", errors="replace")
+        return os.fdopen(fd, "a", encoding="utf-8", errors="replace", newline="\n")
     except BaseException:
         os.close(fd)
         raise
@@ -3271,7 +3271,7 @@ def _run_opencode_headless(
     cwd: str,
     env: dict[str, str],
     *,
-    timeout_seconds: Optional[int] = None,
+    timeout_seconds: Optional[float] = None,
     log_file: Optional[Path] = None,
 ) -> int:
     """Run OpenCode headlessly with redacted log streaming and a hard wall-clock timeout."""
@@ -3302,8 +3302,7 @@ def _run_opencode_headless(
         with write_lock:
             if log_fh is not None:
                 with contextlib.suppress(OSError):
-                    log_fh.write(safe)
-                    log_fh.flush()
+                    hsched.write_log(log_fh, safe)
             with contextlib.suppress(OSError):
                 sys.stdout.write(safe)
                 sys.stdout.flush()
@@ -3312,8 +3311,39 @@ def _run_opencode_headless(
         if proc is None or proc.stdout is None:
             return
         try:
-            for line in proc.stdout:
+            end_marker = ""
+            pending = ""
+            for line in iter(lambda: proc.stdout.readline(65536), ""):
+                if len(line) == 65536 and not line.endswith("\n"):
+                    # Never accumulate a giant line or log a partial credential.
+                    while len(line) == 65536 and not line.endswith("\n"):
+                        line = proc.stdout.readline(65536)
+                    _emit("[Oversized output line truncated]\n")
+                    pending = ""
+                    continue
+                if end_marker:
+                    if end_marker in line:
+                        end_marker = ""
+                    continue
+                if "-----BEGIN " in line and "PRIVATE KEY" in line:
+                    end_marker = "-----END "
+                elif re.search("PuTTY-User-Key-File-|Private-Lines:", line, re.I):
+                    end_marker = "Private-MAC:"
+                if end_marker:
+                    if end_marker in line:
+                        end_marker = ""
+                    pending = ""
+                    _emit("[REDACTED]\n")
+                    continue
+                if pending:
+                    line = pending + line
+                    pending = ""
+                elif re.search(r"""(?i)\b(?:password|passwd|token|secret|api_key|access_token|key|auth|sig|accountkey)["']?\s*[:=]\s*$""", line):
+                    pending = line
+                    continue
                 _emit(line)
+            if pending:
+                _emit(pending)
         except (OSError, ValueError):
             pass
 
@@ -3360,7 +3390,7 @@ def _run_opencode_headless(
 def _run_opencode(target_dir: Path, cfg_json: str, api_key: str, execution_mode: str, slots: int,
                   provider_env: Optional[dict[str, str]] = None,
                   prompt: Optional[str] = None,
-                  timeout_seconds: Optional[int] = None,
+                  timeout_seconds: Optional[float] = None,
                   max_steps: Optional[int] = None,
                   log_file: Optional[Path] = None,
                   unattended: bool = False,
@@ -3370,7 +3400,8 @@ def _run_opencode(target_dir: Path, cfg_json: str, api_key: str, execution_mode:
         hs.notice("ERROR: OpenCode binary not found. Run 'harness setup' to install it.", file=sys.stderr)
         return 1
 
-    if not confirm_project_trust(target_dir):
+    if not (is_project_trusted(target_dir) if unattended else confirm_project_trust(target_dir)):
+        hs.notice("ERROR: Project trust is required to run OpenCode.", file=sys.stderr)
         return 1
     config = json.loads(cfg_json)
     for provider in (config.get("providers") or {}).values():
@@ -4089,7 +4120,7 @@ def _read_log_tail_redacted(path: Path, lines: int = 20) -> str:
         text = path.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return ""
-    return hsched.redact_output("\n".join(text.splitlines()[-max(1, lines):]))
+    return "\n".join(hsched.redact_output(text).splitlines()[-max(1, lines):])
 
 
 def _spawn_scheduled_in_terminal(
@@ -4097,6 +4128,7 @@ def _spawn_scheduled_in_terminal(
     window_mode: str,
     *,
     force: bool = False,
+    launch_token: str,
 ) -> bool:
     """Open a scheduled task inside a terminal window (open or minimized).
 
@@ -4109,7 +4141,7 @@ def _spawn_scheduled_in_terminal(
         "schedule",
         "run",
         schedule_id,
-        "--in-window",
+        "--in-window", "--launch-token", launch_token,
         *(["--force"] if force else []),
     ]
     aug_env = hs.augmented_env(hw.child_env())
@@ -4181,8 +4213,31 @@ def run_scheduled_task(
     dry_run: bool = False,
     force: bool = False,
     in_window: bool = False,
+    *,
+    launch_token: str = "",
 ) -> int:
-    """Execute a saved scheduled task headlessly (or in a window) with locks, timeout, and redacted logging."""
+    """Serialize dispatch until a terminal child owns the run lock and acknowledges."""
+    if dry_run:
+        return _run_schedule(schedule_id, dry_run, force, in_window, None)
+    with contextlib.ExitStack() as dispatch, contextlib.ExitStack() as run:
+        if not launch_token:
+            if not dispatch.enter_context(hsched.acquire_named_lock(f"dispatch-{schedule_id}")):
+                print(f"Skipping '{schedule_id}': already being dispatched.")
+                return 0
+        if not run.enter_context(hsched.acquire_named_lock(f"schedule-{schedule_id}", blocking=bool(launch_token))):
+            print(f"Skipping scheduled task '{schedule_id}': another run is already in progress.")
+            return 0
+        if launch_token and (not in_window or not hsched.claim_window_launch(schedule_id, launch_token)):
+            hs.notice("ERROR: Invalid or expired terminal launch.", file=sys.stderr)
+            return 1
+        result = _run_schedule(schedule_id, dry_run, force, in_window, run, launch_token)
+        if launch_token and result and hsched.load_schedule_state().get(schedule_id, {}).get("status") == "queued":
+            hsched.record_run_finish(schedule_id, result, 0, None, "Window launch failed")
+        return result
+
+
+def _run_schedule(schedule_id: str, dry_run: bool, force: bool, in_window: bool,
+                  run: Optional[contextlib.ExitStack], launch_token: str = "") -> int:
     schedule = hsched.get_schedule(schedule_id)
     if schedule is None:
         hs.notice(f"ERROR: Schedule '{schedule_id}' not found.", file=sys.stderr)
@@ -4195,7 +4250,7 @@ def run_scheduled_task(
 
     stack = schedule["stack"]
     try:
-        spec = get_agent_stack_spec(stack)
+        spec = get_all_stacks()[stack]
     except (StackError, KeyError, ValueError) as exc:
         hs.notice(f"ERROR: Invalid stack '{stack}' for schedule '{schedule_id}': {exc}", file=sys.stderr)
         return 1
@@ -4213,8 +4268,8 @@ def run_scheduled_task(
     )
     uses_local = bool(route_info["uses_local"])
     trusted = is_project_trusted(target_dir)
-    approved = bool(schedule.get("approved", True))
-    enabled = bool(schedule.get("enabled", True))
+    approved = schedule["approved"]
+    enabled = schedule["enabled"]
     scheduler_on = hsched.is_scheduler_enabled()
 
     if dry_run:
@@ -4287,275 +4342,234 @@ def run_scheduled_task(
             )
             return 0
 
-    if (
-        run_when == "background"
-        and window_mode in ("open", "minimized")
-        and not in_window
-        and not sys.stdout.isatty()
-    ):
-        if schedule["schedule"].get("kind") == "once" and not hsched.is_once_due_today(schedule["schedule"]):
-            print(
-                f"Skipping one-shot task '{schedule_id}': scheduled for "
-                f"{schedule['schedule'].get('date')}, not today."
-            )
-            return 0
-        if _spawn_scheduled_in_terminal(schedule_id, window_mode, force=force):
-            return 0
+    timing = schedule["schedule"]
+    if hsched.is_once_expired(timing):
+        print(f"One-shot schedule '{schedule_id}' has expired.")
+        hsched.set_schedule_enabled(schedule_id, False, revision=schedule["revision"])
+        hsched.record_run_finish(schedule_id, 0, 0, None, "Expired one-shot", status_override="expired")
+        hsched.sync_os_scheduler(harness_cli_path=WORKSPACE / "bin" / "harness_cli.py")
+        return 0
+    if not hsched.is_once_due_today(timing):
+        print(f"Skipping one-shot task '{schedule_id}': scheduled for {timing['date']}, not today.")
+        return 0
+    if (run_when == "background" and window_mode in ("open", "minimized")
+            and not in_window and not sys.stdout.isatty()):
+        token = secrets.token_hex(16)
+        hsched.record_run_start(schedule_id, os.getpid(), None, status="launching", launch_token=token)
+        if _spawn_scheduled_in_terminal(schedule_id, window_mode, force=force, launch_token=token):
+            run.close()  # Keep the dispatch lock until the child takes the run lock.
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                state = hsched.load_schedule_state().get(schedule_id, {})
+                if state.get("launch_token") == token and state.get("status") != "launching":
+                    return 1 if state["status"] == "error" else 0
+                time.sleep(0.05)
+            if hsched.claim_window_launch(schedule_id, token, cancel=True):
+                hs.notice("ERROR: Terminal did not start the scheduled run.", file=sys.stderr)
+                return 1
+            state = hsched.load_schedule_state().get(schedule_id, {})
+            return 0 if state.get("launch_token") == token and state.get("status") in ("queued", "running", "ok") else 1
+        print(f"Could not open a terminal for '{schedule_id}'. Running headlessly.")
+
+    if run_when == "session_only" and not force and not hsched.has_active_session():
         print(
-            f"Note: Could not open terminal window ({window_mode}) for '{schedule_id}'; "
-            "falling back to headless run."
+            f"Skipping scheduled task '{schedule_id}': set to active-session-only "
+            "and no Harness session is currently open."
+        )
+        hsched.record_run_finish(
+            schedule_id,
+            0,
+            0.0,
+            None,
+            "Skipped: no active Harness session",
+            status_override="skipped",
+        )
+        return 0
+
+    log_path = hsched.make_schedule_log_path(schedule_id)
+    header = "\n".join([
+        "=== Harness Scheduled Run ===",
+        f"ID:        {schedule['id']}",
+        f"Name:      {schedule['name']}",
+        f"Schedule:  {hsched.describe_schedule(schedule['schedule'])}",
+        f"Project:   {target_dir}",
+        f"Stack:     {stack} ({exec_mode})",
+        f"Mode:      {mode}",
+        f"Started:   {datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')}",
+        f"Limits:    timeout={schedule['timeout_minutes']}m, max_steps={schedule['max_steps']}",
+        "=" * 29,
+        "",
+    ])
+    with _open_private_log_append(log_path) as fh:
+        hsched.write_log(fh, hsched.redact_output(header))
+    started_monotonic = time.monotonic()
+    deadline = started_monotonic + schedule["timeout_minutes"] * 60
+    hsched.record_run_start(schedule_id, os.getpid(), log_path,
+                            status="queued" if uses_local else "running", launch_token=launch_token)
+    exit_code = 1
+
+    def _log_message(message: str, *, err: bool = False) -> None:
+        safe = hsched.redact_output(message)
+        with contextlib.suppress(OSError):
+            with _open_private_log_append(log_path) as fh:
+                hsched.write_log(fh, safe if safe.endswith("\n") else safe + "\n")
+        stream = sys.stderr if err else sys.stdout
+        with contextlib.suppress(OSError):
+            stream.write(safe if safe.endswith("\n") else safe + "\n")
+            stream.flush()
+
+    def _ensure_local_ready(cfg: dict[str, str]) -> tuple[dict, int, int, bool]:
+        models_dir = get_models_dir(cfg)
+        local_model = resolve_active_local_model(
+            schedule.get("local_model", ""),
+            cfg,
+            allow_download_prompt=False,
+        )
+        running_ids = get_running_model_ids()
+        if running_ids is not None and local_model["id"] not in running_ids:
+            served = ", ".join(running_ids) if running_ids else "unknown"
+            raise RuntimeError(
+                f"Port 8080 is already serving a different model ({served}); "
+                f"cannot launch '{local_model['id']}'. Stop the running llama-server first."
+            )
+        hw_profile = ensure_hardware_profile(models_dir, force=False)
+        compute_mode = get_compute_mode(cfg)
+        tools_ok = hs.model_supports_tools(local_model, models_dir)
+        if not tools_ok:
+            _log_message(
+                f"WARNING: {local_model['label']} ({local_model['id']}) does not support OpenAI tool calling.",
+                err=True,
+            )
+        ctx_per_slot, eff_slots = ensure_local_server(
+            local_model,
+            models_dir,
+            slots=1 if exec_mode == "focused" else max(2, spec["local_slots"]),
+            hw_profile=hw_profile,
+            compute_override=compute_mode,
+        )
+        return local_model, ctx_per_slot, eff_slots, tools_ok
+
+    def _execute_body() -> int:
+        if hs.find_opencode() is None:
+            _log_message("ERROR: OpenCode binary not found. Run 'harness setup' to install it.", err=True)
+            return 1
+        if route_info["conflicts"]:
+            _log_message("ERROR: " + " ".join(route_info["conflicts"]), err=True)
+            return 1
+        if not is_project_trusted(target_dir):
+            _log_message(
+                f"ERROR: Project '{target_dir}' is not trusted; run Harness interactively to approve it.",
+                err=True,
+            )
+            return 1
+
+        cfg = load_env_vars()
+        api_key = ""
+        provider_env: Optional[dict[str, str]] = None
+        slots = 0
+
+        if "agent_models" in spec:
+            index = _profile_index(saved_profiles)
+            profiles = {a: index[r[4:].casefold()] for a, r in route_info["routes"].items() if r.startswith("api:")}
+            run_spec = {**spec, "agent_models": route_info["routes"], "api_agents": tuple(profiles)}
+            local_model = None
+            ctx_per_slot = None
+            tools_ok = None
+            if uses_local:
+                local_model, ctx_per_slot, slots, tools_ok = _ensure_local_ready(cfg)
+            cfg_json, provider_env = _build_config(
+                target_dir, run_spec, local_model, ctx_per_slot, tools_ok, profiles=profiles
+            )
+        else:
+            # Use the checked stack snapshot, never the interactive default resolver.
+            local_model = ctx_per_slot = tools_ok = None
+            profile = {}
+            if mode != "local":
+                profile = _resolve_scheduled_api_profile(schedule.get("api_profile", ""))
+                if profile is None:
+                    hint = f" '{schedule.get('api_profile')}'" if schedule.get("api_profile") else ""
+                    _log_message(f"ERROR: API profile{hint} not found or not configured.", err=True)
+                    return 1
+                api_key = profile["api_key"]
+            if mode == "local" or (mode == "api" and spec["supports_hybrid"]):
+                local_model, ctx_per_slot, slots, tools_ok = _ensure_local_ready(cfg)
+            cfg_json, provider_env = _build_config(
+                target_dir, spec, local_model, ctx_per_slot, tools_ok,
+                profile.get("model", ""), profile.get("base_url", ""), profile.get("name", ""),
+            )
+
+        if get_all_stacks().get(stack) != spec:
+            raise RuntimeError(f"Stack '{stack}' changed or was deleted during launch.")
+        if hsched.get_schedule(schedule_id) != schedule or (not force and not hsched.is_scheduler_enabled()):
+            raise RuntimeError("Schedule changed or paused during launch.")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            _log_message("[TIMEOUT] Schedule budget exhausted during setup.", err=True)
+            return 124
+        return _run_opencode(
+            target_dir,
+            cfg_json,
+            api_key,
+            exec_mode,
+            slots,
+            provider_env=provider_env,
+            prompt=schedule["prompt"],
+            timeout_seconds=remaining,
+            max_steps=int(schedule["max_steps"]),
+            log_file=log_path,
+            unattended=True,
+            schedule_meta=schedule,
         )
 
-    with hsched.acquire_named_lock(f"schedule-{schedule_id}", blocking=False) as locked:
-        if not locked:
-            print(f"Skipping scheduled task '{schedule_id}': another run is already in progress.")
-            return 0
-        fresh = hsched.get_schedule(schedule_id)
-        if fresh is None:
-            hs.notice(f"ERROR: Schedule '{schedule_id}' no longer exists.", file=sys.stderr)
-            return 1
-        if not fresh.get("approved", True):
-            hs.notice(
-                f"ERROR: Schedule '{schedule_id}' is pending owner approval; refusing to run.",
-                file=sys.stderr,
-            )
-            hsched.record_run_finish(
-                schedule_id,
-                1,
-                0.0,
-                None,
-                "Blocked: pending owner approval",
-                status_override="skipped",
-            )
-            return 1
-        if not force:
-            if not hsched.is_scheduler_enabled():
-                print(f"Skipping scheduled task '{schedule_id}': schedule timer is paused.")
-                hsched.record_run_finish(
-                    schedule_id,
-                    0,
-                    0.0,
-                    None,
-                    "Skipped: schedule timer paused",
-                    status_override="skipped",
-                )
-                return 0
-            if not fresh.get("enabled", True):
-                print(f"Skipping scheduled task '{schedule_id}': schedule is disabled.")
-                hsched.record_run_finish(
-                    schedule_id,
-                    0,
-                    0.0,
-                    None,
-                    "Skipped: schedule disabled",
-                    status_override="skipped",
-                )
-                return 0
-        schedule = fresh
-        if schedule["schedule"].get("kind") == "once" and not hsched.is_once_due_today(schedule["schedule"]):
-            print(
-                f"Skipping one-shot task '{schedule_id}': scheduled for "
-                f"{schedule['schedule'].get('date')}, not today."
-            )
-            return 0
-        if run_when == "session_only" and not force and not hsched.has_active_session():
-            print(
-                f"Skipping scheduled task '{schedule_id}': set to active-session-only "
-                "and no Harness session is currently open."
-            )
-            hsched.record_run_finish(
-                schedule_id,
-                0,
-                0.0,
-                None,
-                "Skipped: no active Harness session",
-                status_override="skipped",
-            )
-            return 0
-
-        log_path = hsched.make_schedule_log_path(schedule_id)
-        header = "\n".join([
-            "=== Harness Scheduled Run ===",
-            f"ID:        {schedule['id']}",
-            f"Name:      {schedule['name']}",
-            f"Schedule:  {hsched.describe_schedule(schedule['schedule'])}",
-            f"Project:   {target_dir}",
-            f"Stack:     {stack} ({exec_mode})",
-            f"Mode:      {mode}",
-            f"Started:   {datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')}",
-            f"Limits:    timeout={schedule['timeout_minutes']}m, max_steps={schedule['max_steps']}",
-            "=" * 29,
-            "",
-        ])
-        _atomic_write(log_path, header, 0o600)
-        hsched.record_run_start(schedule_id, os.getpid(), log_path)
-        started_monotonic = time.monotonic()
+    try:
+        if uses_local:
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    _log_message("[TIMEOUT] Waiting for the local inference lock.", err=True)
+                    exit_code = 124
+                    break
+                with hsched.acquire_named_lock("local-inference") as acquired:
+                    if acquired:
+                        if hsched.get_schedule(schedule_id) != schedule or (not force and not hsched.is_scheduler_enabled()):
+                            raise RuntimeError("Schedule changed or paused while queued.")
+                        if run_when == "session_only" and not force and not hsched.has_active_session():
+                            raise RuntimeError("Harness session ended while queued.")
+                        hsched.record_run_start(schedule_id, os.getpid(), log_path, launch_token=launch_token)
+                        exit_code = _execute_body()
+                        break
+                time.sleep(min(0.2, remaining))
+        else:
+            exit_code = _execute_body()
+    except SystemExit as exc:
+        exit_code = exc.code if isinstance(exc.code, int) else (1 if exc.code else 0)
+        if exit_code != 0:
+            _log_message(f"ERROR: Scheduled run exited during setup/launch (code {exit_code}).", err=True)
+    except KeyboardInterrupt:
+        exit_code = 130
+        _log_message("[INTERRUPTED] Scheduled run interrupted.", err=True)
+    except (StackError, ValueError, RuntimeError, OSError) as exc:
         exit_code = 1
+        _log_message(f"ERROR: {exc}", err=True)
+    except Exception as exc:
+        exit_code = 1
+        _log_message(f"ERROR: Unexpected failure: {exc}", err=True)
+    finally:
+        cleanup_runtime()
+        cleanup_server()
+        duration_s = time.monotonic() - started_monotonic
+        summary = _read_log_tail_redacted(log_path, lines=20)
+        hsched.record_run_finish(schedule_id, exit_code, duration_s, log_path, summary=summary)
+        hsched.prune_schedule_logs()
 
-        def _log_message(message: str, *, err: bool = False) -> None:
-            safe = hsched.redact_output(message)
-            with contextlib.suppress(OSError):
-                with _open_private_log_append(log_path) as fh:
-                    fh.write(safe if safe.endswith("\n") else safe + "\n")
-            stream = sys.stderr if err else sys.stdout
-            with contextlib.suppress(OSError):
-                stream.write(safe if safe.endswith("\n") else safe + "\n")
-                stream.flush()
-
-        def _ensure_local_ready(cfg: dict[str, str]) -> tuple[dict, int, int, bool]:
-            models_dir = get_models_dir(cfg)
-            local_model = resolve_active_local_model(
-                schedule.get("local_model", ""),
-                cfg,
-                allow_download_prompt=False,
-            )
-            running_ids = get_running_model_ids()
-            if running_ids is not None and local_model["id"] not in running_ids:
-                served = ", ".join(running_ids) if running_ids else "unknown"
-                raise RuntimeError(
-                    f"Port 8080 is already serving a different model ({served}); "
-                    f"cannot launch '{local_model['id']}'. Stop the running llama-server first."
-                )
-            hw_profile = ensure_hardware_profile(models_dir, force=False)
-            compute_mode = get_compute_mode(cfg)
-            tools_ok = hs.model_supports_tools(local_model, models_dir)
-            if not tools_ok:
-                _log_message(
-                    f"WARNING: {local_model['label']} ({local_model['id']}) does not support OpenAI tool calling.",
-                    err=True,
-                )
-            ctx_per_slot, eff_slots = ensure_local_server(
-                local_model,
-                models_dir,
-                slots=requested_slots(stack, exec_mode),
-                hw_profile=hw_profile,
-                compute_override=compute_mode,
-            )
-            return local_model, ctx_per_slot, eff_slots, tools_ok
-
-        def _execute_body() -> int:
-            if hs.find_opencode() is None:
-                _log_message("ERROR: OpenCode binary not found. Run 'harness setup' to install it.", err=True)
-                return 1
-            if route_info["conflicts"]:
-                _log_message("ERROR: " + " ".join(route_info["conflicts"]), err=True)
-                return 1
-            if not is_project_trusted(target_dir):
-                _log_message(
-                    f"ERROR: Project '{target_dir}' is not trusted; run Harness interactively to approve it.",
-                    err=True,
-                )
-                return 1
-
-            cfg = load_env_vars()
-            api_key = ""
-            provider_env: Optional[dict[str, str]] = None
-            slots = 0
-
-            if "agent_models" in spec:
-                index = _profile_index(saved_profiles)
-                profiles = {a: index[r[4:].casefold()] for a, r in route_info["routes"].items() if r.startswith("api:")}
-                run_spec = {**spec, "agent_models": route_info["routes"], "api_agents": tuple(profiles)}
-                local_model = None
-                ctx_per_slot = None
-                tools_ok = None
-                if uses_local:
-                    local_model, ctx_per_slot, slots, tools_ok = _ensure_local_ready(cfg)
-                cfg_json, provider_env = _build_config(
-                    target_dir, run_spec, local_model, ctx_per_slot, tools_ok, profiles=profiles
-                )
-            else:
-                effective_mode = mode
-                if effective_mode == "api" and not spec["supports_hybrid"]:
-                    effective_mode = "cloud"
-                if effective_mode == "local":
-                    local_model, ctx_per_slot, slots, tools_ok = _ensure_local_ready(cfg)
-                    cfg_json = build_local_config(
-                        target_dir, local_model, ctx_limit=ctx_per_slot, supports_tools=tools_ok, stack=stack
-                    )
-                elif effective_mode == "api":
-                    profile = _resolve_scheduled_api_profile(schedule.get("api_profile", ""))
-                    if profile is None:
-                        hint = f" '{schedule.get('api_profile')}'" if schedule.get("api_profile") else ""
-                        _log_message(f"ERROR: API profile{hint} not found or not configured.", err=True)
-                        return 1
-                    local_model, ctx_per_slot, slots, tools_ok = _ensure_local_ready(cfg)
-                    cfg_json = build_api_config(
-                        target_dir,
-                        local_model,
-                        profile["model"],
-                        profile["base_url"],
-                        ctx_limit=ctx_per_slot,
-                        supports_tools=tools_ok,
-                        provider_name=profile["name"],
-                        stack=stack,
-                    )
-                    api_key = profile["api_key"]
-                else:
-                    profile = _resolve_scheduled_api_profile(schedule.get("api_profile", ""))
-                    if profile is None:
-                        hint = f" '{schedule.get('api_profile')}'" if schedule.get("api_profile") else ""
-                        _log_message(f"ERROR: API profile{hint} not found or not configured.", err=True)
-                        return 1
-                    cfg_json = build_cloud_only_config(
-                        target_dir,
-                        profile["model"],
-                        profile["base_url"],
-                        provider_name=profile["name"],
-                        stack=stack,
-                    )
-                    api_key = profile["api_key"]
-                    slots = 0
-
-            return _run_opencode(
-                target_dir,
-                cfg_json,
-                api_key,
-                exec_mode,
-                slots,
-                provider_env=provider_env,
-                prompt=schedule["prompt"],
-                timeout_seconds=int(schedule["timeout_minutes"]) * 60,
-                max_steps=int(schedule["max_steps"]),
-                log_file=log_path,
-                unattended=True,
-                schedule_meta=schedule,
-            )
-
+    if schedule["schedule"].get("kind") == "once":
         try:
-            if uses_local:
-                with hsched.acquire_named_lock("local-inference", blocking=True):
-                    exit_code = _execute_body()
-            else:
-                exit_code = _execute_body()
-        except SystemExit as exc:
-            exit_code = exc.code if isinstance(exc.code, int) else (1 if exc.code else 0)
-            if exit_code != 0:
-                _log_message(f"ERROR: Scheduled run exited during setup/launch (code {exit_code}).", err=True)
-        except KeyboardInterrupt:
-            exit_code = 130
-            _log_message("[INTERRUPTED] Scheduled run interrupted.", err=True)
-        except (StackError, ValueError, RuntimeError, OSError) as exc:
-            exit_code = 1
-            _log_message(f"ERROR: {exc}", err=True)
-        except Exception as exc:
-            exit_code = 1
-            _log_message(f"ERROR: Unexpected failure: {exc}", err=True)
-        finally:
-            cleanup_runtime()
-            cleanup_server()
-            duration_s = time.monotonic() - started_monotonic
-            summary = _read_log_tail_redacted(log_path, lines=20)
-            hsched.record_run_finish(schedule_id, exit_code, duration_s, log_path, summary=summary)
+            hsched.set_schedule_enabled(schedule_id, False, revision=schedule["revision"])
+            hsched.sync_os_scheduler(harness_cli_path=WORKSPACE / "bin" / "harness_cli.py")
+        except (ValueError, RuntimeError, OSError) as exc:
+            _log_message(f"[WARNING] Could not disable/sync one-shot schedule '{schedule_id}': {exc}", err=True)
 
-        if schedule["schedule"].get("kind") == "once":
-            try:
-                hsched.set_schedule_enabled(schedule_id, False)
-                hsched.sync_os_scheduler(harness_cli_path=WORKSPACE / "bin" / "harness_cli.py")
-            except (ValueError, RuntimeError, OSError) as exc:
-                _log_message(f"[WARNING] Could not disable/sync one-shot schedule '{schedule_id}': {exc}", err=True)
-
-        return int(exit_code)
+    return int(exit_code)
 
 
 def _handle_schedule_command(rest: list[str], assume_yes: bool = False) -> int:
@@ -6581,7 +6595,7 @@ def _prompt_schedule_stack_and_modes(
 ) -> Optional[tuple[str, str, str, str, str]]:
     stacks = list(get_all_stacks().keys())
     if cur_stack not in stacks:
-        cur_stack = stacks[0]
+        hs.notice(f"Saved stack '{cur_stack}' is missing. Choose an available stack to save.")
     raw_stack = _read_prompt(f"Stack ({'/'.join(stacks)}) [{cur_stack}]: ").strip().lower()
     stack = cur_stack if not raw_stack else raw_stack
     if stack not in stacks:
@@ -6603,7 +6617,9 @@ def _prompt_schedule_stack_and_modes(
         hs.pause_enter()
         return None
 
-    local_model = cur_local_model
+    if mode != cur_mode:
+        cur_local_model = cur_api_profile = ""
+    local_model = cur_local_model if mode != "cloud" else ""
     if mode in ("local", "api"):
         raw_lm = _read_prompt(f"Local model override (blank=default) [{cur_local_model or 'default'}]: ").strip()
         if raw_lm == "-":
@@ -6611,7 +6627,7 @@ def _prompt_schedule_stack_and_modes(
         elif raw_lm:
             local_model = raw_lm
 
-    api_profile = cur_api_profile
+    api_profile = cur_api_profile if mode != "local" else ""
     if mode in ("api", "cloud"):
         profiles = get_saved_api_profiles()
         if profiles:
@@ -6663,7 +6679,7 @@ def _add_schedule_wizard() -> None:
         timeout_min = int(raw_timeout) if raw_timeout else hsched.DEFAULT_TIMEOUT_MINUTES
         max_steps = int(raw_steps) if raw_steps else hsched.DEFAULT_MAX_STEPS
         entry = {
-            "id": hsched.slugify_schedule_id(name, [s["id"] for s in hsched.load_schedules()]),
+            "id": "",
             "name": name,
             "enabled": True,
             "schedule": timing,
@@ -6680,7 +6696,7 @@ def _add_schedule_wizard() -> None:
             "max_steps": max_steps,
         }
         hs.section("Confirm Schedule")
-        hs.field("ID", entry["id"])
+        hs.field("ID", "Assigned on save")
         hs.field("When", hsched.describe_schedule(timing))
         hs.field("OS Trigger", hsched.preview_os_trigger(timing))
         hs.field("Project", entry["project"])
@@ -6691,10 +6707,10 @@ def _add_schedule_wizard() -> None:
             print("Cancelled.")
             hs.pause_enter()
             return
-        saved = hsched.upsert_schedule(entry, allowed_stacks=set(get_all_stacks()))
+        saved, result = hsched.save_and_sync(entry, harness_cli_path=WORKSPACE / "bin" / "harness_cli.py")
         print(f"Created schedule '{saved['id']}'.")
-        _sync_and_report_schedule()
-    except ValueError as exc:
+        hsched._print_sync_result(result)
+    except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as exc:
         hs.notice(f"ERROR: {exc}")
     hs.pause_enter()
 
@@ -6742,8 +6758,8 @@ def _edit_schedule_wizard(sid: str) -> None:
     cur_run_when = existing.get("run_when", hsched.DEFAULT_RUN_WHEN)
     raw_run_when = _read_prompt(f"Run when (background/session_only) [{cur_run_when}]: ").strip().lower()
     run_when = raw_run_when or cur_run_when
-    cur_win = existing.get("window_mode", hsched.DEFAULT_WINDOW_MODE)
-    window_mode = cur_win
+    cur_win = existing["window_mode"] if run_when == cur_run_when else hsched.DEFAULT_WINDOW_MODE
+    window_mode = hsched.DEFAULT_WINDOW_MODE
     if run_when == "background":
         raw_win = _read_prompt(f"Background window (hidden/minimized/open) [{cur_win}]: ").strip().lower()
         window_mode = raw_win or cur_win
@@ -6769,10 +6785,10 @@ def _edit_schedule_wizard(sid: str) -> None:
             "timeout_minutes": int(raw_timeout) if raw_timeout else existing["timeout_minutes"],
             "max_steps": int(raw_steps) if raw_steps else existing["max_steps"],
         }
-        saved = hsched.upsert_schedule(updated, allowed_stacks=set(get_all_stacks()))
+        saved, result = hsched.save_and_sync(updated, harness_cli_path=WORKSPACE / "bin" / "harness_cli.py")
         print(f"Updated schedule '{saved['id']}'.")
-        _sync_and_report_schedule()
-    except ValueError as exc:
+        hsched._print_sync_result(result)
+    except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as exc:
         hs.notice(f"ERROR: {exc}")
     hs.pause_enter()
 
@@ -6859,7 +6875,7 @@ def schedules_menu() -> None:
                 print(f"  Prompt:\n{hsched.redact_output(target['prompt'])}\n")
                 if _confirm(f"Approve and enable '{target['id']}'? [y/N]: ", default=False):
                     try:
-                        hsched.approve_schedule(target["id"], enable=True)
+                        hsched.approve_schedule(target["id"], enable=True, revision=target["revision"])
                         print(f"Approved and enabled '{target['id']}'.")
                         _sync_and_report_schedule()
                     except (ValueError, RuntimeError, OSError) as exc:
@@ -6879,10 +6895,10 @@ def schedules_menu() -> None:
                             print("Cancelled.")
                             hs.pause_enter()
                             continue
-                        updated = hsched.approve_schedule(target["id"], enable=True)
+                        updated = hsched.approve_schedule(target["id"], enable=True, revision=target["revision"])
                         state_word = "approved and enabled"
                     else:
-                        updated = hsched.set_schedule_enabled(target["id"], not target["enabled"])
+                        updated = hsched.set_schedule_enabled(target["id"], not target["enabled"], revision=target["revision"])
                         state_word = "enabled" if updated["enabled"] else "disabled"
                     print(f"Schedule '{updated['id']}' {state_word}.")
                     _sync_and_report_schedule()
@@ -6914,7 +6930,7 @@ def schedules_menu() -> None:
             target = _pick_schedule(schedules, "delete")
             if target is not None:
                 if _confirm(f"Delete schedule '{target['id']}' ({target['name']})? [y/N]: ", default=False):
-                    hsched.delete_schedule(target["id"])
+                    hsched.delete_schedule(target["id"], revision=target["revision"])
                     print(f"Deleted schedule '{target['id']}'.")
                     _sync_and_report_schedule()
                 else:
@@ -7064,7 +7080,7 @@ def build_bug_report_markdown(description: str = "", stack_override: str = "") -
                 head = line[:2000].rsplit(None, 1)
                 line = (head[0] if len(head) == 2 else "") + " [truncated]"
             lines.append(line)
-        text = "\n".join(lines)
+        text = hsched.redact_credentials("\n".join(lines))
         text = re.sub(r"\x1b\[[0-9;]*m|[\x00-\x09\x0b-\x1f\x7f]", "", text)
         text = re.sub(r"(?<![\w-])eyJ[\w-]+\.[\w-]+(?:\.[\w-]*)?", "[redacted]", text)
         text = re.sub(r"(?:AKIA|ASIA)[0-9A-Z]{12,}", "[redacted]", text)

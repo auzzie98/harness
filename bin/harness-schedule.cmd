@@ -1,20 +1,23 @@
 @echo off
 setlocal
 set "SCRIPT_DIR=%~dp0"
-py -3 -c "import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)" >nul 2>&1
+py -3 -I -c "import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)" >nul 2>&1
 if not errorlevel 1 (
-    py -3 "%SCRIPT_DIR%harness-schedule" %*
-    exit /b %ERRORLEVEL%
+    py -3 -I "%SCRIPT_DIR%harness-schedule" %*
+    goto :done
 )
-python -c "import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)" >nul 2>&1
+python -I -c "import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)" >nul 2>&1
 if not errorlevel 1 (
-    python "%SCRIPT_DIR%harness-schedule" %*
-    exit /b %ERRORLEVEL%
+    python -I "%SCRIPT_DIR%harness-schedule" %*
+    goto :done
 )
-python3 -c "import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)" >nul 2>&1
+python3 -I -c "import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)" >nul 2>&1
 if not errorlevel 1 (
-    python3 "%SCRIPT_DIR%harness-schedule" %*
-    exit /b %ERRORLEVEL%
+    python3 -I "%SCRIPT_DIR%harness-schedule" %*
+    goto :done
 )
 echo ERROR: Python 3.10+ is required to run harness-schedule. >&2
 exit /b 1
+
+:done
+exit /b %ERRORLEVEL%

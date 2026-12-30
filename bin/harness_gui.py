@@ -26,6 +26,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+_QT_ERROR = ""
 try:
     from PySide6.QtCore import QDate, QEvent, QPoint, QProcess, QProcessEnvironment, Qt, QThread, QTime, Signal
     from PySide6.QtGui import QIcon, QKeyEvent, QPixmap, QTextCursor
@@ -71,24 +72,13 @@ try:
         QWidget,
     )
 except (ImportError, OSError) as _qt_exc:
-    _msg = str(_qt_exc)
-    _low = _msg.lower()
-    if any(tok in _low for tok in ("libegl", "libgl", "libxkbcommon", "libxcb", ".so")):
-        print(
-            f"ERROR: Harness Desktop GUI failed to load a required system library ({_msg}).\n"
-            "On Debian/Ubuntu, install missing Qt dependencies (e.g. 'sudo apt install libegl1 libgl1 libxkbcommon-x11-0').",
-            file=sys.stderr,
-        )
-    elif isinstance(_qt_exc, ModuleNotFoundError) or "pyside6" in _low:
-        print(
-            "ERROR: Harness Desktop GUI requires PySide6.\n"
-            "Install it with 'pip install PySide6' or run with "
-            "'uv run --with PySide6-Essentials python bin/harness_gui.py'.",
-            file=sys.stderr,
-        )
-    else:
-        print(f"ERROR: Harness Desktop GUI failed to import PySide6: {_msg}", file=sys.stderr)
-    raise SystemExit(1)
+    # Leave pure editor helpers importable on machines without the desktop dependencies.
+    _QT_ERROR = str(_qt_exc) or "PySide6 unavailable"
+    QLabel = QDialog = QThread = QWidget = QMainWindow = object
+
+    def Signal(*args):
+        return None
+
 
 import harness_cli as hc  # noqa: E402
 import harness_hw as hw  # noqa: E402
@@ -2458,6 +2448,7 @@ class HarnessMainWindow(QMainWindow):
         self._sched_state: dict = {}
         self._sched_next_runs: dict[str, str] = {}
         self._sched_editing_id = ""
+        self._sched_original = None
         self._sched_id_edited = False
         self._sched_snapshot: Optional[dict] = None
         self._sched_user_modified = False
@@ -4907,6 +4898,9 @@ class HarnessMainWindow(QMainWindow):
 
     def _sched_set_combo_data(self, combo: QComboBox, value: str, fallback_idx: int = 0) -> None:
         idx = combo.findData(value)
+        if idx < 0 and combo is self.sched_stack and value:
+            combo.addItem(f"Missing stack '{value}' — select a replacement before saving", value)
+            idx = combo.findData(value)
         if idx >= 0:
             combo.setCurrentIndex(idx)
         elif combo.count() > 0:
@@ -5218,6 +5212,8 @@ class HarnessMainWindow(QMainWindow):
         for w in widgets_to_block:
             w.blockSignals(True)
 
+        # Keep the revision displayed in the form even if the table refreshes while dirty.
+        self._sched_original = entry
         if entry is None:
             self._sched_editing_id = ""
             self._sched_id_edited = False
@@ -5601,9 +5597,10 @@ class HarnessMainWindow(QMainWindow):
     def _sched_save_clicked(self) -> None:
         raw_name = self.sched_name.text().strip()
         raw_id = self.sched_id.text().strip()
-        if not raw_id and raw_name:
-            raw_id = hsched.slugify_schedule_id(raw_name, [s["id"] for s in self._sched_entries])
-        if not self._sched_editing_id and any(s["id"] == raw_id for s in self._sched_entries):
+        auto_id = not self._sched_editing_id and (not self._sched_id_edited or not raw_id)
+        if auto_id and raw_name:
+            raw_id = hsched.slugify_schedule_id(raw_name)
+        elif not self._sched_editing_id and any(s["id"] == raw_id for s in self._sched_entries):
             QMessageBox.warning(
                 self,
                 "Duplicate Schedule ID",
@@ -5611,7 +5608,7 @@ class HarnessMainWindow(QMainWindow):
             )
             return
 
-        existing = next((s for s in self._sched_entries if s["id"] == raw_id), None)
+        existing = self._sched_original
         approved = True
         created_by = existing.get("created_by", "owner") if existing else "owner"
         if existing is not None and not existing.get("approved", True):
@@ -5648,6 +5645,8 @@ class HarnessMainWindow(QMainWindow):
         }
         allowed_stacks = set(hc.get_all_stacks().keys())
         try:
+            if existing:
+                entry["revision"] = existing["revision"]
             validated = hsched.validate_schedule(entry, allowed_stacks=allowed_stacks)
         except ValueError as exc:
             QMessageBox.warning(self, "Invalid Schedule", str(exc))
@@ -5658,9 +5657,12 @@ class HarnessMainWindow(QMainWindow):
             return
 
         try:
-            saved = hsched.upsert_schedule(validated, allowed_stacks=allowed_stacks)
-            sync_res = hsched.sync_os_scheduler(harness_cli_path=SCRIPT_DIR / "harness_cli.py")
-        except (ValueError, RuntimeError, OSError) as exc:
+            if auto_id:
+                validated["id"] = ""  # The displayed slug is a preview until the store lock is held.
+            saved, sync_res = hsched.save_and_sync(
+                validated, allowed_stacks=allowed_stacks, harness_cli_path=SCRIPT_DIR / "harness_cli.py"
+            )
+        except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as exc:
             QMessageBox.critical(self, "Save / Sync Failed", str(exc))
             return
 
@@ -5688,7 +5690,7 @@ class HarnessMainWindow(QMainWindow):
         if reply != QMessageBox.Yes:
             return
         try:
-            hsched.delete_schedule(sid)
+            hsched.delete_schedule(sid, revision=self._sched_original["revision"])
             sync_res = hsched.sync_os_scheduler(harness_cli_path=SCRIPT_DIR / "harness_cli.py")
         except (ValueError, RuntimeError, OSError) as exc:
             QMessageBox.critical(self, "Delete Failed", str(exc))
@@ -6690,6 +6692,16 @@ class HarnessMainWindow(QMainWindow):
 
 
 def main() -> int:
+    if _QT_ERROR:
+        if any(tok in _QT_ERROR.lower() for tok in ("libegl", "libgl", "libxkbcommon", "libxcb", ".so")):
+            print(f"ERROR: Harness Desktop GUI failed to load a required system library ({_QT_ERROR}).\n"
+                  "On Debian/Ubuntu, install missing Qt dependencies (e.g. 'sudo apt install libegl1 libgl1 libxkbcommon-x11-0').",
+                  file=sys.stderr)
+            return 1
+        print(f"ERROR: Harness Desktop requires PySide6 and its system libraries ({_QT_ERROR}).\n"
+              "Install with 'pip install PySide6' or run with "
+              "'uv run --with PySide6-Essentials python bin/harness_gui.py'.", file=sys.stderr)
+        return 1
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
     theme_id = hc.load_env_vars().get("GUI_THEME", "harness")

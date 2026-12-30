@@ -37,8 +37,12 @@ DEFAULT_DIR = os.path.realpath(os.getcwd())
 
 MAX_TREE_DEPTH = 64
 
-_BEGIN_PRIV_KEY_RE = re.compile(r"-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----")
-_END_PRIV_KEY_RE = re.compile(r"-----END [A-Z0-9 ]{0,40}PRIVATE KEY-----")
+_BEGIN_PRIV_KEY_RE = re.compile(r"-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----")
+_END_PRIV_KEY_RE = re.compile(r"-----END [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----")
+# What follows a header whose END line was cut off.
+_PRIV_KEY_TAIL_RE = re.compile(
+    r"(?:\s*(?:Line \d+: |\d+: )?(?:[A-Za-z-]+: [^\r\n]*|=?[A-Za-z0-9+/]{4,}={0,2}(?![^\r\n])|[A-Za-z0-9+/=]{16,}))*"
+)
 
 # Names may carry a prefix (FOO_API_KEY, DB_PASSWORD). Short words need a "_"/"-" before the
 # suffix, and token counters (max_token, input_token, ...) are not secrets.
@@ -81,6 +85,58 @@ def _redact_cli(match):
     elif flag.startswith("-p") and not re.search(r"\b(?:sshpass|(?:docker|podman)\s+login)\b[^\r\n;|&]*$", prefix):
         return match.group(0)
     return flag + "[REDACTED]"
+
+
+def _credential_like(value):
+    if len(value) < 8 or re.search(r"\s", value) or re.match(r"(?i)\[REDACTED|\$|\{\{|<|https?://", value):
+        return False
+    return bool(re.search(r"[A-Za-z]", value) and re.search(r"[\d+=]", value)) or (
+        len(value) >= 20 and bool(re.search(r"[A-Z]", value)) and bool(re.search(r"[a-z]", value)))
+
+
+def _redact_auth(match):
+    return match.group(1) + "[REDACTED]" if _credential_like(match.group(2)) else match.group(0)
+
+
+# "password:" or "token=" with the value alone on the next line.
+_NEXT_LINE_RE = re.compile(
+    r"(?i)((?<![A-Za-z0-9_-])(?:" + _SECRET_NAMES + r"|token|authorization|cookie)[\"']?[ \t]*[:=][ \t]*(?:[|>][-+]?[ \t]*)?"
+    r"\r?\n(?:Line \d+: |\d+: )?[ \t]*)([\"']?)([^\s\"']+)\2(?=,?[ \t]*(?:\r?\n|$))"
+)
+
+
+def _redact_next_line(match):
+    value = match.group(3)
+    if (len(value) < 4 or re.match(r"[$\[{(<#*&!|>-]", value) or re.search(r"[({]|:$|^[A-Za-z_]\w*=|^\d{1,7}$", value)
+            or re.match(r"(?i)(?:null|none|true|false|undefined|inherit|str|string|int|bool|object|required)$", value)
+            or re.match(r"(?:[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+|(?:[A-Za-z]+_)*(?:key|token|secret|password|passwd))$", value)):
+        return match.group(0)
+    return f"{match.group(1)}{match.group(2)}[REDACTED]{match.group(2)}"
+
+
+# Forms that are secret whatever surrounds them. These run before the name=value patterns,
+# which would otherwise consume only the first word of a longer form.
+FORM_PATTERNS = [
+    # Azure storage keys and SAS signatures; credentials passed in a query string.
+    (re.compile(r"(?i)\b((?:Account|SharedAccess)Key=)[A-Za-z0-9+/=]{8,}"), r"\1[REDACTED]"),
+    (re.compile(
+        r"(?i)((?:[?&]|&amp;)(?:token|access_token|refresh_token|id_token|auth_token|api_key|apikey|sig|secret|"
+        r"client_secret)=)(?![$\[{<])[^&\s\"'<>#`]+"), r"\1[REDACTED]"),
+    (re.compile(r"(?i)\b(sv=[^\s\"'<>]{0,500}?&sig=)(?!\[)[^&\s\"'<>]+"), r"\1[REDACTED]"),
+    (re.compile(r"(?i)AGE-SECRET-KEY-1[0-9A-Z]{20,}"), "[REDACTED]"),
+    (re.compile(r"PuTTY-User-Key-File-\d:[\s\S]{0,20000}?Private-MAC:[^\r\n]*"), "[REDACTED]"),
+    (re.compile(r"Private-Lines:[ \t]*\d+(?:\r?\n(?:Line \d+: |\d+: )?[A-Za-z0-9+/=]+(?![^\r\n]))+"), "[REDACTED]"),
+    (re.compile(r"(?i)(Private-MAC:[ \t]*)[0-9a-f]{20,}"), r"\1[REDACTED]"),
+    # Bitcoin WIF and BIP32 extended private keys.
+    (re.compile(r"\b(?:5[1-9A-HJ-NP-Za-km-z]{50}|[KL][1-9A-HJ-NP-Za-km-z]{51})\b"), "[REDACTED]"),
+    (re.compile(r"\b[xtyz]prv[1-9A-HJ-NP-Za-km-z]{50,}"), "[REDACTED]"),
+    # host:port:database:user:password
+    (re.compile(
+        r"(?m)^((?:Line \d+: |\d+: )?[ \t]*[^\s:#/]+:(?:\d{2,5}|\*):(?!\d+:)[^:\s/]+:(?!(?:error|warning|note|info):)"
+        r"[^:\s/]+:)(?!\d+(?::|\s|$))[^\s]+(?=[ \t]*\r?$)"), r"\1[REDACTED]"),
+    (re.compile(r"(?i)(\"auth\"[ \t]*:[ \t]*\")((?:\\.|[^\"\\\r\n])+)(?=\")"), _redact_auth),
+    (_NEXT_LINE_RE, _redact_next_line),
+]
 
 
 REDACT_PATTERNS = [
@@ -182,7 +238,7 @@ def _safe_int(val, default=0):
 
 def _redact_private_keys(text):
     """Redact PEM private-key blocks and headers in linear time without backtracking."""
-    if "PRIVATE KEY-----" not in text:
+    if "PRIVATE KEY" not in text:
         return text
     parts = []
     pos = 0
@@ -194,12 +250,8 @@ def _redact_private_keys(text):
             break
         parts.append(text[pos : bm.start()])
         em = _END_PRIV_KEY_RE.search(text, bm.end())
-        if em:
-            parts.append("[REDACTED]")
-            pos = em.end()
-        else:
-            parts.append("[REDACTED]")
-            pos = bm.end()
+        parts.append("[REDACTED]")
+        pos = em.end() if em else _PRIV_KEY_TAIL_RE.match(text, bm.end()).end()
     return "".join(parts)
 
 
@@ -272,7 +324,7 @@ def redact(text):
         out = re.sub(
             re.escape(home) + r"(?![A-Za-z0-9_.-])(?:[\\/][^\s'\"`,;<>|\]\)\}]*)?", "~/[REDACTED]", out
         )
-    for pat, repl in REDACT_PATTERNS:
+    for pat, repl in FORM_PATTERNS + REDACT_PATTERNS:
         out = pat.sub(repl, out)
     return out
 

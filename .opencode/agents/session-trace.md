@@ -200,6 +200,135 @@ permissions:
     resource: "*firebase_adminsdk*.json"
     effect: deny
   - action: read
+    resource: "*.pgpass"
+    effect: deny
+  - action: read
+    resource: "*pgpass.conf"
+    effect: deny
+  - action: read
+    resource: "*.cargo/credentials*"
+    effect: deny
+  - action: read
+    resource: "*solana/*id.json"
+    effect: deny
+  - action: read
+    resource: "*opencode/auth.json"
+    effect: deny
+  - action: read
+    resource: "*.vault-token"
+    effect: deny
+  - action: read
+    resource: "*.tfvars"
+    effect: deny
+  - action: read
+    resource: "*.tfvars.json"
+    effect: deny
+  - action: read
+    resource: "*.ppk"
+    effect: deny
+  - action: read
+    resource: "*secring.gpg"
+    effect: deny
+  - action: read
+    resource: "*.password-store/*"
+    effect: deny
+  - action: read
+    resource: "Login Data"
+    effect: deny
+  - action: read
+    resource: "*/Login Data"
+    effect: deny
+  - action: read
+    resource: "Cookies"
+    effect: deny
+  - action: read
+    resource: "*/Cookies"
+    effect: deny
+  - action: read
+    resource: "Local State"
+    effect: deny
+  - action: read
+    resource: "*/Local State"
+    effect: deny
+  - action: read
+    resource: "Web Data"
+    effect: deny
+  - action: read
+    resource: "*/Web Data"
+    effect: deny
+  - action: read
+    resource: "logins.json"
+    effect: deny
+  - action: read
+    resource: "*/logins.json"
+    effect: deny
+  - action: read
+    resource: "*key4.db"
+    effect: deny
+  - action: read
+    resource: "*key3.db"
+    effect: deny
+  - action: read
+    resource: "*cookies.sqlite"
+    effect: deny
+  - action: read
+    resource: "*cert9.db"
+    effect: deny
+  - action: read
+    resource: "age/keys.txt"
+    effect: deny
+  - action: read
+    resource: "*/age/keys.txt"
+    effect: deny
+  - action: read
+    resource: "*.agekey"
+    effect: deny
+  - action: read
+    resource: "age-key*"
+    effect: deny
+  - action: read
+    resource: "*/age-key*"
+    effect: deny
+  - action: read
+    resource: "_netrc"
+    effect: deny
+  - action: read
+    resource: "*/_netrc"
+    effect: deny
+  - action: read
+    resource: "*.ssh/id_*"
+    effect: deny
+  - action: read
+    resource: "*composer/auth.json"
+    effect: deny
+  - action: read
+    resource: "*.gem/credentials*"
+    effect: deny
+  - action: read
+    resource: "*.rclone.conf"
+    effect: deny
+  - action: read
+    resource: "*rclone/rclone.conf"
+    effect: deny
+  - action: read
+    resource: "*.s3cfg"
+    effect: deny
+  - action: read
+    resource: "*.boto"
+    effect: deny
+  - action: read
+    resource: "*.m2/settings.xml"
+    effect: deny
+  - action: read
+    resource: "*.nuget/NuGet.Config"
+    effect: deny
+  - action: read
+    resource: "*api-profiles.json*"
+    effect: deny
+  - action: read
+    resource: "*cloud-coder.env*"
+    effect: deny
+  - action: read
     resource: "*id_*.pub"
     effect: allow
   - action: read
@@ -401,6 +530,135 @@ permissions:
     resource: "*firebase_adminsdk*.json"
     effect: deny
   - action: glob
+    resource: "*.pgpass"
+    effect: deny
+  - action: glob
+    resource: "*pgpass.conf"
+    effect: deny
+  - action: glob
+    resource: "*.cargo/credentials*"
+    effect: deny
+  - action: glob
+    resource: "*solana/*id.json"
+    effect: deny
+  - action: glob
+    resource: "*opencode/auth.json"
+    effect: deny
+  - action: glob
+    resource: "*.vault-token"
+    effect: deny
+  - action: glob
+    resource: "*.tfvars"
+    effect: deny
+  - action: glob
+    resource: "*.tfvars.json"
+    effect: deny
+  - action: glob
+    resource: "*.ppk"
+    effect: deny
+  - action: glob
+    resource: "*secring.gpg"
+    effect: deny
+  - action: glob
+    resource: "*.password-store/*"
+    effect: deny
+  - action: glob
+    resource: "Login Data"
+    effect: deny
+  - action: glob
+    resource: "*/Login Data"
+    effect: deny
+  - action: glob
+    resource: "Cookies"
+    effect: deny
+  - action: glob
+    resource: "*/Cookies"
+    effect: deny
+  - action: glob
+    resource: "Local State"
+    effect: deny
+  - action: glob
+    resource: "*/Local State"
+    effect: deny
+  - action: glob
+    resource: "Web Data"
+    effect: deny
+  - action: glob
+    resource: "*/Web Data"
+    effect: deny
+  - action: glob
+    resource: "logins.json"
+    effect: deny
+  - action: glob
+    resource: "*/logins.json"
+    effect: deny
+  - action: glob
+    resource: "*key4.db"
+    effect: deny
+  - action: glob
+    resource: "*key3.db"
+    effect: deny
+  - action: glob
+    resource: "*cookies.sqlite"
+    effect: deny
+  - action: glob
+    resource: "*cert9.db"
+    effect: deny
+  - action: glob
+    resource: "age/keys.txt"
+    effect: deny
+  - action: glob
+    resource: "*/age/keys.txt"
+    effect: deny
+  - action: glob
+    resource: "*.agekey"
+    effect: deny
+  - action: glob
+    resource: "age-key*"
+    effect: deny
+  - action: glob
+    resource: "*/age-key*"
+    effect: deny
+  - action: glob
+    resource: "_netrc"
+    effect: deny
+  - action: glob
+    resource: "*/_netrc"
+    effect: deny
+  - action: glob
+    resource: "*.ssh/id_*"
+    effect: deny
+  - action: glob
+    resource: "*composer/auth.json"
+    effect: deny
+  - action: glob
+    resource: "*.gem/credentials*"
+    effect: deny
+  - action: glob
+    resource: "*.rclone.conf"
+    effect: deny
+  - action: glob
+    resource: "*rclone/rclone.conf"
+    effect: deny
+  - action: glob
+    resource: "*.s3cfg"
+    effect: deny
+  - action: glob
+    resource: "*.boto"
+    effect: deny
+  - action: glob
+    resource: "*.m2/settings.xml"
+    effect: deny
+  - action: glob
+    resource: "*.nuget/NuGet.Config"
+    effect: deny
+  - action: glob
+    resource: "*api-profiles.json*"
+    effect: deny
+  - action: glob
+    resource: "*cloud-coder.env*"
+    effect: deny
+  - action: glob
     resource: "*id_*.pub"
     effect: allow
   - action: glob
@@ -600,6 +858,135 @@ permissions:
     effect: deny
   - action: grep
     resource: "*firebase_adminsdk*.json"
+    effect: deny
+  - action: grep
+    resource: "*.pgpass"
+    effect: deny
+  - action: grep
+    resource: "*pgpass.conf"
+    effect: deny
+  - action: grep
+    resource: "*.cargo/credentials*"
+    effect: deny
+  - action: grep
+    resource: "*solana/*id.json"
+    effect: deny
+  - action: grep
+    resource: "*opencode/auth.json"
+    effect: deny
+  - action: grep
+    resource: "*.vault-token"
+    effect: deny
+  - action: grep
+    resource: "*.tfvars"
+    effect: deny
+  - action: grep
+    resource: "*.tfvars.json"
+    effect: deny
+  - action: grep
+    resource: "*.ppk"
+    effect: deny
+  - action: grep
+    resource: "*secring.gpg"
+    effect: deny
+  - action: grep
+    resource: "*.password-store/*"
+    effect: deny
+  - action: grep
+    resource: "Login Data"
+    effect: deny
+  - action: grep
+    resource: "*/Login Data"
+    effect: deny
+  - action: grep
+    resource: "Cookies"
+    effect: deny
+  - action: grep
+    resource: "*/Cookies"
+    effect: deny
+  - action: grep
+    resource: "Local State"
+    effect: deny
+  - action: grep
+    resource: "*/Local State"
+    effect: deny
+  - action: grep
+    resource: "Web Data"
+    effect: deny
+  - action: grep
+    resource: "*/Web Data"
+    effect: deny
+  - action: grep
+    resource: "logins.json"
+    effect: deny
+  - action: grep
+    resource: "*/logins.json"
+    effect: deny
+  - action: grep
+    resource: "*key4.db"
+    effect: deny
+  - action: grep
+    resource: "*key3.db"
+    effect: deny
+  - action: grep
+    resource: "*cookies.sqlite"
+    effect: deny
+  - action: grep
+    resource: "*cert9.db"
+    effect: deny
+  - action: grep
+    resource: "age/keys.txt"
+    effect: deny
+  - action: grep
+    resource: "*/age/keys.txt"
+    effect: deny
+  - action: grep
+    resource: "*.agekey"
+    effect: deny
+  - action: grep
+    resource: "age-key*"
+    effect: deny
+  - action: grep
+    resource: "*/age-key*"
+    effect: deny
+  - action: grep
+    resource: "_netrc"
+    effect: deny
+  - action: grep
+    resource: "*/_netrc"
+    effect: deny
+  - action: grep
+    resource: "*.ssh/id_*"
+    effect: deny
+  - action: grep
+    resource: "*composer/auth.json"
+    effect: deny
+  - action: grep
+    resource: "*.gem/credentials*"
+    effect: deny
+  - action: grep
+    resource: "*.rclone.conf"
+    effect: deny
+  - action: grep
+    resource: "*rclone/rclone.conf"
+    effect: deny
+  - action: grep
+    resource: "*.s3cfg"
+    effect: deny
+  - action: grep
+    resource: "*.boto"
+    effect: deny
+  - action: grep
+    resource: "*.m2/settings.xml"
+    effect: deny
+  - action: grep
+    resource: "*.nuget/NuGet.Config"
+    effect: deny
+  - action: grep
+    resource: "*api-profiles.json*"
+    effect: deny
+  - action: grep
+    resource: "*cloud-coder.env*"
     effect: deny
   - action: grep
     resource: "*id_*.pub"
@@ -822,6 +1209,135 @@ permissions:
     effect: deny
   - action: edit
     resource: "*firebase_adminsdk*.json"
+    effect: deny
+  - action: edit
+    resource: "*.pgpass"
+    effect: deny
+  - action: edit
+    resource: "*pgpass.conf"
+    effect: deny
+  - action: edit
+    resource: "*.cargo/credentials*"
+    effect: deny
+  - action: edit
+    resource: "*solana/*id.json"
+    effect: deny
+  - action: edit
+    resource: "*opencode/auth.json"
+    effect: deny
+  - action: edit
+    resource: "*.vault-token"
+    effect: deny
+  - action: edit
+    resource: "*.tfvars"
+    effect: deny
+  - action: edit
+    resource: "*.tfvars.json"
+    effect: deny
+  - action: edit
+    resource: "*.ppk"
+    effect: deny
+  - action: edit
+    resource: "*secring.gpg"
+    effect: deny
+  - action: edit
+    resource: "*.password-store/*"
+    effect: deny
+  - action: edit
+    resource: "Login Data"
+    effect: deny
+  - action: edit
+    resource: "*/Login Data"
+    effect: deny
+  - action: edit
+    resource: "Cookies"
+    effect: deny
+  - action: edit
+    resource: "*/Cookies"
+    effect: deny
+  - action: edit
+    resource: "Local State"
+    effect: deny
+  - action: edit
+    resource: "*/Local State"
+    effect: deny
+  - action: edit
+    resource: "Web Data"
+    effect: deny
+  - action: edit
+    resource: "*/Web Data"
+    effect: deny
+  - action: edit
+    resource: "logins.json"
+    effect: deny
+  - action: edit
+    resource: "*/logins.json"
+    effect: deny
+  - action: edit
+    resource: "*key4.db"
+    effect: deny
+  - action: edit
+    resource: "*key3.db"
+    effect: deny
+  - action: edit
+    resource: "*cookies.sqlite"
+    effect: deny
+  - action: edit
+    resource: "*cert9.db"
+    effect: deny
+  - action: edit
+    resource: "age/keys.txt"
+    effect: deny
+  - action: edit
+    resource: "*/age/keys.txt"
+    effect: deny
+  - action: edit
+    resource: "*.agekey"
+    effect: deny
+  - action: edit
+    resource: "age-key*"
+    effect: deny
+  - action: edit
+    resource: "*/age-key*"
+    effect: deny
+  - action: edit
+    resource: "_netrc"
+    effect: deny
+  - action: edit
+    resource: "*/_netrc"
+    effect: deny
+  - action: edit
+    resource: "*.ssh/id_*"
+    effect: deny
+  - action: edit
+    resource: "*composer/auth.json"
+    effect: deny
+  - action: edit
+    resource: "*.gem/credentials*"
+    effect: deny
+  - action: edit
+    resource: "*.rclone.conf"
+    effect: deny
+  - action: edit
+    resource: "*rclone/rclone.conf"
+    effect: deny
+  - action: edit
+    resource: "*.s3cfg"
+    effect: deny
+  - action: edit
+    resource: "*.boto"
+    effect: deny
+  - action: edit
+    resource: "*.m2/settings.xml"
+    effect: deny
+  - action: edit
+    resource: "*.nuget/NuGet.Config"
+    effect: deny
+  - action: edit
+    resource: "*api-profiles.json*"
+    effect: deny
+  - action: edit
+    resource: "*cloud-coder.env*"
     effect: deny
 ---
 

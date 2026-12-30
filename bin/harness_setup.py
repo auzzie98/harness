@@ -6,14 +6,18 @@ Uses Python 3 standard library only so it runs cleanly on fresh Linux and Window
 
 from __future__ import annotations
 
+import bz2
 import functools
+import gzip
 import hashlib
 import http.client
 import json
+import lzma
 import os
 import platform
 import re
 import shutil
+import stat
 import struct
 import subprocess
 import sys
@@ -3220,6 +3224,97 @@ def install_llama_cpp() -> bool:
         return False
 
 
+ARCHIVE_MEMBER_LIMIT = 10_000
+ARCHIVE_FILE_LIMIT = 512 * 1024**2
+ARCHIVE_TOTAL_LIMIT = 1024**3
+
+
+class _CappedReader:
+    """Count the bytes a stream really yields, whatever the archive metadata claims."""
+
+    def __init__(self, stream, limit: int) -> None:
+        self.stream, self.left = stream, limit
+
+    def read(self, size: int = -1) -> bytes:
+        if size < 0 or size > self.left + 1:
+            size = self.left + 1
+        data = self.stream.read(size)
+        self.left -= len(data)
+        if self.left < 0:
+            raise ValueError("Archive expands past the extraction size limit")
+        return data
+
+
+def _check_member_name(name: str) -> None:
+    plain = name.replace("\\", "/")
+    if plain.startswith("/") or PureWindowsPath(name).drive or ".." in plain.split("/"):
+        raise ValueError(f"Unsafe path in archive: {name!r}")
+
+
+def _write_member(source, target: Path, total: list) -> None:
+    written = 0
+    with target.open("xb") as out:
+        while chunk := source.read(DOWNLOAD_CHUNK_BYTES):
+            written += len(chunk)
+            total[0] += len(chunk)
+            if written > ARCHIVE_FILE_LIMIT or total[0] > ARCHIVE_TOTAL_LIMIT:
+                raise ValueError("Archive expands past the extraction size limit")
+            out.write(chunk)
+
+
+def _extract_release_binaries(archive: Path, names: tuple, directory: Path) -> None:
+    """Stream only the named regular files out of a zip or tar archive, within fixed limits.
+
+    Links are never created. A link posing as a wanted binary, any device or FIFO,
+    and any path leaving the archive root refuse the whole archive.
+    """
+    wanted, total = set(names), [0]
+
+    def wanted_name(count: int, name: str, regular: bool, ignorable: bool) -> str:
+        if count > ARCHIVE_MEMBER_LIMIT:
+            raise ValueError("Too many files in archive")
+        _check_member_name(name)
+        if not regular and not ignorable:
+            raise ValueError(f"Special file in archive: {name!r}")
+        base = name.replace("\\", "/").rsplit("/", 1)[-1]
+        if base not in wanted:
+            return ""
+        if not regular:
+            raise ValueError(f"Archive entry is not a regular file: {name!r}")
+        return base
+
+    with archive.open("rb") as stream:
+        magic = stream.read(6)
+    try:
+        if magic.startswith(b"PK"):
+            with zipfile.ZipFile(archive) as zf:
+                for count, info in enumerate(zf.infolist(), 1):
+                    kind = stat.S_IFMT(info.external_attr >> 16)
+                    regular = not info.is_dir() and kind in (0, stat.S_IFREG)
+                    ignorable = info.is_dir() or kind in (stat.S_IFDIR, stat.S_IFLNK)
+                    if name := wanted_name(count, info.filename, regular, ignorable):
+                        with zf.open(info) as source:
+                            _write_member(source, directory / name, total)
+                        wanted.discard(name)
+        else:
+            opener = gzip.open if magic.startswith(b"\x1f\x8b") else (
+                lzma.open if magic.startswith(b"\xfd7zXZ\x00") else bz2.open if magic.startswith(b"BZh") else open
+            )
+            # Streaming mode, so every decompressed byte passes the counter, skipped members included.
+            with opener(archive, "rb") as raw, tarfile.open(
+                    fileobj=_CappedReader(raw, ARCHIVE_TOTAL_LIMIT), mode="r|") as tf:
+                for count, member in enumerate(tf, 1):
+                    ignorable = member.isdir() or member.issym() or member.islnk()
+                    if name := wanted_name(count, member.name, member.isreg(), ignorable):
+                        with tf.extractfile(member) as source:
+                            _write_member(source, directory / name, total)
+                        wanted.discard(name)
+    except (zipfile.BadZipFile, tarfile.TarError, lzma.LZMAError, EOFError) as exc:
+        raise ValueError(f"Corrupt or unsafe archive: {exc}") from exc
+    if wanted:
+        raise ValueError(f"Archive does not contain: {', '.join(sorted(wanted))}")
+
+
 def install_uv() -> bool:
     arch = "aarch64" if platform.machine().lower() in ("arm64", "aarch64") else "x86_64"
     target = "pc-windows-msvc.zip" if IS_WINDOWS else (
@@ -3269,20 +3364,13 @@ def _install_github_release_binary(
             if archive.stat().st_size != size or "sha256:" + sha.hexdigest() != digest:
                 raise ValueError("Release size or SHA256 mismatch")
 
-            for name in (binary_name, *extra):
-                exe = name + ".exe" if IS_WINDOWS else name
-                staged, dest = Path(tmp) / exe, bin_dir / exe
+            executables = tuple(n + ".exe" if IS_WINDOWS else n for n in (binary_name, *extra))
+            staging = Path(tmp) / "staged"
+            staging.mkdir()
+            _extract_release_binaries(archive, executables, staging)
+            for exe in executables:
+                staged, dest = staging / exe, bin_dir / exe
                 _check_file(dest)
-                if asset["name"].endswith(".zip"):
-                    with zipfile.ZipFile(archive) as zf:
-                        member = next(i for i in zf.infolist() if Path(i.filename).name == exe and not i.is_dir())
-                        with zf.open(member) as src, staged.open("xb") as out:
-                            shutil.copyfileobj(src, out)
-                else:
-                    with tarfile.open(archive) as tf:
-                        member = next(i for i in tf if i.isfile() and Path(i.name).name == exe)
-                        with tf.extractfile(member) as src, staged.open("xb") as out:
-                            shutil.copyfileobj(src, out)
                 if not IS_WINDOWS:
                     staged.chmod(0o755)
                 os.replace(staged, dest)
