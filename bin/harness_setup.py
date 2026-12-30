@@ -81,8 +81,38 @@ def _load_harness_env() -> dict[str, str]:
 
 
 def _save_harness_env_key(key: str, value: str) -> None:
-    """Update or append a single key in Harness's shared cloud-coder.env config file."""
+    """Update or append a single key in Harness's shared cloud-coder.env config file.
+
+    Holds the same cross-process lock as harness_cli.update_env_vars() so a concurrent
+    Settings save cannot be overwritten by this read-modify-write (issue #30).
+    """
     HARNESS_ENV_FILE.parent.mkdir(parents=True, exist_ok=True)
+    lock = HARNESS_ENV_FILE.with_suffix(HARNESS_ENV_FILE.suffix + ".lock")
+    if lock.is_symlink():
+        raise OSError(f"Refusing to use symlinked lock file: {lock}")
+    fd = os.open(lock, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        if IS_WINDOWS:
+            import msvcrt
+            while True:
+                try:
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError:
+                    time.sleep(0.05)
+        else:
+            import fcntl
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            _save_harness_env_key_locked(key, value)
+        finally:
+            if IS_WINDOWS:
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+    finally:
+        os.close(fd)
+
+
+def _save_harness_env_key_locked(key: str, value: str) -> None:
     lines: list[str] = []
     if HARNESS_ENV_FILE.is_file():
         try:
