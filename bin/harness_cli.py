@@ -3467,23 +3467,74 @@ def _resolve_api_profile_for_launch(
     return None
 
 
+def resolve_effective_routes(spec: dict | str, run_mode: str, *, local_model_id: str = "",
+                             api_profile_id: str = "", profiles: Optional[list[dict]] = None) -> dict:
+    """Resolve active routes without overriding explicit stack choices."""
+    if isinstance(spec, str):
+        spec = get_agent_stack_spec(spec)
+    mode = run_mode.strip().lower()
+    if mode == "hybrid":
+        mode = "api"
+    if mode not in ("local", "api", "cloud"):
+        raise ValueError(f"Unknown run mode: {run_mode}")
+    routes = {}
+    conflicts = []
+    missing = []
+    saved = spec.get("agent_models")
+    available = None
+    for agent in spec["active_agents"]:
+        if saved is None:
+            remote = mode == "cloud" or (mode == "api" and agent in spec.get("api_agents", ()))
+            routes[agent] = f"api:{api_profile_id or 'active'}" if remote else "local"
+            continue
+        route = routes[agent] = saved.get(agent, "local")
+        if mode == "local" and route != "local":
+            conflicts.append(f"Agent '{agent}' has Cloud API route '{route}', which conflicts with Local mode.")
+        elif mode == "cloud" and route == "local":
+            conflicts.append(f"Agent '{agent}' has a Local route, which conflicts with Cloud API mode.")
+        if route.startswith("api:"):
+            if available is None:
+                available = _profile_index(get_saved_api_profiles() if profiles is None else profiles)
+            pid = route[4:]
+            if pid.casefold() not in available:
+                if pid not in missing:
+                    missing.append(pid)
+                conflicts.append(f"Agent '{agent}' needs missing API profile '{pid}'.")
+        elif route != "local":
+            conflicts.append(f"Agent '{agent}' has invalid route '{route}'.")
+    return {"mode": mode, "routes": routes, "conflicts": conflicts, "missing_profiles": missing,
+            "uses_local": "local" in routes.values(),
+            "uses_cloud": any(r.startswith("api:") for r in routes.values())}
+
+
 def launch_local(
     target_dir: Path, model: Optional[dict], stack_override: str = "", exec_override: str = "",
     local_model_id: str = "",
 ) -> int:
-    """Launch a local stack or honor explicit per-agent routes from any launch mode."""
     cfg = load_env_vars()
     stack = get_agent_stack(cfg, stack_override)
-    spec = get_agent_stack_spec(stack)
-    execution = get_execution_mode(cfg, stack, "local", exec_override)
+    return _launch_with_routes(target_dir, cfg, get_agent_stack_spec(stack), "local", model,
+                               exec_override, local_model_id)
+
+
+def _launch_with_routes(target_dir, cfg, spec, mode, model, exec_override, local_model_id=""):
+    stack = spec["id"]
     profiles = None
+    needs_local = True
     if "agent_models" in spec:
-        try:
-            profiles = _stack_profiles(spec)
-        except StackError as exc:
-            hs.notice(f"ERROR: {exc}", file=sys.stderr)
+        saved = get_saved_api_profiles() if any(r.startswith("api:") for r in spec["agent_models"].values()) else []
+        result = resolve_effective_routes(spec, mode, profiles=saved)
+        if result["conflicts"]:
+            hs.notice("ERROR: " + " ".join(result["conflicts"]) +
+                      " Switch Run Mode to Hybrid or a compatible mode, edit the stack routes, "
+                      "or restore missing profiles.", file=sys.stderr)
             return 1
-    needs_local = profiles is None or "local" in spec["agent_models"].values()
+        needs_local = result["uses_local"]
+        routes = result["routes"]
+        index = _profile_index(saved)
+        profiles = {a: index[r[4:].casefold()] for a, r in routes.items() if r.startswith("api:")}
+        spec = {**spec, "agent_models": routes, "api_agents": tuple(profiles)}
+    execution = get_execution_mode(cfg, stack, mode, exec_override)
     slots = 0
     ctx_per_slot = tools_ok = None
     if needs_local:
@@ -3522,18 +3573,19 @@ def launch_local(
 
 def launch_api(
     target_dir: Path,
-    local_model: dict,
+    local_model: Optional[dict],
     override_api_model: str = "",
     api_profile: Optional[dict] = None,
     api_profile_query: str = "",
     stack_override: str = "",
     exec_override: str = "",
+    local_model_id: str = "",
 ) -> int:
     cfg = load_env_vars()
     stack = get_agent_stack(cfg, stack_override)
     spec = get_agent_stack_spec(stack)
     if "agent_models" in spec:
-        return launch_local(target_dir, local_model, stack, exec_override)
+        return _launch_with_routes(target_dir, cfg, spec, "api", local_model, exec_override, local_model_id)
     if not spec["supports_hybrid"]:
         return launch_cloud_only(
             target_dir,
@@ -3600,8 +3652,9 @@ def launch_cloud_only(
 ) -> int:
     cfg = load_env_vars()
     stack = get_agent_stack(cfg, stack_override)
-    if "agent_models" in get_agent_stack_spec(stack):
-        return launch_local(target_dir, None, stack, exec_override)
+    spec = get_agent_stack_spec(stack)
+    if "agent_models" in spec:
+        return _launch_with_routes(target_dir, cfg, spec, "cloud", None, exec_override)
     execution = get_execution_mode(cfg, stack, "cloud", exec_override)
     profile = _resolve_api_profile_for_launch(api_profile=api_profile, api_profile_query=api_profile_query)
     if profile is None:
@@ -5315,7 +5368,9 @@ def model_menu(target_dir: Path, local_model_id: str = "") -> tuple[str, int]:
                 hs.option(4, "Choose installed local model")
             choice = _read_prompt("Choose: ").strip()
             if choice == "1":
-                return "exit", launch_local(target_dir, None, stack, local_model_id=local_model_id)
+                if not stack_spec["api_agents"]:
+                    return "exit", launch_local(target_dir, None, stack, local_model_id=local_model_id)
+                return "exit", launch_api(target_dir, None, stack_override=stack, local_model_id=local_model_id)
             if choice == "2":
                 select_agent_stack_menu()
             elif choice == "3":
@@ -5997,7 +6052,13 @@ def _main(argv: list[str]) -> int:
 
     effective_stack = get_agent_stack(load_env_vars(), cli_stack)
     if "agent_models" in get_agent_stack_spec(effective_stack):
-        return launch_local(init_target_dir_for_cli(cli_target_dir), None, effective_stack, cli_exec, cli_local_model)
+        target_dir = init_target_dir_for_cli(cli_target_dir)
+        if cmd == "cloud":
+            return launch_cloud_only(target_dir, stack_override=effective_stack, exec_override=cli_exec)
+        if cmd == "api":
+            return launch_api(target_dir, None, stack_override=effective_stack, exec_override=cli_exec,
+                              local_model_id=cli_local_model)
+        return launch_local(target_dir, None, effective_stack, cli_exec, cli_local_model)
 
     if cmd == "cloud":
         if not ensure_ready_for_launch(allow_interactive=True, require_local_model=False):

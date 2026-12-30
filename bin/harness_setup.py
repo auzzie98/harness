@@ -6,6 +6,7 @@ Uses Python 3 standard library only so it runs cleanly on fresh Linux and Window
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import http.client
 import json
@@ -37,6 +38,7 @@ IS_WINDOWS = os.name == "nt"
 IS_MACOS = sys.platform == "darwin"
 IS_LINUX = sys.platform.startswith("linux")
 
+MIN_SHARD_GGUF_BYTES = 1024**2
 MIN_VALID_GGUF_BYTES = 10 * 1024 * 1024
 DOWNLOAD_CHUNK_BYTES = 1024 * 1024
 USER_AGENT = "harness-installer/1.0"
@@ -86,6 +88,9 @@ def _save_harness_env_key(key: str, value: str) -> None:
     Holds the same cross-process lock as harness_cli.update_env_vars() so a concurrent
     Settings save cannot be overwritten by this read-modify-write (issue #30).
     """
+    if any(not isinstance(item, str) or re.search(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]", item)
+           for item in (key, value)):
+        raise ValueError("Environment keys and values must be single-line text without control characters")
     HARNESS_ENV_FILE.parent.mkdir(parents=True, exist_ok=True)
     lock = HARNESS_ENV_FILE.with_suffix(HARNESS_ENV_FILE.suffix + ".lock")
     if lock.is_symlink():
@@ -2443,9 +2448,9 @@ def has_launcher_installed(model: dict) -> bool:
     )
 
 
-def _valid_local_gguf(path: Optional[Path]) -> bool:
+def _valid_local_gguf(path: Optional[Path], min_bytes: int = MIN_VALID_GGUF_BYTES) -> bool:
     try:
-        if not path or not path.is_file() or path.stat().st_size <= MIN_VALID_GGUF_BYTES:
+        if not path or path.is_symlink() or not path.is_file() or path.stat().st_size < min_bytes:
             return False
         with open(path, "rb", opener=_nofollow) as src:
             return src.read(4) == b"GGUF"
@@ -2478,11 +2483,118 @@ def model_shard_paths(model: dict, models_dir: Path) -> list[Path]:
     return paths
 
 
+def _shard_manifest_path(model: dict, models_dir: Path) -> Path:
+    primary = model_file_path(model, models_dir)
+    if primary is None:
+        raise ValueError("Unsafe model path")
+    path = primary.with_name(f".{primary.name}.verified.json")
+    _check_file(path)
+    return path
+
+
+def _write_shard_manifest(model: dict, models_dir: Path, shards: list[dict]) -> None:
+    path = _shard_manifest_path(model, models_dir)
+    records = [{k: shard[k] for k in ("filename", "size_bytes", "sha256")} for shard in shards]
+    out = tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False)
+    try:
+        with out:
+            json.dump({"shards": records}, out)
+        os.replace(out.name, path)
+    finally:
+        Path(out.name).unlink(missing_ok=True)
+
+
+def _file_identity(st):
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+
+@functools.lru_cache(maxsize=256)
+def _file_digest(path, identity):
+    with open(path, "rb", opener=_nofollow) as src:
+        if _file_identity(os.fstat(src.fileno())) != identity or src.read(4) != b"GGUF":
+            return ""
+        sha = hashlib.sha256(b"GGUF")
+        for chunk in iter(lambda: src.read(DOWNLOAD_CHUNK_BYTES), b""):
+            sha.update(chunk)
+        return sha.hexdigest() if _file_identity(os.fstat(src.fileno())) == identity else ""
+
+
+def _verify_file_sha256(path: Path, expected_bytes: int, expected_sha256: str,
+                        min_bytes: int = MIN_VALID_GGUF_BYTES) -> bool:
+    try:
+        if type(expected_bytes) is not int or expected_bytes < min_bytes or not _valid_local_gguf(path, min_bytes):
+            return False
+        st = path.stat()
+        if st.st_size != expected_bytes:
+            return False
+        if not expected_sha256:
+            return True
+        # Windows ctime is creation time. Only reuse large-file hashes on POSIX.
+        digest = _file_digest if not IS_WINDOWS and expected_bytes >= 256 * 1024**2 else _file_digest.__wrapped__
+        return digest(path, _file_identity(st)) == expected_sha256
+    except OSError:
+        return False
+
+
+def _catalog_pin(model: dict, filename: str, index: int) -> tuple[Optional[int], str]:
+    meta = model.get("shard_meta", {})
+    if len(model.get("hf_files") or []) <= 1:
+        entry = model
+    elif isinstance(meta, list):
+        if len(meta) != len(model["hf_files"]):
+            raise ValueError("Incomplete shard metadata")
+        entry = meta[index]
+    elif isinstance(meta, dict):
+        entry = meta.get(filename, {})
+    else:
+        raise ValueError("Invalid shard metadata")
+    if not isinstance(entry, dict) or entry.get("filename", filename) != filename:
+        raise ValueError("Invalid shard metadata")
+    digest = str(entry.get("sha256") or "").strip().lower()
+    if digest and not re.fullmatch(r"(?:sha256:)?[0-9a-f]{64}", digest):
+        raise ValueError("Invalid pinned sha256 in model catalog entry")
+    return entry.get("size_bytes"), digest.removeprefix("sha256:")
+
+
 def is_model_installed(model: dict, models_dir: Path) -> bool:
-    if model.get("single_launcher") and model.get("parallel_launcher") and has_launcher_installed(model):
+    multi = len(model.get("hf_files") or []) > 1
+    if (not multi and not model.get("sha256") and model.get("single_launcher")
+            and model.get("parallel_launcher") and has_launcher_installed(model)):
+        primary = model_file_path(model, models_dir)
+        if primary is None or not primary.exists():
+            return True
+    paths = model_shard_paths(model, models_dir)
+    if not paths or not all(p.is_file() for p in paths):
+        return False
+    if multi and (paths[0] != model_file_path(model, models_dir) or len(set(paths)) != len(paths)):
+        return False
+    try:
+        manifest = _shard_manifest_path(model, models_dir)
+        records = None
+        if manifest.exists():
+            with open(manifest, "rb", opener=_nofollow) as src:
+                records = json.loads(src.read(65536))["shards"]
+            if not isinstance(records, list) or len(records) != len(paths):
+                return False
+        elif not multi and not model.get("sha256"):
+            return _valid_local_gguf(paths[0])
+        names = model["hf_files"] if multi else [model.get("hf_file", paths[0].name)]
+        floor = MIN_SHARD_GGUF_BYTES if multi else MIN_VALID_GGUF_BYTES
+        for i, (name, path) in enumerate(zip(names, paths)):
+            size, digest = _catalog_pin(model, name, i)
+            if records is not None:
+                record = records[i]
+                if (record["filename"] != name or (size is not None and size != record["size_bytes"])
+                        or (digest and digest != record["sha256"])):
+                    return False
+                size, digest = record["size_bytes"], record["sha256"]
+            elif not multi and size is None:
+                size = path.stat().st_size  # A standalone digest also binds the file length.
+            if not digest or not _verify_file_sha256(path, size, digest, floor):
+                return False
         return True
-    shards = model_shard_paths(model, models_dir)
-    return bool(shards) and all(_valid_local_gguf(p) for p in shards)
+    except (OSError, ValueError, TypeError, KeyError, IndexError, RecursionError):
+        return False
 
 
 def get_installed_models(models_dir: Path) -> list[dict]:
@@ -2492,6 +2604,8 @@ def get_installed_models(models_dir: Path) -> list[dict]:
 def resolve_model_gguf_for_bench(model: dict, models_dir: Path) -> Optional[Path]:
     """Return a valid GGUF path for benchmarking, including from local launcher scripts."""
     direct = model_file_path(model, models_dir)
+    if model.get("hf_files"):
+        return direct if is_model_installed(model, models_dir) else None
     if _valid_local_gguf(direct):
         return direct
 
@@ -2645,13 +2759,16 @@ def _hf_tree(repo: str, revision: str, folder: str, token: str) -> list:
     return entries
 
 
-def _hf_file_info(entry: dict, *, listing: bool = False) -> tuple[int, str]:
+def _hf_file_info(entry: dict, *, listing: bool = False, allow_shard: bool = False) -> tuple[int, str]:
     lfs = entry.get("lfs") or {}
     if not isinstance(lfs, dict):
         raise ValueError("Invalid LFS metadata")
+    minimum = MIN_SHARD_GGUF_BYTES if allow_shard else 256 * 1024**2
     size = lfs.get("size", entry.get("size"))
     if (type(size) is not int or size != entry.get("size", size)
-            or not 256 * 1024**2 <= size <= 128 * 1024**3):
+            or not minimum <= size <= 128 * 1024**3):
+        if allow_shard:
+            raise ValueError("Missing or unsafe shard size (allowed 1 MiB to 128 GiB)")
         raise ValueError("Missing or unsafe main model size (allowed 256 MiB to 128 GiB)")
     digest = lfs.get("sha256") or lfs.get("oid") or ""
     if not isinstance(digest, str) or (digest and not re.fullmatch(r"(?:sha256:)?[0-9a-fA-F]{64}", digest)):
@@ -2661,13 +2778,18 @@ def _hf_file_info(entry: dict, *, listing: bool = False) -> tuple[int, str]:
     return size, digest.removeprefix("sha256:").lower()
 
 
-def _hf_metadata(repo: str, filename: str, token: str, revision: str = "main") -> tuple[int, str]:
-    if not _main_gguf(filename):
-        raise ValueError("Expected a single main GGUF filename")
+def _hf_metadata(repo: str, filename: str, token: str, revision: str = "main", *,
+                 allow_shard: bool = False, tree_cache: Optional[dict] = None) -> tuple[int, str]:
+    if not (_shard_gguf(filename) if allow_shard else _main_gguf(filename)):
+        raise ValueError("Invalid GGUF shard" if allow_shard else "Expected a single main GGUF filename")
     folder = filename.rpartition("/")[0]
-    for entry in _hf_tree(repo, revision, folder, token):
+    cache = tree_cache if tree_cache is not None else {}
+    key = (repo, revision, folder)
+    if key not in cache:
+        cache[key] = _hf_tree(repo, revision, folder, token)
+    for entry in cache[key]:
         if isinstance(entry, dict) and entry.get("type") == "file" and entry.get("path") == filename:
-            return _hf_file_info(entry)
+            return _hf_file_info(entry, allow_shard=allow_shard)
     raise ValueError(f"Exact file missing from {repo}: {filename}")
 
 
@@ -2706,6 +2828,38 @@ def inspect_hf_model_file(repo: str, filename: str, revision: str = "main", toke
     size, digest = _hf_metadata(repo, filename, token or _hf_token(), revision=revision)
     return {"repo": repo, "filename": filename, "revision": revision, "url": url,
             "size_bytes": size, "size_gib": round(size / 1024**3, 2), "sha256": digest}
+
+
+def inspect_hf_model(model: dict, token: str = "") -> dict:
+    repo = model.get("hf_repo")
+    revision = str(model.get("hf_revision") or "main").strip()
+    names = model.get("hf_files") or [model.get("hf_file")]
+    if (not isinstance(names, list) or names[0] != model.get("hf_file")
+            or not all(isinstance(n, str) for n in names)
+            or len({Path(n).name for n in names}) != len(names)):
+        raise ValueError("Invalid GGUF file list")
+    multi = len(names) > 1
+    token = token or _hf_token()
+    cache = {}
+    shards = []
+    for i, name in enumerate(names):
+        url = get_hf_url(model, repo, name, revision=revision, allow_shard=multi)
+        if not url:
+            raise ValueError("Invalid Hugging Face model source")
+        pinned_size, pin = _catalog_pin(model, name, i)
+        size, digest = _hf_metadata(repo, name, token, revision=revision, allow_shard=multi, tree_cache=cache)
+        if pinned_size is not None and size != pinned_size:
+            raise ValueError(f"Size mismatch against pinned catalog size for {name}")
+        if pin and digest and digest != pin:
+            raise ValueError(f"SHA256 mismatch against pinned catalog hash for {name}")
+        shards.append({"filename": name, "url": url, "size_bytes": size, "sha256": pin or digest})
+    total = sum(s["size_bytes"] for s in shards)
+    if not 256 * 1024**2 <= total <= 1024 * 1024**3:
+        raise ValueError("Unsafe total model size")
+    return {"repo": repo, "filename": names[0], "revision": revision, "url": shards[0]["url"],
+            "size_bytes": total, "size_gib": round(total / 1024**3, 2),
+            "sha256": "" if multi else shards[0]["sha256"], "shard_count": len(shards),
+            "shards": shards, "all_verified": all(s["sha256"] for s in shards)}
 
 
 def _pick_hf_gguf_from_repo(
@@ -3395,7 +3549,7 @@ def _resume_stream(url, token, identity, part, meta):
 
 def download_model(model: dict, models_dir: Path, *, confirmed: bool = False,
                    progress_cb=None, cancel_event=None, status_cb=None) -> bool:
-    """Install one exact HF file, resuming only verifiable partial downloads."""
+    """Install an exact HF model, resuming only verifiable partial downloads."""
     def report(message, *, file=None):
         if status_cb is not None:
             status_cb(message)
@@ -3421,21 +3575,10 @@ def download_model(model: dict, models_dir: Path, *, confirmed: bool = False,
         report(f"ERROR: Unsafe path or invalid source: {model.get('hf_repo')} / {model.get('hf_file')}", file=sys.stderr)
         return False
     repo, filename, url = source
-    raw_hf_files = model.get("hf_files")
-    if isinstance(raw_hf_files, list) and len(raw_hf_files) > 1:
-        shard_dests = model_shard_paths(model, models_dir)
-        if len(shard_dests) != len(raw_hf_files):
-            report(f"ERROR: Unsafe shard paths for {model.get('hf_repo')}", file=sys.stderr)
-            return False
-        shard_specs = []
-        for s_file, s_dest in zip(raw_hf_files, shard_dests):
-            s_url = get_hf_url(model, repo, s_file, allow_shard=True)
-            if not s_url:
-                report(f"ERROR: Invalid shard URL: {repo} / {s_file}", file=sys.stderr)
-                return False
-            shard_specs.append((s_file, s_dest, s_url))
-    else:
-        shard_specs = [(filename, dest, url)]
+    shard_dests = model_shard_paths(model, models_dir)
+    if not shard_dests or shard_dests[0] != dest:
+        report(f"ERROR: Unsafe shard paths for {repo}", file=sys.stderr)
+        return False
 
     token = _hf_token()
     current_part = dest.with_suffix(dest.suffix + ".part")
@@ -3450,55 +3593,33 @@ def download_model(model: dict, models_dir: Path, *, confirmed: bool = False,
             _check_file(path)
 
     try:
-        for _s_file, s_dest, _s_url in shard_specs:
+        for s_dest in shard_dests:
             s_part = s_dest.with_suffix(s_dest.suffix + ".part")
             check_shard_paths(s_dest, s_part, s_part.with_suffix(".part.meta.json"))
-        if is_model_installed(model, models_dir):
-            report(f"Already installed: {model['label']}")
-            progress("done")
-            return True
+        _shard_manifest_path(model, models_dir)
         if not confirmed and not _interactive_stdin():
             report("WARNING: Download requires interactive confirmation.")
             return False
         progress("metadata")
         if cancelled():
             return False
-        revision = str(model.get("hf_revision") or "main").strip()
-        pinned_sha = str(model.get("sha256") or "").strip().removeprefix("sha256:").lower()
-        if pinned_sha and len(shard_specs) == 1 and not re.fullmatch(r"[0-9a-f]{64}", pinned_sha):
-            raise ValueError("Invalid pinned sha256 in model catalog entry")
-
-        shard_meta_list: list[tuple[str, Path, str, int, str]] = []
-        total_all_bytes = 0
-        any_unverified = False
-        for idx_s, (s_file, s_dest, s_url) in enumerate(shard_specs, start=1):
-            if cancelled():
-                return False
-            current_file, current_url = s_file, s_url
-            if status_cb is not None:
-                tag = f" ({idx_s}/{len(shard_specs)})" if len(shard_specs) > 1 else ""
-                status_cb(f"Checking metadata for {repo} / {s_file}{tag}...")
-            s_bytes, hf_digest = _hf_metadata(repo, s_file, token, revision=revision)
-            use_pin = pinned_sha if len(shard_specs) == 1 else ""
-            if use_pin and hf_digest and hf_digest != use_pin:
-                raise ValueError(
-                    f"SHA256 mismatch against pinned catalog hash (expected {use_pin[:12]}..., HF reports {hf_digest[:12]}...)"
-                )
-            digest = use_pin or hf_digest
-            if not digest:
-                any_unverified = True
-            total_all_bytes += s_bytes
-            shard_meta_list.append((s_file, s_dest, s_url, s_bytes, digest))
-
+        info = inspect_hf_model(model, token)
+        revision = info["revision"]
+        total_all_bytes = info["size_bytes"]
+        shard_meta_list = [(s["filename"], path, s["url"], s["size_bytes"], s["sha256"])
+                           for s, path in zip(info["shards"], shard_dests)]
+        min_b = MIN_SHARD_GGUF_BYTES if len(shard_dests) > 1 else MIN_VALID_GGUF_BYTES
         if not confirmed:
             section(f"Download {model['label']} from Hugging Face")
             src_label = f"{repo}@{revision} / {filename}"
-            if len(shard_specs) > 1:
-                src_label += f" (+{len(shard_specs) - 1} shards)"
+            if len(shard_dests) > 1:
+                src_label += f" (+{len(shard_dests) - 1} shards)"
             field("Source", src_label)
-            field("Target", short_path(dest.parent if len(shard_specs) > 1 else dest))
+            field("Target", short_path(dest.parent if len(shard_dests) > 1 else dest))
             field("Size", _format_bytes(total_all_bytes))
-        if any_unverified:
+        if not info["all_verified"]:
+            if len(shard_dests) > 1:
+                raise ValueError("Refusing unverified download: every shard needs a published or pinned SHA256.")
             if os.environ.get("HARNESS_ALLOW_UNVERIFIED_MODEL") != "1":
                 raise ValueError(
                     "Refusing unverified download: no published SHA256 digest in Hugging Face metadata. "
@@ -3516,12 +3637,13 @@ def download_model(model: dict, models_dir: Path, *, confirmed: bool = False,
                 return False
 
         dest.parent.mkdir(parents=True, exist_ok=True)
-        needed_bytes = sum(s_bytes for _sf, s_dest, _su, s_bytes, _dg in shard_meta_list if not _valid_local_gguf(s_dest))
+        needed_bytes = sum(size for _, path, _, size, digest in shard_meta_list
+                           if not digest or not _verify_file_sha256(path, size, digest, min_b))
         free = shutil.disk_usage(dest.parent).free
-        if confirmed and free < needed_bytes + 512 * 1024**2:
+        if needed_bytes and confirmed and free < needed_bytes + 512 * 1024**2:
             raise OSError(f"Insufficient disk space: need {_format_bytes(needed_bytes + 512 * 1024**2)}, "
                           f"available {_format_bytes(free)}")
-        if not confirmed and free < needed_bytes + 1024**3:
+        if needed_bytes and not confirmed and free < needed_bytes + 1024**3:
             if not _ask_yes_no("Low disk space. Continue anyway?", default_yes=False):
                 return False
         if cancelled():
@@ -3533,7 +3655,7 @@ def download_model(model: dict, models_dir: Path, *, confirmed: bool = False,
             meta = part.with_suffix(".part.meta.json")
             current_part, current_url, current_file = part, s_url, s_file
             check_shard_paths(s_dest, part, meta)
-            if _valid_local_gguf(s_dest) and s_dest.stat().st_size == s_bytes:
+            if digest and _verify_file_sha256(s_dest, s_bytes, digest, min_b):
                 completed_bytes += s_bytes
                 continue
             if len(shard_meta_list) > 1:
@@ -3641,6 +3763,8 @@ def download_model(model: dict, models_dir: Path, *, confirmed: bool = False,
             os.replace(part, s_dest)
             completed_bytes += final_size
 
+        if info["all_verified"]:
+            _write_shard_manifest(model, models_dir, info["shards"])
         progress("done", total_all_bytes, total_all_bytes)
         if status_cb is not None:
             status_cb(f"Installed {model['label']} at {dest}")
