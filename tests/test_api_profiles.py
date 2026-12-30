@@ -579,7 +579,9 @@ class TestSavedApiProfiles(unittest.TestCase):
                 with mock.patch.object(
                     shutil, "get_terminal_size", return_value=os.terminal_size((cols, 40))
                 ), mock.patch("builtins.input", return_value="s"), mock.patch("sys.stdout", buf):
-                    hs.run_model_installer_menu(self.tmp, hw_profile=None)
+                    # A saved hardware profile opens Recommendations instead of All.
+                    with mock.patch.object(hs.hhw, "load_hardware_profile", return_value=None):
+                        hs.run_model_installer_menu(self.tmp, hw_profile=None)
                 rendered = buf.getvalue()
                 # Tier 4 header must appear exactly once, never duplicated below Tier 5
                 self.assertEqual(rendered.count("Tier 4  Mid"), 1)
