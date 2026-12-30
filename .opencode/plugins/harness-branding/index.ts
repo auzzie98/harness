@@ -372,6 +372,8 @@ function lexShell(src: string): { tokens: Token[]; substitutions: string[] } {
       if (next !== "\n") add(next, c + next)
     } else if (c === "#" && !word) {
       while (i + 1 < src.length && src[i + 1] !== "\n") i++
+    } else if (c === "$" && src[i + 1] === '"') {
+      continue
     } else if (c === "$" && src[i + 1] === "'") {
       const { text, end } = decodeAnsi(src, i + 2)
       if (end < 0) add(c)
@@ -544,7 +546,7 @@ function checkInvocation(words: Word[], redirects: Word[], state: ShellState, ru
           continue
         }
         if (/^-[A-Za-z]*c/.test(value())) inline = true
-        if (/^[-+][A-Za-z]*[oO]/.test(value())) i++
+        if (/^[-+][A-Za-z]*[oO]$/.test(value())) i++
       }
       if (inline) {
         if (i < words.length) analyzeShell(value(), { ...here }, run, depth + 1)

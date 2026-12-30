@@ -476,7 +476,8 @@ class TestPlugin(unittest.TestCase):  # #32, #34, #37
     def test_ansi_c_quoting_is_decoded(self) -> None:  # #32, #34
         self.assert_shell(
             [r"cat $'\x2eenv'", r"cat $'.\145nv'", r"cat $'\u002eenv'", r"cat $'\U0000002eenv'",
-             r"cat $'.env\0ignored'", r"$'\x2e/bin/harness-doc' x", r"./bin/$'h\x61rness-doc' x"],
+             r"cat $'.env\0ignored'", r'cat $".env"', r'$"./bin/harness-doc" x',
+             r"$'\x2e/bin/harness-doc' x", r"./bin/$'h\x61rness-doc' x"],
             [r"printf $'a\tb\n'", r"echo $'it\'s fine'", r"grep $'\cI' plain.txt"])
 
     def test_quotes_inside_substitutions(self) -> None:  # #32, #34
@@ -493,7 +494,7 @@ class TestPlugin(unittest.TestCase):  # #32, #34, #37
             ["bash --rcfile /dev/null -c 'cd realdir && cat secret_link'",
              "bash --rcfile /dev/null -c './bin/harness-doc'", "bash --init-file /dev/null -c './bin/harness-doc'",
              "bash --rcfile=/dev/null -c './bin/harness-doc'", "bash -O extglob -c './bin/harness-doc'",
-             "bash +O extglob -c './bin/harness-doc'"],
+             "bash +O extglob -c './bin/harness-doc'", "bash -oerrexit -c './bin/harness-doc'"],
             ["bash --rcfile /dev/null -c 'ls'"])
 
     def test_directory_stack(self) -> None:  # #34
