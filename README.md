@@ -239,6 +239,7 @@ Enable the Qt 6 desktop app during first-run setup or anytime via `harness setti
 | :--- | :--- |
 | **Launch** | Pick project, agent stack, execution/run mode, local model or API profile; build custom stacks; copy CLI commands or **Copy Bug Report** |
 | **Agents** | Inspect and edit agents, create new ones (deny-by-default), manage skills, and edit `.md` definitions directly |
+| **Schedules** | Create, edit, enable/disable, delete, inspect logs, and sync OS-scheduled Harness tasks |
 | **Models & Diagnostics** | Browse & download all 53 models (plus custom Hugging Face GGUFs), run `harness doctor` and hardware benchmarks |
 | **Local API** | Host any installed local model as an OpenAI-compatible HTTP endpoint |
 | **Settings** | Manage defaults, saved API profiles, compute mode, and folders |
@@ -262,6 +263,18 @@ harness serve --model <id> --host 127.0.0.1 --port 8080
 
 ---
 
+## Scheduled Tasks (OS Timers)
+
+Run recurring or one-shot Harness prompts unattended using native OS timers—no background Harness daemon required:
+
+- **Desktop GUI:** Open the **Schedules** tab to create, edit, enable/disable, delete, sync, and inspect logs for scheduled tasks.
+- **CLI (`harness schedule`):** Manage tasks from the terminal with `harness schedule list`, `show <id>`, `add`, `edit <id>`, `enable <id>`, `disable <id>`, `delete <id> --yes`, `logs <id>`, `sync`, or `run <id>`.
+- **Natural-Language Scheduling:** Ask `Chief`, `Dual Chief`, or `Solo` to schedule a task; they load the `schedule-management` skill and invoke the scoped `harness-schedule` wrapper (which intentionally forbids `run` to prevent recursive agent loops).
+- **OS Backends:** Uses `systemd --user` timers with a `crontab` fallback on Linux, and Windows Task Scheduler on Windows.
+- **Unattended Guardrails:** Project trust gate, `question` tool denied, per-schedule step (`--max-steps`, default `30`) and timeout (`--timeout`, default `20` min) caps, per-schedule lock to prevent overlapping runs, redacted log output, and single shared `llama.cpp` server reuse.
+
+---
+
 ## CLI Reference
 
 On Windows, replace `harness` with `Harness.bat` (e.g., `Harness.bat serve`, `Harness.bat update`).
@@ -273,6 +286,7 @@ On Windows, replace `harness` with `Harness.bat` (e.g., `Harness.bat serve`, `Ha
 | `harness api` | Launch hybrid mode *(saved API coder + local team)* |
 | `harness cloud` | Launch full API mode *(no local server)* |
 | `harness serve` | Host an OpenAI-compatible Local API server |
+| `harness schedule` | Create, manage, inspect logs, and sync OS-scheduled Harness tasks |
 | `harness setup` | Run or re-run the first-run setup wizard |
 | `harness models` | Browse and download local models from Hugging Face |
 | `harness test` / `bench` | Hardware check and local model speed benchmarks |

@@ -239,7 +239,7 @@ function redactDeep(value: any, keys: string[], depth = 0): any {
   return value
 }
 
-const HARNESS_TOOLS = ["harness-doc", "session-trace"]
+const HARNESS_TOOLS = ["harness-doc", "session-trace", "harness-schedule"]
 const ENV_DUMP = /(?:^|[;&|(\n`])\s*(?:printenv\b|(?:env(?:\s+-0|\s+--null)?|set|export(?:\s+-p)?|declare\s+-[px]+|compgen\s+-[ev])\s*(?=$|[;&|)>\n`]))|\/proc\/[^\s\/]+\/environ|\$\{?!?(?:CLOUD_CODER_API_KEY|HARNESS_CLOUD_)/
 
 type Word = { value: string; raw: string; brace: boolean; dynamic: boolean }
@@ -484,7 +484,7 @@ function checkProgram(program: string, state: ShellState, run: ShellRun): void {
 
 // Harness tool paths mentioned inside interpreter code.
 function checkCode(code: string, state: ShellState, run: ShellRun): void {
-  const refs = code.replace(/\\/g, "").match(/[^\s'"`(),\[\]{}=;]*(?:harness-doc|session-trace)(?:\.(?:cmd|bat|exe))?(?![\w.-])/g)
+  const refs = code.replace(/\\/g, "").match(/[^\s'"`(),\[\]{}=;]*(?:harness-doc|session-trace|harness-schedule)(?:\.(?:cmd|bat|exe))?(?![\w.-])/g)
   for (const ref of refs ?? []) checkProgram(ref, state, run)
 }
 

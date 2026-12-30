@@ -27,13 +27,14 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 try:
-    from PySide6.QtCore import QEvent, QPoint, QProcess, QProcessEnvironment, Qt, QThread, Signal
+    from PySide6.QtCore import QDate, QEvent, QPoint, QProcess, QProcessEnvironment, Qt, QThread, QTime, Signal
     from PySide6.QtGui import QIcon, QKeyEvent, QPixmap, QTextCursor
     from PySide6.QtWidgets import (
         QApplication,
         QButtonGroup,
         QCheckBox,
         QComboBox,
+        QDateEdit,
         QDialog,
         QDialogButtonBox,
         QDoubleSpinBox,
@@ -64,6 +65,7 @@ try:
         QTableWidget,
         QTableWidgetItem,
         QTabWidget,
+        QTimeEdit,
         QToolTip,
         QVBoxLayout,
         QWidget,
@@ -90,6 +92,7 @@ except (ImportError, OSError) as _qt_exc:
 
 import harness_cli as hc  # noqa: E402
 import harness_hw as hw  # noqa: E402
+import harness_schedule as hsched  # noqa: E402
 import harness_setup as hs  # noqa: E402
 from harness_cli import format_rule as _format_rule  # noqa: E402
 from harness_cli import read_rules as _read_rules  # noqa: E402
@@ -166,14 +169,14 @@ QGroupBox::title {
     left: 10px;
     padding: 0 4px;
 }
-QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QPlainTextEdit {
+QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QDateEdit, QTimeEdit, QPlainTextEdit {
     background-color: #111318;
     border: 1px solid #303644;
     padding: 5px 8px;
     color: #e6ebf4;
     selection-background-color: #365ea6;
 }
-QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus, QPlainTextEdit:focus {
+QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus, QDateEdit:focus, QTimeEdit:focus, QPlainTextEdit:focus {
     border: 1px solid #4e8df5;
 }
 QLineEdit:read-only {
@@ -381,7 +384,7 @@ QGroupBox::title {
     padding: 0 4px;
     color: #A69EC9;
 }
-QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QPlainTextEdit {
+QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QDateEdit, QTimeEdit, QPlainTextEdit {
     background-color: #14102A;
     border: 1px solid #2D2357;
     border-radius: 3px;
@@ -390,7 +393,7 @@ QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QPlainTextEdit {
     selection-background-color: #7C5CFF;
     selection-color: #F5F7FF;
 }
-QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus, QPlainTextEdit:focus {
+QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus, QDateEdit:focus, QTimeEdit:focus, QPlainTextEdit:focus {
     border: 1px solid #5CECC0;
 }
 QLineEdit:read-only {
@@ -2394,6 +2397,7 @@ class HarnessMainWindow(QMainWindow):
         self.hw_profile = None
         self.llama_models: dict[str, dict] = {}
         self.active_proc: Optional[QProcess] = None
+        self.sched_proc: Optional[QProcess] = None
         self._update_thread: Optional[_UpdateCheckThread] = None
         self.switch_to_cli_requested = False
         self.shown_agent_id = ""
@@ -2407,6 +2411,15 @@ class HarnessMainWindow(QMainWindow):
         self._cs_snapshot: Optional[dict] = None
         self._settings_snapshot: Optional[dict] = None
         self._llama_snapshot: Optional[dict] = None
+        self._sched_entries: list[dict] = []
+        self._sched_state: dict = {}
+        self._sched_next_runs: dict[str, str] = {}
+        self._sched_editing_id = ""
+        self._sched_id_edited = False
+        self._sched_snapshot: Optional[dict] = None
+        self._sched_guarding = False
+        self._sched_running_id = ""
+        self._sched_backend = "none"
         self._revoked_rules: set[tuple[str, str]] = set()
         self._last_tab_idx = 0
         self._last_stack_idx = -1
@@ -2432,11 +2445,19 @@ class HarnessMainWindow(QMainWindow):
         self.update_badge.hide()
         self.status.addPermanentWidget(self.update_badge)
 
-        self.tabs.addTab(self._build_launch_tab(), "Launch")
-        self.tabs.addTab(self._build_agents_tab(), "Agents")
-        self.tabs.addTab(self._build_models_tab(), "Models && Diagnostics")
-        self.tabs.addTab(self._build_local_api_tab(), "Local API")
-        self.tabs.addTab(self._build_settings_tab(), "Settings")
+        self.launch_tab = self._build_launch_tab()
+        self.agents_tab = self._build_agents_tab()
+        self.models_tab = self._build_models_tab()
+        self.local_api_tab = self._build_local_api_tab()
+        self.schedules_tab = self._build_schedules_tab()
+        self.settings_tab = self._build_settings_tab()
+
+        self.tabs.addTab(self.launch_tab, "Launch")
+        self.tabs.addTab(self.agents_tab, "Agents")
+        self.tabs.addTab(self.models_tab, "Models && Diagnostics")
+        self.tabs.addTab(self.local_api_tab, "Local API")
+        self.tabs.addTab(self.schedules_tab, "Schedules")
+        self.tabs.addTab(self.settings_tab, "Settings")
         self.tabs.currentChanged.connect(self._on_main_tab_changed)
 
         self.reload_all()
@@ -2594,7 +2615,7 @@ class HarnessMainWindow(QMainWindow):
         self.btn_launch_get_models = QPushButton("Browse / Download Local Models...")
         self.btn_launch_get_models.clicked.connect(lambda: self._open_model_dialog(ModelCatalogDialog))
         self.btn_launch_open_models_tab = QPushButton("Open Models && Diagnostics")
-        self.btn_launch_open_models_tab.clicked.connect(lambda: self.tabs.setCurrentIndex(2))
+        self.btn_launch_open_models_tab.clicked.connect(lambda: self.tabs.setCurrentWidget(self.models_tab))
         status_actions.addWidget(self.btn_launch_get_models)
         status_actions.addWidget(self.btn_launch_open_models_tab)
         status_actions.addStretch(1)
@@ -4556,7 +4577,1032 @@ class HarnessMainWindow(QMainWindow):
         else:
             QMessageBox.warning(self, "Terminal Launch Failed", msg)
 
-    # ----- Tab 5: Settings -----
+    # ----- Tab 5: Schedules -----
+
+    def _build_schedules_tab(self) -> QWidget:
+        root = QWidget()
+        layout = QVBoxLayout(root)
+        layout.setSpacing(8)
+
+        # Top bar: OS scheduler status banner + action buttons
+        top_bar = QHBoxLayout()
+        self.sched_backend_banner = QLabel("OS Scheduler: detecting...")
+        self.sched_backend_banner.setObjectName("banner")
+        self.sched_backend_banner.setWordWrap(True)
+        self.btn_sched_new = QPushButton("+ New Schedule")
+        self.btn_sched_new.setObjectName("primary")
+        self.btn_sched_new.clicked.connect(self._sched_new_clicked)
+        self.btn_sched_sync = QPushButton("Sync OS Scheduler")
+        self.btn_sched_sync.clicked.connect(self._sched_sync_clicked)
+        self.btn_sched_refresh = QPushButton("Refresh")
+        self.btn_sched_refresh.clicked.connect(self._sched_refresh_clicked)
+        top_bar.addWidget(self.sched_backend_banner, 1)
+        top_bar.addWidget(self.btn_sched_new)
+        top_bar.addWidget(self.btn_sched_sync)
+        top_bar.addWidget(self.btn_sched_refresh)
+        layout.addLayout(top_bar)
+
+        splitter = QSplitter(Qt.Horizontal)
+
+        # Left pane: schedules table
+        left_wrap = QWidget()
+        left_wrap.setMinimumWidth(340)
+        left_layout = QVBoxLayout(left_wrap)
+        left_layout.setContentsMargins(0, 0, 0, 0)
+        self.sched_table = QTableWidget(0, 4)
+        self.sched_table.setHorizontalHeaderLabels(["Schedule", "Status", "When", "Last Run"])
+        self.sched_table.setSelectionBehavior(QTableWidget.SelectRows)
+        self.sched_table.setSelectionMode(QTableWidget.SingleSelection)
+        self.sched_table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.sched_table.setAlternatingRowColors(True)
+        self.sched_table.setWordWrap(True)
+        self.sched_table.setTextElideMode(Qt.ElideNone)
+        self.sched_table.verticalHeader().setVisible(False)
+        self.sched_table.verticalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
+        self.sched_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
+        for col in (1, 2, 3):
+            self.sched_table.horizontalHeader().setSectionResizeMode(col, QHeaderView.ResizeToContents)
+        self.sched_table.itemSelectionChanged.connect(self._on_sched_row_selected)
+        left_layout.addWidget(self.sched_table)
+        splitter.addWidget(left_wrap)
+
+        # Right pane: scrollable schedule editor
+        editor_content = QWidget()
+        ed_layout = QVBoxLayout(editor_content)
+        ed_layout.setContentsMargins(6, 0, 4, 4)
+        ed_layout.setSpacing(8)
+
+        # Task Identity
+        id_box = QGroupBox("Task Identity")
+        id_form = QFormLayout(id_box)
+        id_form.setLabelAlignment(Qt.AlignRight)
+        self.sched_name = QLineEdit()
+        self.sched_name.setPlaceholderText("e.g. Morning Repo Check")
+        self.sched_name.textEdited.connect(self._on_sched_name_edited)
+        self.sched_id = QLineEdit()
+        self.sched_id.setPlaceholderText("auto-generated-from-name")
+        self.sched_id.textEdited.connect(self._on_sched_id_edited)
+        self.sched_enabled = QCheckBox("Enabled (sync to OS scheduler)")
+        self.sched_enabled.setChecked(True)
+        self.sched_enabled.toggled.connect(self._update_sched_dirty_ui)
+        id_form.addRow("Name:", self.sched_name)
+        id_form.addRow("ID:", self.sched_id)
+        id_form.addRow("", self.sched_enabled)
+        ed_layout.addWidget(id_box)
+
+        # Schedule Timing
+        timing_box = QGroupBox("Schedule Timing")
+        timing_form = QFormLayout(timing_box)
+        timing_form.setLabelAlignment(Qt.AlignRight)
+
+        self.sched_kind = QComboBox()
+        self.sched_kind.addItem("Daily", "daily")
+        self.sched_kind.addItem("Weekly", "weekly")
+        self.sched_kind.addItem("Every N minutes", "interval")
+        self.sched_kind.addItem("One-time", "once")
+        self.sched_kind.addItem("Custom Cron", "cron")
+        self.sched_kind.currentIndexChanged.connect(self._on_sched_kind_changed)
+        timing_form.addRow("Frequency:", self.sched_kind)
+
+        self.sched_time_lbl = QLabel("Time (24h):")
+        self.sched_time = QTimeEdit()
+        self.sched_time.setDisplayFormat("HH:mm")
+        self.sched_time.setTime(QTime(9, 0))
+        self.sched_time.timeChanged.connect(self._on_sched_timing_changed)
+        timing_form.addRow(self.sched_time_lbl, self.sched_time)
+
+        self.sched_days_lbl = QLabel("Days:")
+        self.sched_days_widget = QWidget()
+        days_row = QHBoxLayout(self.sched_days_widget)
+        days_row.setContentsMargins(0, 0, 0, 0)
+        days_row.setSpacing(8)
+        self.sched_day_checks: dict[str, QCheckBox] = {}
+        for day_key, day_label in (
+            ("mon", "Mon"),
+            ("tue", "Tue"),
+            ("wed", "Wed"),
+            ("thu", "Thu"),
+            ("fri", "Fri"),
+            ("sat", "Sat"),
+            ("sun", "Sun"),
+        ):
+            cb = QCheckBox(day_label)
+            cb.toggled.connect(self._on_sched_timing_changed)
+            self.sched_day_checks[day_key] = cb
+            days_row.addWidget(cb)
+        days_row.addStretch(1)
+        timing_form.addRow(self.sched_days_lbl, self.sched_days_widget)
+
+        self.sched_interval_lbl = QLabel("Every:")
+        self.sched_interval = QSpinBox()
+        self.sched_interval.setRange(1, 1440)
+        self.sched_interval.setValue(60)
+        self.sched_interval.setSuffix(" min")
+        self.sched_interval.valueChanged.connect(self._on_sched_timing_changed)
+        timing_form.addRow(self.sched_interval_lbl, self.sched_interval)
+
+        self.sched_date_lbl = QLabel("Date:")
+        self.sched_date = QDateEdit()
+        self.sched_date.setCalendarPopup(True)
+        self.sched_date.setDisplayFormat("yyyy-MM-dd")
+        self.sched_date.setDate(QDate.currentDate())
+        self.sched_date.dateChanged.connect(self._on_sched_timing_changed)
+        timing_form.addRow(self.sched_date_lbl, self.sched_date)
+
+        self.sched_cron_lbl = QLabel("Cron (5-field):")
+        self.sched_cron = QLineEdit()
+        self.sched_cron.setPlaceholderText("e.g. 0 9 * * 1-5")
+        self.sched_cron.textChanged.connect(self._on_sched_timing_changed)
+        timing_form.addRow(self.sched_cron_lbl, self.sched_cron)
+
+        self.sched_trigger_preview = QLabel("")
+        self.sched_trigger_preview.setWordWrap(True)
+        self.sched_trigger_preview.setObjectName("mutedSmall")
+        timing_form.addRow("Trigger Preview:", self.sched_trigger_preview)
+        ed_layout.addWidget(timing_box)
+
+        # Project & Prompt
+        proj_box = QGroupBox("Project && Prompt")
+        proj_form = QFormLayout(proj_box)
+        proj_form.setLabelAlignment(Qt.AlignRight)
+
+        proj_row = QHBoxLayout()
+        self.sched_project = QComboBox()
+        self.sched_project.setEditable(True)
+        self.sched_project.currentTextChanged.connect(self._update_sched_dirty_ui)
+        btn_sched_browse = QPushButton("Browse...")
+        btn_sched_browse.clicked.connect(self._browse_sched_project)
+        proj_row.addWidget(self.sched_project, 1)
+        proj_row.addWidget(btn_sched_browse)
+        proj_form.addRow("Project Directory:", proj_row)
+
+        self.sched_prompt = QPlainTextEdit()
+        self.sched_prompt.setMinimumHeight(100)
+        self.sched_prompt.setPlaceholderText("Describe the task the agent should execute on each scheduled run...")
+        self.sched_prompt.textChanged.connect(self._update_sched_dirty_ui)
+        proj_form.addRow("Task Prompt:", self.sched_prompt)
+        ed_layout.addWidget(proj_box)
+
+        # Execution & Guardrails
+        exec_box = QGroupBox("Execution && Guardrails")
+        exec_form = QFormLayout(exec_box)
+        exec_form.setLabelAlignment(Qt.AlignRight)
+
+        self.sched_stack = QComboBox()
+        self.sched_stack.currentIndexChanged.connect(self._on_sched_mode_changed)
+        exec_form.addRow("Agent Stack:", self.sched_stack)
+
+        self.sched_mode = QComboBox()
+        self.sched_mode.addItem("Local (runs privately on your PC)", "local")
+        self.sched_mode.addItem("Hybrid API (cloud + local)", "api")
+        self.sched_mode.addItem("Cloud API (saved API profile)", "cloud")
+        self.sched_mode.currentIndexChanged.connect(self._on_sched_mode_changed)
+        exec_form.addRow("Run Mode:", self.sched_mode)
+
+        self.sched_exec_mode = QComboBox()
+        self.sched_exec_mode.addItem("Focused (1 role at a time)", "focused")
+        self.sched_exec_mode.addItem("Parallel (multiple roles)", "parallel")
+        self.sched_exec_mode.currentIndexChanged.connect(self._update_sched_dirty_ui)
+        exec_form.addRow("Execution Mode:", self.sched_exec_mode)
+
+        self.sched_local_model = QComboBox()
+        self.sched_local_model.currentIndexChanged.connect(self._update_sched_dirty_ui)
+        exec_form.addRow("Local Model:", self.sched_local_model)
+
+        self.sched_api_profile = QComboBox()
+        self.sched_api_profile.currentIndexChanged.connect(self._update_sched_dirty_ui)
+        exec_form.addRow("API Profile:", self.sched_api_profile)
+
+        limits_row = QHBoxLayout()
+        self.sched_timeout = QSpinBox()
+        self.sched_timeout.setRange(hsched.MIN_TIMEOUT_MINUTES, hsched.MAX_TIMEOUT_MINUTES)
+        self.sched_timeout.setValue(hsched.DEFAULT_TIMEOUT_MINUTES)
+        self.sched_timeout.setSuffix(" min")
+        self.sched_timeout.valueChanged.connect(self._update_sched_dirty_ui)
+        self.sched_max_steps = QSpinBox()
+        self.sched_max_steps.setRange(hsched.MIN_MAX_STEPS, hsched.MAX_MAX_STEPS)
+        self.sched_max_steps.setValue(hsched.DEFAULT_MAX_STEPS)
+        self.sched_max_steps.valueChanged.connect(self._update_sched_dirty_ui)
+        limits_row.addWidget(QLabel("Timeout:"))
+        limits_row.addWidget(self.sched_timeout)
+        limits_row.addSpacing(16)
+        limits_row.addWidget(QLabel("Max Steps:"))
+        limits_row.addWidget(self.sched_max_steps)
+        limits_row.addStretch(1)
+        exec_form.addRow("Guardrails:", limits_row)
+        ed_layout.addWidget(exec_box)
+
+        # Action row
+        action_row = QHBoxLayout()
+        self.btn_sched_save = QPushButton("Save && Sync to OS")
+        self.btn_sched_save.setObjectName("primary")
+        self.btn_sched_save.clicked.connect(self._sched_save_clicked)
+        self.btn_sched_run = QPushButton("Run Now")
+        self.btn_sched_run.clicked.connect(self._sched_run_clicked)
+        self.btn_sched_delete = QPushButton("Delete")
+        self.btn_sched_delete.setObjectName("danger")
+        self.btn_sched_delete.clicked.connect(self._sched_delete_clicked)
+        action_row.addWidget(self.btn_sched_save)
+        action_row.addWidget(self.btn_sched_run)
+        action_row.addStretch(1)
+        action_row.addWidget(self.btn_sched_delete)
+        ed_layout.addLayout(action_row)
+
+        # Last Run & Log
+        log_box = QGroupBox("Last Run && Log")
+        log_layout = QVBoxLayout(log_box)
+        log_hdr = QHBoxLayout()
+        self.sched_last_run_label = QLabel("No runs recorded yet.")
+        self.sched_last_run_label.setObjectName("mutedSmall")
+        self.sched_last_run_label.setWordWrap(True)
+        self.btn_sched_reload_log = QPushButton("Reload Log")
+        self.btn_sched_reload_log.clicked.connect(self._sched_reload_log)
+        log_hdr.addWidget(self.sched_last_run_label, 1)
+        log_hdr.addWidget(self.btn_sched_reload_log)
+        log_layout.addLayout(log_hdr)
+
+        self.sched_log_view = QPlainTextEdit()
+        self.sched_log_view.setReadOnly(True)
+        self.sched_log_view.setLineWrapMode(QPlainTextEdit.NoWrap)
+        self.sched_log_view.setMaximumBlockCount(4000)
+        self.sched_log_view.setMinimumHeight(140)
+        self.sched_log_view.setStyleSheet("font-family: monospace; font-size: 12px;")
+        log_layout.addWidget(self.sched_log_view, 1)
+        ed_layout.addWidget(log_box, 1)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setWidget(editor_content)
+        splitter.addWidget(scroll)
+
+        splitter.setStretchFactor(0, 0)
+        splitter.setStretchFactor(1, 1)
+        splitter.setSizes([380, 620])
+        layout.addWidget(splitter, 1)
+
+        self._on_sched_kind_changed()
+        self._load_sched_into_form(None)
+        return root
+
+    def _sched_set_combo_data(self, combo: QComboBox, value: str, fallback_idx: int = 0) -> None:
+        idx = combo.findData(value)
+        if idx >= 0:
+            combo.setCurrentIndex(idx)
+        elif combo.count() > 0:
+            combo.setCurrentIndex(min(max(0, fallback_idx), combo.count() - 1))
+
+    def _resolve_sched_project_path(self) -> str:
+        typed = self.sched_project.currentText().strip()
+        if not typed:
+            return ""
+        idx = self.sched_project.currentIndex()
+        if idx >= 0 and typed == self.sched_project.itemText(idx).strip():
+            data = self.sched_project.itemData(idx)
+            if data:
+                return str(data)
+        return os.path.expanduser(typed)
+
+    def _browse_sched_project(self) -> None:
+        initial = self._resolve_sched_project_path() or str(hc.get_projects_dir(self.cfg))
+        d = QFileDialog.getExistingDirectory(self, "Select Project Directory", initial)
+        if not d:
+            return
+        idx = self.sched_project.findData(d)
+        self.sched_project.blockSignals(True)
+        if idx >= 0:
+            self.sched_project.setCurrentIndex(idx)
+        else:
+            self.sched_project.setCurrentIndex(-1)
+            self.sched_project.setEditText(d)
+        self.sched_project.blockSignals(False)
+        self._update_sched_dirty_ui()
+
+    def _sched_timing_spec_from_form(self) -> dict:
+        kind = self.sched_kind.currentData() or "daily"
+        if kind == "daily":
+            return {"kind": "daily", "time": self.sched_time.time().toString("HH:mm")}
+        if kind == "weekly":
+            days = [k for k in hsched.VALID_DAYS if self.sched_day_checks[k].isChecked()]
+            return {"kind": "weekly", "days": days, "time": self.sched_time.time().toString("HH:mm")}
+        if kind == "interval":
+            return {"kind": "interval", "every_minutes": self.sched_interval.value()}
+        if kind == "once":
+            return {
+                "kind": "once",
+                "date": self.sched_date.date().toString("yyyy-MM-dd"),
+                "time": self.sched_time.time().toString("HH:mm"),
+            }
+        return {"kind": "cron", "cron": self.sched_cron.text().strip()}
+
+    def _sched_current_state(self) -> dict:
+        return {
+            "id": self.sched_id.text().strip(),
+            "name": self.sched_name.text().strip(),
+            "enabled": self.sched_enabled.isChecked(),
+            "kind": self.sched_kind.currentData() or "daily",
+            "time": self.sched_time.time().toString("HH:mm"),
+            "days": tuple(k for k in hsched.VALID_DAYS if self.sched_day_checks[k].isChecked()),
+            "interval": self.sched_interval.value(),
+            "date": self.sched_date.date().toString("yyyy-MM-dd"),
+            "cron": self.sched_cron.text().strip(),
+            "project": self._resolve_sched_project_path(),
+            "prompt": self.sched_prompt.toPlainText().replace("\r\n", "\n").replace("\r", "\n").strip(),
+            "stack": str(self.sched_stack.currentData() or hsched.DEFAULT_STACK),
+            "mode": str(self.sched_mode.currentData() or hsched.DEFAULT_MODE),
+            "exec_mode": str(self.sched_exec_mode.currentData() or hsched.DEFAULT_EXEC_MODE),
+            "local_model": str(self.sched_local_model.currentData() or ""),
+            "api_profile": str(self.sched_api_profile.currentData() or ""),
+            "timeout": self.sched_timeout.value(),
+            "max_steps": self.sched_max_steps.value(),
+        }
+
+    def _sched_dirty(self) -> bool:
+        if self._sched_snapshot is None:
+            return False
+        return self._sched_current_state() != self._sched_snapshot
+
+    def _confirm_discard_schedules(self) -> bool:
+        if not self._sched_dirty():
+            return True
+        return (
+            QMessageBox.question(
+                self,
+                "Unsaved Schedule",
+                "Discard unsaved changes to the current schedule?",
+            )
+            == QMessageBox.Yes
+        )
+
+    def _update_sched_trigger_preview(self) -> None:
+        spec = self._sched_timing_spec_from_form()
+        if spec.get("kind") == "weekly" and not spec.get("days"):
+            self.sched_trigger_preview.setText("Warning: Select at least one weekday.")
+            self.sched_trigger_preview.setStyleSheet("color: #f5c98e;")
+            return
+        if spec.get("kind") == "cron" and not spec.get("cron"):
+            self.sched_trigger_preview.setText("Enter a 5-field cron expression (minute hour day month weekday).")
+            self.sched_trigger_preview.setStyleSheet("")
+            return
+        try:
+            validated = hsched._validate_schedule_spec(spec)
+        except ValueError as exc:
+            self.sched_trigger_preview.setText(f"Warning: {exc}")
+            self.sched_trigger_preview.setStyleSheet("color: #f5c98e;")
+            return
+        human = hsched.describe_schedule(validated)
+        os_preview = hsched.preview_os_trigger(validated, self._sched_backend)
+        if os_preview.startswith("Warning:"):
+            self.sched_trigger_preview.setText(f"{human}  •  {os_preview}")
+            self.sched_trigger_preview.setStyleSheet("color: #f5c98e;")
+        elif os_preview and os_preview != human:
+            self.sched_trigger_preview.setText(f"{human}  •  {os_preview}")
+            self.sched_trigger_preview.setStyleSheet("")
+        else:
+            self.sched_trigger_preview.setText(human)
+            self.sched_trigger_preview.setStyleSheet("")
+
+    def _on_sched_kind_changed(self) -> None:
+        kind = self.sched_kind.currentData() or "daily"
+        show_time = kind in ("daily", "weekly", "once")
+        show_days = kind == "weekly"
+        show_interval = kind == "interval"
+        show_date = kind == "once"
+        show_cron = kind == "cron"
+
+        self.sched_time_lbl.setVisible(show_time)
+        self.sched_time.setVisible(show_time)
+        self.sched_days_lbl.setVisible(show_days)
+        self.sched_days_widget.setVisible(show_days)
+        self.sched_interval_lbl.setVisible(show_interval)
+        self.sched_interval.setVisible(show_interval)
+        self.sched_date_lbl.setVisible(show_date)
+        self.sched_date.setVisible(show_date)
+        self.sched_cron_lbl.setVisible(show_cron)
+        self.sched_cron.setVisible(show_cron)
+
+        self._update_sched_trigger_preview()
+        self._update_sched_dirty_ui()
+
+    def _on_sched_timing_changed(self) -> None:
+        self._update_sched_trigger_preview()
+        self._update_sched_dirty_ui()
+
+    def _on_sched_name_edited(self, text: str) -> None:
+        if not self._sched_editing_id and not self._sched_id_edited:
+            existing_ids = [s["id"] for s in self._sched_entries]
+            self.sched_id.blockSignals(True)
+            self.sched_id.setText(hsched.slugify_schedule_id(text, existing_ids) if text.strip() else "")
+            self.sched_id.blockSignals(False)
+        self._update_sched_dirty_ui()
+
+    def _on_sched_id_edited(self, _text: str) -> None:
+        self._sched_id_edited = True
+        self._update_sched_dirty_ui()
+
+    def _on_sched_mode_changed(self) -> None:
+        mode = self.sched_mode.currentData() or "local"
+        sid = str(self.sched_stack.currentData() or hsched.DEFAULT_STACK)
+        spec = hc.get_all_stacks().get(sid, {})
+        main_roles = [r for r in spec.get("active_agents", []) if r not in UTILITY_ROLES]
+        is_solo = sid == "solo" or (bool(spec) and len(main_roles) <= 1)
+
+        self.sched_local_model.setEnabled(mode != "cloud")
+        self.sched_local_model.setToolTip(
+            "Disabled in Cloud API mode — all agents use your saved Cloud API profile."
+            if mode == "cloud"
+            else "Local GGUF model to use (optional override)."
+        )
+        explicit = "agent_models" in spec
+        self.sched_api_profile.setEnabled(mode != "local" and not explicit)
+        self.sched_api_profile.setToolTip(
+            "Disabled in Local mode."
+            if mode == "local"
+            else ("Managed per-agent by this custom stack." if explicit else "Saved API profile to use (optional override).")
+        )
+        if is_solo:
+            self.sched_exec_mode.blockSignals(True)
+            self._sched_set_combo_data(self.sched_exec_mode, "focused")
+            self.sched_exec_mode.blockSignals(False)
+        self.sched_exec_mode.setEnabled(not is_solo)
+        self.sched_exec_mode.setToolTip(
+            "Solo uses one main agent, so it always runs in Focused mode."
+            if is_solo
+            else "Focused runs one role at a time; Parallel runs multiple roles simultaneously."
+        )
+        self._update_sched_dirty_ui()
+
+    def _update_sched_dirty_ui(self) -> None:
+        running = self.sched_proc is not None and self.sched_proc.state() != QProcess.NotRunning
+        has_existing = bool(self._sched_editing_id)
+        self.btn_sched_run.setEnabled(has_existing and not running)
+        self.btn_sched_delete.setEnabled(has_existing and not (running and self._sched_running_id == self._sched_editing_id))
+        self.btn_sched_reload_log.setEnabled(has_existing)
+
+    def _sched_refresh_option_combos(self) -> None:
+        prev_proj = self._resolve_sched_project_path() if self._sched_snapshot is not None else ""
+        self.sched_project.blockSignals(True)
+        self.sched_project.clear()
+        labels, paths, _ = hc.discover_projects()
+        for lbl, p in zip(labels, paths):
+            self.sched_project.addItem(f"{lbl}  ({p})", str(p))
+        if prev_proj:
+            idx = self.sched_project.findData(prev_proj)
+            if idx >= 0:
+                self.sched_project.setCurrentIndex(idx)
+            else:
+                self.sched_project.setCurrentIndex(-1)
+                self.sched_project.setEditText(prev_proj)
+        self.sched_project.blockSignals(False)
+
+        prev_stack = str(self.sched_stack.currentData() or hc.get_agent_stack(self.cfg) or hsched.DEFAULT_STACK)
+        self.sched_stack.blockSignals(True)
+        self.sched_stack.clear()
+        for sid, spec in hc.get_all_stacks().items():
+            self.sched_stack.addItem(f"{spec.get('label', sid)}  ({sid})", sid)
+        self._sched_set_combo_data(self.sched_stack, prev_stack)
+        self.sched_stack.blockSignals(False)
+
+        prev_model = str(self.sched_local_model.currentData() or "")
+        models_dir = hc.get_models_dir(self.cfg)
+        installed = [m for m in hs.LOCAL_MODELS if hs.is_model_installed(m, models_dir)]
+        installed_ids = {m["id"] for m in installed}
+        self.sched_local_model.blockSignals(True)
+        self.sched_local_model.clear()
+        self.sched_local_model.addItem("(auto — default local model)" if installed else "(no local models installed)", "")
+        for m in installed:
+            self.sched_local_model.addItem(f"{m['id']}  —  {m['label']} ({m['size_gib']:.2f} GiB)", m["id"])
+        if prev_model and prev_model not in installed_ids:
+            self.sched_local_model.addItem(f"{prev_model}  (not installed)", prev_model)
+        self._sched_set_combo_data(self.sched_local_model, prev_model)
+        self.sched_local_model.blockSignals(False)
+
+        prev_profile = str(self.sched_api_profile.currentData() or "")
+        profiles = hc.get_saved_api_profiles()
+        profile_ids = {str(p.get("id") or p.get("name", "")) for p in profiles}
+        self.sched_api_profile.blockSignals(True)
+        self.sched_api_profile.clear()
+        self.sched_api_profile.addItem("(default saved profile)" if profiles else "(no saved API profiles)", "")
+        for p in profiles:
+            pid = str(p.get("id") or p.get("name", ""))
+            self.sched_api_profile.addItem(f"{p.get('name', pid)}  ({p.get('model', '')})", pid)
+        if prev_profile and prev_profile not in profile_ids:
+            self.sched_api_profile.addItem(f"{prev_profile}  (missing)", prev_profile)
+        self._sched_set_combo_data(self.sched_api_profile, prev_profile)
+        self.sched_api_profile.blockSignals(False)
+
+    def _sched_format_last_run_label(self, st: dict) -> str:
+        if not st:
+            return "No runs recorded yet."
+        parts = [f"Status: {st.get('status', '—')}"]
+        when = st.get("last_finished_at") or st.get("last_started_at")
+        if when:
+            parts.append(str(when))
+        if st.get("last_duration_s") is not None:
+            parts.append(f"{st['last_duration_s']}s")
+        if st.get("last_exit_code") is not None:
+            parts.append(f"exit {st['last_exit_code']}")
+        return "  •  ".join(parts)
+
+    def _load_sched_into_form(self, entry: Optional[dict], *, reload_log: bool = True) -> None:
+        self._sched_guarding = True
+        widgets_to_block = (
+            self.sched_name,
+            self.sched_id,
+            self.sched_enabled,
+            self.sched_kind,
+            self.sched_time,
+            self.sched_interval,
+            self.sched_date,
+            self.sched_cron,
+            self.sched_project,
+            self.sched_prompt,
+            self.sched_stack,
+            self.sched_mode,
+            self.sched_exec_mode,
+            self.sched_local_model,
+            self.sched_api_profile,
+            self.sched_timeout,
+            self.sched_max_steps,
+            *self.sched_day_checks.values(),
+        )
+        for w in widgets_to_block:
+            w.blockSignals(True)
+
+        if entry is None:
+            self._sched_editing_id = ""
+            self._sched_id_edited = False
+            self.sched_name.setText("")
+            self.sched_id.setText("")
+            self.sched_id.setReadOnly(False)
+            self.sched_enabled.setChecked(True)
+            self._sched_set_combo_data(self.sched_kind, "daily")
+            self.sched_time.setTime(QTime(9, 0))
+            for k, cb in self.sched_day_checks.items():
+                cb.setChecked(k in hsched.VALID_DAYS[:5])
+            self.sched_interval.setValue(60)
+            self.sched_date.setDate(QDate.currentDate())
+            self.sched_cron.setText("0 9 * * 1-5")
+            if self.sched_project.count() > 0:
+                self.sched_project.setCurrentIndex(0)
+            else:
+                self.sched_project.setEditText(str(hc.get_projects_dir(self.cfg)))
+            self.sched_prompt.setPlainText("")
+            self._sched_set_combo_data(self.sched_stack, hc.get_agent_stack(self.cfg) or hsched.DEFAULT_STACK)
+            self._sched_set_combo_data(self.sched_mode, hsched.DEFAULT_MODE)
+            self._sched_set_combo_data(self.sched_exec_mode, hsched.DEFAULT_EXEC_MODE)
+            self._sched_set_combo_data(self.sched_local_model, "")
+            self._sched_set_combo_data(self.sched_api_profile, "")
+            self.sched_timeout.setValue(hsched.DEFAULT_TIMEOUT_MINUTES)
+            self.sched_max_steps.setValue(hsched.DEFAULT_MAX_STEPS)
+        else:
+            self._sched_editing_id = entry["id"]
+            self._sched_id_edited = True
+            self.sched_name.setText(entry.get("name", ""))
+            self.sched_id.setText(entry["id"])
+            self.sched_id.setReadOnly(True)
+            self.sched_enabled.setChecked(bool(entry.get("enabled", True)))
+            spec = entry.get("schedule") or {}
+            kind = str(spec.get("kind") or "daily")
+            self._sched_set_combo_data(self.sched_kind, kind)
+            t_str = str(spec.get("time") or "09:00")
+            parsed_t = QTime.fromString(t_str, "HH:mm")
+            self.sched_time.setTime(parsed_t if parsed_t.isValid() else QTime(9, 0))
+            picked_days = set(spec.get("days") or [])
+            for k, cb in self.sched_day_checks.items():
+                cb.setChecked(k in picked_days)
+            self.sched_interval.setValue(int(spec.get("every_minutes") or 60))
+            d_str = str(spec.get("date") or "")
+            parsed_d = QDate.fromString(d_str, "yyyy-MM-dd")
+            self.sched_date.setDate(parsed_d if parsed_d.isValid() else QDate.currentDate())
+            self.sched_cron.setText(str(spec.get("cron") or ""))
+
+            proj = str(entry.get("project") or "")
+            p_idx = self.sched_project.findData(proj)
+            if p_idx >= 0:
+                self.sched_project.setCurrentIndex(p_idx)
+            else:
+                self.sched_project.setCurrentIndex(-1)
+                self.sched_project.setEditText(proj)
+
+            self.sched_prompt.setPlainText(str(entry.get("prompt") or ""))
+            self._sched_set_combo_data(self.sched_stack, str(entry.get("stack") or hsched.DEFAULT_STACK))
+            self._sched_set_combo_data(self.sched_mode, str(entry.get("mode") or hsched.DEFAULT_MODE))
+            self._sched_set_combo_data(self.sched_exec_mode, str(entry.get("exec_mode") or hsched.DEFAULT_EXEC_MODE))
+
+            local_model = str(entry.get("local_model") or "")
+            if local_model and self.sched_local_model.findData(local_model) < 0:
+                self.sched_local_model.addItem(f"{local_model}  (not installed)", local_model)
+            self._sched_set_combo_data(self.sched_local_model, local_model)
+
+            api_profile = str(entry.get("api_profile") or "")
+            if api_profile and self.sched_api_profile.findData(api_profile) < 0:
+                self.sched_api_profile.addItem(f"{api_profile}  (missing)", api_profile)
+            self._sched_set_combo_data(self.sched_api_profile, api_profile)
+
+            self.sched_timeout.setValue(int(entry.get("timeout_minutes") or hsched.DEFAULT_TIMEOUT_MINUTES))
+            self.sched_max_steps.setValue(int(entry.get("max_steps") or hsched.DEFAULT_MAX_STEPS))
+
+        for w in widgets_to_block:
+            w.blockSignals(False)
+
+        self._on_sched_kind_changed()
+        self._on_sched_mode_changed()
+        self._sched_snapshot = self._sched_current_state()
+        self._sched_guarding = False
+        if reload_log:
+            self._sched_reload_log()
+        self._update_sched_dirty_ui()
+
+    def _sched_select_table_id(self, schedule_id: str) -> None:
+        self.sched_table.blockSignals(True)
+        matched_row = -1
+        for row in range(self.sched_table.rowCount()):
+            item = self.sched_table.item(row, 0)
+            if item is not None and item.data(Qt.UserRole) == schedule_id:
+                matched_row = row
+                break
+        if matched_row >= 0:
+            self.sched_table.selectRow(matched_row)
+        else:
+            self.sched_table.clearSelection()
+        self.sched_table.blockSignals(False)
+
+    def _reload_schedules(
+        self,
+        select_id: Optional[str] = None,
+        *,
+        preserve_dirty: bool = True,
+        reload_log: bool = True,
+    ) -> None:
+        was_dirty = preserve_dirty and self._sched_dirty()
+        target_id = select_id if select_id is not None else self._sched_editing_id
+
+        self._sched_backend = hsched.detect_scheduler_backend()
+        self._sched_entries = hsched.load_schedules()
+        self._sched_state = hsched.load_schedule_state()
+        enabled_ids = [s["id"] for s in self._sched_entries if s.get("enabled")]
+        self._sched_next_runs = (
+            hsched.get_next_runs_systemd(enabled_ids)
+            if self._sched_backend == "systemd" and enabled_ids
+            else {}
+        )
+
+        label = hsched.backend_label(self._sched_backend)
+        if self._sched_backend == "none":
+            self.sched_backend_banner.setObjectName("bannerWarn")
+            self.sched_backend_banner.setText(
+                f"OS Scheduler: {label} — Schedules are saved locally in schedules.json only (no OS timer backend detected)."
+            )
+        else:
+            self.sched_backend_banner.setObjectName("banner")
+            self.sched_backend_banner.setText(
+                f"OS Scheduler: {label}  •  {len(enabled_ids)} enabled / {len(self._sched_entries)} total"
+            )
+        self.sched_backend_banner.style().unpolish(self.sched_backend_banner)
+        self.sched_backend_banner.style().polish(self.sched_backend_banner)
+
+        self._sched_refresh_option_combos()
+
+        self.sched_table.blockSignals(True)
+        self.sched_table.setRowCount(len(self._sched_entries))
+        running = self.sched_proc is not None and self.sched_proc.state() != QProcess.NotRunning
+        for row, entry in enumerate(self._sched_entries):
+            sid = entry["id"]
+            st = self._sched_state.get(sid) or {}
+
+            name_item = QTableWidgetItem(entry["name"])
+            name_item.setData(Qt.UserRole, sid)
+            name_item.setToolTip(f"{entry['name']} ({sid})\nProject: {entry['project']}")
+            self.sched_table.setItem(row, 0, name_item)
+
+            if running and self._sched_running_id == sid:
+                status_text = "Running..."
+            elif entry.get("enabled"):
+                status_text = "Enabled"
+            else:
+                status_text = "Disabled"
+            self.sched_table.setItem(row, 1, QTableWidgetItem(status_text))
+
+            when_text = hsched.describe_schedule(entry["schedule"])
+            when_item = QTableWidgetItem(when_text)
+            nxt = self._sched_next_runs.get(sid)
+            if nxt:
+                when_item.setToolTip(f"{when_text}\nNext run: {nxt}")
+            self.sched_table.setItem(row, 2, when_item)
+
+            last_status = str(st.get("status") or "—")
+            last_ts = str(st.get("last_finished_at") or st.get("last_started_at") or "")
+            last_text = f"{last_status} ({last_ts[:16].replace('T', ' ')})" if last_ts else last_status
+            last_item = QTableWidgetItem(last_text)
+            if st.get("last_summary"):
+                last_item.setToolTip(str(st["last_summary"]))
+            self.sched_table.setItem(row, 3, last_item)
+        self.sched_table.resizeRowsToContents()
+        self.sched_table.blockSignals(False)
+
+        if was_dirty:
+            self._sched_select_table_id(self._sched_editing_id)
+            self._update_sched_trigger_preview()
+            self._update_sched_dirty_ui()
+            return
+
+        chosen = next((s for s in self._sched_entries if s["id"] == target_id), None)
+        if chosen is None and target_id == "" and select_id == "":
+            self._sched_select_table_id("")
+            self._load_sched_into_form(None, reload_log=reload_log)
+            return
+        if chosen is None and self._sched_entries:
+            chosen = self._sched_entries[0]
+        if chosen is not None:
+            self._sched_select_table_id(chosen["id"])
+            self._load_sched_into_form(chosen, reload_log=reload_log)
+        else:
+            self._sched_select_table_id("")
+            self._load_sched_into_form(None, reload_log=reload_log)
+
+    def _on_sched_row_selected(self) -> None:
+        if self._sched_guarding:
+            return
+        rows = self.sched_table.selectionModel().selectedRows() if self.sched_table.selectionModel() else []
+        if not rows:
+            return
+        item = self.sched_table.item(rows[0].row(), 0)
+        if item is None:
+            return
+        sid = str(item.data(Qt.UserRole) or "")
+        if not sid or sid == self._sched_editing_id:
+            return
+        if not self._confirm_discard_schedules():
+            self._sched_select_table_id(self._sched_editing_id)
+            return
+        entry = next((s for s in self._sched_entries if s["id"] == sid), None)
+        if entry is not None:
+            self._load_sched_into_form(entry)
+
+    def _sched_new_clicked(self) -> None:
+        if not self._confirm_discard_schedules():
+            return
+        self._sched_select_table_id("")
+        self._load_sched_into_form(None)
+        self.sched_name.setFocus()
+
+    def _sched_refresh_clicked(self) -> None:
+        if not self._confirm_discard_schedules():
+            return
+        self._reload_schedules(preserve_dirty=False)
+        self.status.showMessage("Refreshed scheduled tasks.", 3000)
+
+    def _sched_sync_clicked(self) -> None:
+        try:
+            res = hsched.sync_os_scheduler(harness_cli_path=SCRIPT_DIR / "harness_cli.py")
+        except (ValueError, RuntimeError, OSError) as exc:
+            QMessageBox.critical(self, "Sync Failed", str(exc))
+            return
+        self._reload_schedules(preserve_dirty=True, reload_log=False)
+        label = hsched.backend_label(res["backend"])
+        msg = (
+            f"Synced with {label}: {res['enabled']} enabled, "
+            f"{len(res['synced'])} synced, {len(res['removed'])} removed."
+        )
+        warnings = res.get("warnings") or []
+        if warnings:
+            QMessageBox.warning(self, "OS Scheduler Sync Warnings", msg + "\n\n" + "\n".join(warnings))
+        else:
+            self.status.showMessage(msg, 5000)
+
+    def _sched_maybe_trust_project(self, proj_path: Path) -> bool:
+        """Prompt to trust an untrusted project directory before saving a schedule.
+
+        Returns False only if the user cancels or explicit trust fails.
+        """
+        get_trust_info = getattr(hc, "get_project_trust_info", None)
+        trust_fn = getattr(hc, "trust_project_explicitly", None)
+        if not proj_path.is_dir() or not callable(get_trust_info):
+            return True
+        try:
+            info = get_trust_info(proj_path)
+        except Exception:
+            return True
+        if isinstance(info, dict):
+            is_trusted = bool(info.get("trusted", True))
+            raw_files = info.get("files") or info.get("surfaces") or []
+        elif isinstance(info, tuple) and len(info) >= 2:
+            is_trusted = bool(info[0])
+            raw_files = info[1] or []
+        else:
+            return True
+        if is_trusted:
+            return True
+
+        shown = [str(f) for f in list(raw_files)[:15]]
+        extra = max(0, len(raw_files) - len(shown))
+        file_lines = "\n".join(f"• {f}" for f in shown) if shown else "(project config files detected)"
+        if extra:
+            file_lines += f"\n… and {extra} more"
+        body = (
+            f"The project directory:\n{proj_path}\n\n"
+            "is not yet trusted for unattended scheduled runs. "
+            "It supplies config/files that OpenCode may execute or obey:\n\n"
+            f"{file_lines}\n\n"
+            "Trust this project for scheduled runs?"
+        )
+        reply = QMessageBox.question(
+            self,
+            "Trust Project for Scheduled Runs",
+            body,
+            QMessageBox.Yes | QMessageBox.No | QMessageBox.Cancel,
+            QMessageBox.No,
+        )
+        if reply == QMessageBox.Cancel:
+            return False
+        if reply == QMessageBox.Yes:
+            if not callable(trust_fn):
+                QMessageBox.warning(
+                    self,
+                    "Unavailable",
+                    "Project trust helper (trust_project_explicitly) is not available in harness_cli.",
+                )
+                return False
+            try:
+                trust_fn(proj_path)
+            except Exception as exc:
+                QMessageBox.critical(self, "Trust Failed", str(exc))
+                return False
+        return True
+
+    def _sched_save_clicked(self) -> None:
+        raw_name = self.sched_name.text().strip()
+        raw_id = self.sched_id.text().strip()
+        if not raw_id and raw_name:
+            raw_id = hsched.slugify_schedule_id(raw_name, [s["id"] for s in self._sched_entries])
+        if not self._sched_editing_id and any(s["id"] == raw_id for s in self._sched_entries):
+            QMessageBox.warning(
+                self,
+                "Duplicate Schedule ID",
+                f"A schedule with id '{raw_id}' already exists. Choose a different ID.",
+            )
+            return
+
+        entry = {
+            "id": raw_id,
+            "name": raw_name,
+            "enabled": self.sched_enabled.isChecked(),
+            "schedule": self._sched_timing_spec_from_form(),
+            "project": self._resolve_sched_project_path(),
+            "prompt": self.sched_prompt.toPlainText(),
+            "stack": str(self.sched_stack.currentData() or hsched.DEFAULT_STACK),
+            "mode": str(self.sched_mode.currentData() or hsched.DEFAULT_MODE),
+            "exec_mode": str(self.sched_exec_mode.currentData() or hsched.DEFAULT_EXEC_MODE),
+            "local_model": str(self.sched_local_model.currentData() or "") if self.sched_local_model.isEnabled() else "",
+            "api_profile": str(self.sched_api_profile.currentData() or "") if self.sched_api_profile.isEnabled() else "",
+            "timeout_minutes": self.sched_timeout.value(),
+            "max_steps": self.sched_max_steps.value(),
+        }
+        allowed_stacks = set(hc.get_all_stacks().keys())
+        try:
+            validated = hsched.validate_schedule(entry, allowed_stacks=allowed_stacks)
+        except ValueError as exc:
+            QMessageBox.warning(self, "Invalid Schedule", str(exc))
+            return
+
+        proj_path = Path(validated["project"])
+        if not self._sched_maybe_trust_project(proj_path):
+            return
+
+        try:
+            saved = hsched.upsert_schedule(validated, allowed_stacks=allowed_stacks)
+            sync_res = hsched.sync_os_scheduler(harness_cli_path=SCRIPT_DIR / "harness_cli.py")
+        except (ValueError, RuntimeError, OSError) as exc:
+            QMessageBox.critical(self, "Save / Sync Failed", str(exc))
+            return
+
+        self._sched_snapshot = None
+        self._reload_schedules(select_id=saved["id"], preserve_dirty=False)
+        warnings = sync_res.get("warnings") or []
+        label = hsched.backend_label(sync_res["backend"])
+        msg = f"Saved '{saved['name']}' and synced to {label}."
+        if warnings:
+            QMessageBox.warning(self, "Saved with OS Sync Warnings", msg + "\n\n" + "\n".join(warnings))
+        else:
+            self.status.showMessage(msg, 5000)
+
+    def _sched_delete_clicked(self) -> None:
+        sid = self._sched_editing_id
+        if not sid:
+            return
+        reply = QMessageBox.question(
+            self,
+            "Delete Schedule",
+            f"Delete schedule '{sid}' ({self.sched_name.text().strip() or sid}) and remove it from the OS scheduler?",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if reply != QMessageBox.Yes:
+            return
+        try:
+            hsched.delete_schedule(sid)
+            sync_res = hsched.sync_os_scheduler(harness_cli_path=SCRIPT_DIR / "harness_cli.py")
+        except (ValueError, RuntimeError, OSError) as exc:
+            QMessageBox.critical(self, "Delete Failed", str(exc))
+            return
+        self._sched_snapshot = None
+        self._sched_editing_id = ""
+        self._reload_schedules(preserve_dirty=False)
+        warnings = sync_res.get("warnings") or []
+        if warnings:
+            QMessageBox.warning(self, "Deleted with OS Sync Warnings", "\n".join(warnings))
+        else:
+            self.status.showMessage(f"Deleted schedule '{sid}'.", 4000)
+
+    def _sched_reload_log(self) -> None:
+        sid = self._sched_editing_id
+        if not sid:
+            self.sched_last_run_label.setText("Save a schedule to view run logs.")
+            self.sched_log_view.clear()
+            return
+        self.sched_last_run_label.setText(self._sched_format_last_run_label(self._sched_state.get(sid) or {}))
+        log_path, text = hsched.read_schedule_log(sid, lines=200)
+        if log_path is None:
+            self.sched_log_view.setPlainText("(no log file yet)")
+        else:
+            self.sched_log_view.setPlainText(text or "(log file is empty)")
+            cursor = self.sched_log_view.textCursor()
+            cursor.movePosition(QTextCursor.End)
+            self.sched_log_view.setTextCursor(cursor)
+
+    def _sched_append_log_text(self, chunk: str) -> None:
+        if not chunk:
+            return
+        cursor = self.sched_log_view.textCursor()
+        cursor.movePosition(QTextCursor.End)
+        cursor.insertText(chunk)
+        self.sched_log_view.setTextCursor(cursor)
+        self.sched_log_view.ensureCursorVisible()
+
+    def _sched_run_clicked(self) -> None:
+        sid = self._sched_editing_id
+        if not sid:
+            return
+        if self.sched_proc is not None and self.sched_proc.state() != QProcess.NotRunning:
+            self.status.showMessage("A scheduled task is already running.", 3000)
+            return
+        if self._sched_dirty():
+            reply = QMessageBox.question(
+                self,
+                "Unsaved Changes",
+                "This schedule has unsaved changes. Save & Sync first, then run now?",
+                QMessageBox.Yes | QMessageBox.No | QMessageBox.Cancel,
+                QMessageBox.Yes,
+            )
+            if reply == QMessageBox.Cancel:
+                return
+            if reply == QMessageBox.Yes:
+                self._sched_save_clicked()
+                if self._sched_dirty():
+                    return
+                sid = self._sched_editing_id
+                if not sid:
+                    return
+
+        argv = _harness_argv(["schedule", "run", sid])
+        self.sched_log_view.clear()
+        self._sched_append_log_text(f"$ harness schedule run {sid}\n")
+        self.sched_last_run_label.setText(f"Status: running ({sid})...")
+        proc = QProcess(self)
+        proc.setProcessEnvironment(_child_qprocess_env({"NO_COLOR": "1"}))
+        proc.setProcessChannelMode(QProcess.MergedChannels)
+        proc.readyReadStandardOutput.connect(
+            lambda p=proc: self._sched_append_log_text(
+                hsched.redact_output(bytes(p.readAllStandardOutput()).decode("utf-8", errors="replace"))
+            )
+        )
+
+        def _on_error(err) -> None:
+            if err == QProcess.FailedToStart:
+                self._sched_append_log_text(f"\nERROR: Failed to start process: {proc.errorString()}\n")
+                self._sched_running_id = ""
+                self._update_sched_dirty_ui()
+
+        def _on_finished(code: int, _status) -> None:
+            self._sched_append_log_text(f"\n[finished with exit code {code}]\n")
+            self._sched_running_id = ""
+            self.status.showMessage(f"Schedule '{sid}' finished (exit {code}).", 5000)
+            self._reload_schedules(preserve_dirty=True, reload_log=False)
+            if self._sched_editing_id == sid:
+                self.sched_last_run_label.setText(
+                    self._sched_format_last_run_label(self._sched_state.get(sid) or {})
+                )
+
+        proc.errorOccurred.connect(_on_error)
+        proc.finished.connect(_on_finished)
+        self.sched_proc = proc
+        self._sched_running_id = sid
+        self._update_sched_dirty_ui()
+        proc.start(argv[0], argv[1:])
+        self.status.showMessage(f"Running scheduled task '{sid}'...")
+
+    # ----- Tab 6: Settings -----
 
     def _build_settings_tab(self) -> QWidget:
         self.settings_tabs = QTabWidget()
@@ -5048,6 +6094,7 @@ class HarnessMainWindow(QMainWindow):
             self._confirm_discard_md()
             and self._confirm_discard_settings()
             and self._confirm_discard_cs()
+            and self._confirm_discard_schedules()
             and self._confirm_discard_general_settings()
             and self._confirm_discard_llama()
         )
@@ -5057,12 +6104,15 @@ class HarnessMainWindow(QMainWindow):
             self._last_tab_idx = new_idx
             return
         prev = self._last_tab_idx
+        prev_widget = self.tabs.widget(prev)
         ok = True
-        if prev == 0:
+        if prev_widget is self.launch_tab:
             ok = self._confirm_discard_cs()
-        elif prev == 1:
+        elif prev_widget is self.agents_tab:
             ok = self._confirm_discard_md() and self._confirm_discard_settings()
-        elif prev == 4:
+        elif prev_widget is self.schedules_tab:
+            ok = self._confirm_discard_schedules()
+        elif prev_widget is self.settings_tab:
             ok = self._confirm_discard_general_settings() and self._confirm_discard_llama()
         if not ok:
             self._guarding_tab = True
@@ -5231,6 +6281,11 @@ class HarnessMainWindow(QMainWindow):
                     self.switch_to_cli_requested = False
                     event.ignore()
                     return
+            if self.sched_proc is not None and self.sched_proc.state() != QProcess.NotRunning:
+                self.sched_proc.terminate()
+                if not self.sched_proc.waitForFinished(3000):
+                    self.sched_proc.kill()
+                    self.sched_proc.waitForFinished(1000)
             if self._update_thread is not None and self._update_thread.isRunning():
                 if not self._update_thread.wait(3000):
                     self._update_thread.terminate()
@@ -5278,7 +6333,7 @@ class HarnessMainWindow(QMainWindow):
         )
         if reply != QMessageBox.Yes:
             return
-        self.tabs.setCurrentIndex(2)
+        self.tabs.setCurrentWidget(self.models_tab)
         self._run_cli_console(["update", "--yes"], on_finished=lambda: self._start_update_check(force=True))
 
     # ----- Data reload -----
@@ -5440,6 +6495,7 @@ class HarnessMainWindow(QMainWindow):
 
         self._reload_llama_models()
         self._reload_agents()
+        self._reload_schedules()
         self._cs_refresh_row_models()
         self._cs_refresh_add_combo()
         self._update_launch_preview()

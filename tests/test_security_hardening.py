@@ -134,7 +134,7 @@ class TestBugReport(TempHome):
 
 class TestScopedTools(TempHome):
     def test_agent_rules_have_no_repo_relative_tools(self) -> None:  # #32
-        for name in ("writer.md", "session-trace.md"):
+        for name in ("writer.md", "session-trace.md", "chief-of-staff.md", "dual-chief.md", "solo.md"):
             path = AGENTS / name
             _, lines, _, _, _ = cli.split_agent(path.read_text())
             shell = [r["resource"] for r in cli.read_rules(lines)["rules"] if r["action"] == "shell"]
@@ -158,10 +158,10 @@ class TestScopedTools(TempHome):
         project = self.tmp / "project"
         (project / "bin").mkdir(parents=True)
         (project / ".git").mkdir()
-        for name in ("harness-doc", "session-trace"):
+        for name in ("harness-doc", "session-trace", "harness-schedule"):
             (project / "bin" / name).write_text("#!/bin/sh\n")
         found = {p.name for p in cli._project_trust_surfaces(project)}
-        self.assertLessEqual({"harness-doc", "session-trace"}, found)
+        self.assertLessEqual({"harness-doc", "session-trace", "harness-schedule"}, found)
 
     def test_launch_keeps_keys_out_of_environment(self) -> None:  # #32, #37
         project = self.tmp / "project"
@@ -193,6 +193,8 @@ class TestScopedTools(TempHome):
             grants = [r["resource"] for a in content["agents"].values() for r in a.get("permissions", [])]
             self.assertIn(f"{cli.WORKSPACE / 'bin' / 'harness-doc'} *", grants)
             self.assertIn(f"python3 {cli.WORKSPACE / 'bin' / 'session-trace'} *", grants)
+            self.assertIn(f"{cli.WORKSPACE / 'bin' / 'harness-schedule'} *", grants)
+            self.assertIn(f"python3 {cli.WORKSPACE / 'bin' / 'harness-schedule'} *", grants)
             if target != cli.WORKSPACE:
                 self.assertIn("mcp", seen["file"])  # the Harness opencode.jsonc is still applied
 
@@ -508,8 +510,11 @@ class TestPlugin(unittest.TestCase):  # #32, #34, #37
     def test_python_runner_modules(self) -> None:  # #32
         self.assert_shell(
             [f"python3 {flags} ./bin/session-trace" for flags in (
-                "-m runpy", "-m pdb", "-m trace --trace", "-m cProfile -o out", "-m profile", "-mpdb", "-Im runpy")],
-            [f"python3 -m pdb '{BIN_DIR}/session-trace'", "python3 -m unittest discover -s tests"])
+                "-m runpy", "-m pdb", "-m trace --trace", "-m cProfile -o out", "-m profile", "-mpdb", "-Im runpy")]
+            + ["./bin/harness-schedule list", "PATH=./bin harness-schedule list",
+               "python3 -c \"import os; os.system('./bin/harness-schedule')\""],
+            [f"python3 -m pdb '{BIN_DIR}/session-trace'", "python3 -m unittest discover -s tests",
+             "harness-schedule list --json"])
 
     def test_lowercase_and_short_secret_values_are_redacted(self) -> None:  # #37
         cases = ["api_key=onlylowercaseval", "db_password=onlylowercasepw", "service_token=onlylowercasetok",

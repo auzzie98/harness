@@ -1,0 +1,28 @@
+#!/usr/bin/env python3
+"""Scoped CLI wrapper allowing agents to manage OS-scheduled Harness tasks."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import sys
+
+BIN_DIR = Path(__file__).resolve().parent
+if str(BIN_DIR) not in sys.path:
+    sys.path.insert(0, str(BIN_DIR))
+
+import harness_schedule as hsched  # noqa: E402
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = list(sys.argv[1:] if argv is None else argv)
+    return hsched.run_schedule_cli(
+        args,
+        allow_run=False,
+        sync_cli_path=BIN_DIR / "harness_cli.py",
+        default_project=os.getcwd(),
+    )
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

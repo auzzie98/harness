@@ -5,8 +5,8 @@ Harness is a local-first multi-agent coding team running on **OpenCode v2** (age
 ## Design
 
 - Agents and skills are Markdown files under `.opencode/`; providers and MCP servers are native OpenCode config (`opencode.jsonc`).
-- A stdlib-Python layer handles launching and setup: `bin/harness_cli.py` (CLI, menus, server, runtime config), `bin/harness_setup.py` (installer and model catalog) and `bin/harness_hw.py` (hardware detection and benchmarks).
-- Optional Qt 6 desktop app: `bin/harness_gui.py` (`PySide6`). Document conversion wrapper: `bin/harness-doc`.
+- A stdlib-Python layer handles launching and setup: `bin/harness_cli.py` (CLI, menus, server, runtime config), `bin/harness_setup.py` (installer and model catalog), `bin/harness_hw.py` (hardware detection and benchmarks), and `bin/harness_schedule.py` (OS-scheduled tasks via `systemd --user` timers/`crontab` on Linux and Task Scheduler on Windows).
+- Optional Qt 6 desktop app: `bin/harness_gui.py` (`PySide6`, including the **Schedules** tab). Scoped wrappers: `bin/harness-doc` (document conversion) and `bin/harness-schedule` (agent-safe scheduling CLI that forbids `run`).
 - Launchers: `bin/harness` and `start-linux.sh` (Linux); `Harness.bat` and `bin/harness.ps1` (Windows).
 
 ## Stacks and chain of command
@@ -28,10 +28,10 @@ Every agent starts with `* -> deny` and whitelists only what its role needs. The
 
 | Agent | File | Mode | Temp | Max out | Role and access |
 | :--- | :--- | :--- | :---: | :---: | :--- |
-| Solo | `solo.md` | primary | 0.4 | 8192 | End-to-end engineer: read, edit, shell, web |
-| Dual Chief | `dual-chief.md` | primary | 0.3 | 4096 | Scopes and verifies: read/search, delegate to `worker`, edit `TASKS.md` |
+| Solo | `solo.md` | primary | 0.4 | 8192 | End-to-end engineer: read, edit, shell, web; `schedule-management` / `harness-schedule` |
+| Dual Chief | `dual-chief.md` | primary | 0.3 | 4096 | Scopes and verifies: read/search, delegate to `worker`, edit `TASKS.md`, `schedule-management` (`harness-schedule` shell exception) |
 | worker | `worker.md` | subagent | 0.5 | 8192 | Executes: read, edit, shell, web |
-| Chief | `chief-of-staff.md` | primary | 0.4 | 4096 | Coordinates: light read/search, delegate to the four specialists, edit `TASKS.md` |
+| Chief | `chief-of-staff.md` | primary | 0.4 | 4096 | Coordinates: light read/search, delegate to the four specialists, edit `TASKS.md`, `schedule-management` (`harness-schedule` shell exception) |
 | developer | `developer.md` | subagent | 0.6 | 8192 | Implements: read, edit, shell (no web) |
 | reviewer | `reviewer.md` | subagent | 0.2 | 4096 | Read-only audits and diff review |
 | researcher | `researcher.md` | subagent | 0.5 | 8192 | Read-only repo access plus web search and fetch |

@@ -1,0 +1,481 @@
+#!/usr/bin/env python3
+"""Tests for OS-driven scheduled tasks (harness_schedule, harness-schedule, CLI runner).
+
+All data lives in temporary directories and all OS scheduler calls are mocked;
+nothing touches the real user crontab, systemd --user, or Windows Task Scheduler.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+from xml.etree import ElementTree as ET
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+BIN_DIR = REPO_ROOT / "bin"
+if str(BIN_DIR) not in sys.path:
+    sys.path.insert(0, str(BIN_DIR))
+
+import harness_cli as cli  # noqa: E402
+import harness_schedule as hsched  # noqa: E402
+
+
+class TempScheduleEnv(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        self.config = self.tmp / ".config" / "opencode"
+        self.config.mkdir(parents=True)
+        self.project = self.tmp / "My Project"
+        self.project.mkdir()
+        self.systemd_dir = self.tmp / ".config" / "systemd" / "user"
+
+        for mod, attrs in (
+            (hsched, {
+                "CONFIG_DIR": self.config,
+                "SCHEDULES_FILE": self.config / "schedules.json",
+                "SCHEDULE_STATE_FILE": self.config / "schedule-state.json",
+                "SCHEDULE_LOGS_DIR": self.config / "schedule-logs",
+                "SCHEDULE_LOCKS_DIR": self.config / "schedule-locks",
+            }),
+            (cli, {
+                "ENV_FILE": self.config / "cloud-coder.env",
+                "API_PROFILES_FILE": self.config / "api-profiles.json",
+                "TRUSTED_PROJECTS_FILE": self.config / "trusted-projects.json",
+            }),
+        ):
+            for name, val in attrs.items():
+                p = mock.patch.object(mod, name, val)
+                p.start()
+                self.addCleanup(p.stop)
+
+        env_p = mock.patch.dict(os.environ, {
+            "HOME": str(self.tmp),
+            "XDG_CONFIG_HOME": str(self.tmp / ".config"),
+            "HARNESS_SCHEDULER_BACKEND": "none",
+        })
+        env_p.start()
+        self.addCleanup(env_p.stop)
+
+    def _make_entry(self, **overrides) -> dict:
+        entry = {
+            "id": "morning-audit",
+            "name": "Morning Audit",
+            "enabled": True,
+            "schedule": {"kind": "daily", "time": "08:30"},
+            "project": str(self.project),
+            "prompt": "Audit the repo and summarize issues.",
+            "stack": "team",
+            "mode": "cloud",
+            "exec_mode": "focused",
+            "timeout_minutes": 20,
+            "max_steps": 30,
+        }
+        entry.update(overrides)
+        return entry
+
+
+class TestValidationAndCron(TempScheduleEnv):
+    def test_valid_and_invalid_ids_and_control_chars(self) -> None:
+        clean = hsched.validate_schedule(self._make_entry(prompt="Line 1\r\nLine 2\tindented"))
+        self.assertEqual(clean["prompt"], "Line 1\nLine 2\tindented")
+        self.assertEqual(clean["id"], "morning-audit")
+
+        for bad_id in ("", "BadCaps", "-leading", "has space", "a;rm", "a" * 49):
+            with self.assertRaises(ValueError, msg=bad_id):
+                hsched.validate_schedule(self._make_entry(id=bad_id))
+
+        for bad_name in ("", "line1\nline2", "a\x00b", "a\u2028b", "x" * 81):
+            with self.assertRaises(ValueError, msg=bad_name):
+                hsched.validate_schedule(self._make_entry(name=bad_name))
+
+        with self.assertRaises(ValueError):
+            hsched.validate_schedule(self._make_entry(prompt="hello\x00world"))
+
+        with self.assertRaises(ValueError):
+            hsched.validate_schedule(self._make_entry(prompt="   \n  "))
+
+    def test_cron5_validator(self) -> None:
+        self.assertEqual(hsched.parse_cron5("30 8 * * 1-5"), ("30", "8", "*", "*", "1-5"))
+        self.assertEqual(hsched.parse_cron5("*/15 * * * mon,wed,fri"), ("*/15", "*", "*", "*", "mon,wed,fri"))
+        self.assertEqual(hsched.parse_cron5("0 9 1-15/2 1,6 0"), ("0", "9", "1-15/2", "1,6", "0"))
+        for bad in ("0 9 * *", "0 9 * * * *", "60 9 * * *", "0 24 * * *", "0 9 0 * *", "0 9 * 13 *", "0 9 * * 8", "0 9 * * *;id", "0 9\n* * *"):
+            with self.assertRaises(ValueError, msg=bad):
+                hsched.parse_cron5(bad)
+
+    def test_slugify_and_describe(self) -> None:
+        self.assertEqual(hsched.slugify_schedule_id("Morning Audit!"), "morning-audit")
+        self.assertEqual(hsched.slugify_schedule_id("Morning Audit", {"morning-audit"}), "morning-audit-2")
+        self.assertEqual(hsched.describe_schedule({"kind": "daily", "time": "08:30"}), "Daily at 08:30")
+        self.assertEqual(hsched.describe_schedule({"kind": "weekly", "days": ["mon", "tue", "wed", "thu", "fri"], "time": "09:00"}), "Mon-Fri at 09:00")
+        self.assertEqual(hsched.describe_schedule({"kind": "interval", "every_minutes": 30}), "Every 30 min")
+        self.assertEqual(hsched.describe_schedule({"kind": "once", "date": "2026-12-31", "time": "14:00"}), "Once on 2026-12-31 at 14:00")
+        self.assertEqual(hsched.describe_schedule({"kind": "cron", "cron": "0 9 * * 1-5"}), "Cron: 0 9 * * 1-5")
+
+
+class TestCompilers(TempScheduleEnv):
+    def test_systemd_compilers_and_quoting(self) -> None:
+        cli_with_space = Path("/home/user/Agent Harness/harness/bin/harness_cli.py")
+        sched = self._make_entry()
+        svc = hsched.compile_systemd_service(sched, "/usr/bin/python3", cli_with_space)
+        self.assertIn(hsched.SYSTEMD_MARKER, svc)
+        self.assertIn('ExecStart="/usr/bin/python3" "/home/user/Agent Harness/harness/bin/harness_cli.py" "schedule" "run" "morning-audit"', svc)
+
+        self.assertEqual(hsched.compile_systemd_timer_lines({"kind": "daily", "time": "08:30"}), ["OnCalendar=*-*-* 08:30:00"])
+        self.assertEqual(hsched.compile_systemd_timer_lines({"kind": "weekly", "days": ["mon", "wed", "fri"], "time": "09:15"}), ["OnCalendar=Mon,Wed,Fri *-*-* 09:15:00"])
+        self.assertEqual(hsched.compile_systemd_timer_lines({"kind": "once", "date": "2026-12-31", "time": "14:00"}), ["OnCalendar=2026-12-31 14:00:00"])
+        self.assertEqual(hsched.compile_systemd_timer_lines({"kind": "interval", "every_minutes": 15}), ["OnCalendar=*-*-* *:0/15:00"])
+        self.assertEqual(hsched.compile_systemd_timer_lines({"kind": "interval", "every_minutes": 120}), ["OnCalendar=*-*-* 0/2:00:00"])
+        self.assertEqual(hsched.compile_systemd_timer_lines({"kind": "interval", "every_minutes": 45}), ["OnBootSec=1min", "OnUnitActiveSec=45m"])
+        self.assertEqual(hsched.compile_systemd_timer_lines({"kind": "cron", "cron": "0 9 * * 1-5"}), ["OnCalendar=Mon..Fri *-*-* 9:0:00"])
+        # Dual dom+dow must emit two OnCalendar lines to preserve cron OR semantics.
+        dual = hsched.compile_systemd_timer_lines({"kind": "cron", "cron": "0 9 15 * 1"})
+        self.assertEqual(len(dual), 2)
+        self.assertIn("OnCalendar=*-*-15 9:0:00", dual)
+        self.assertIn("OnCalendar=Mon *-*-* 9:0:00", dual)
+
+    def test_crontab_compiler_and_block_merge(self) -> None:
+        self.assertEqual(hsched.compile_cron5({"kind": "daily", "time": "08:30"}), "30 8 * * *")
+        self.assertEqual(hsched.compile_cron5({"kind": "weekly", "days": ["mon", "fri"], "time": "09:05"}), "5 9 * * 1,5")
+        self.assertEqual(hsched.compile_cron5({"kind": "once", "date": "2026-12-31", "time": "14:00"}), "0 14 31 12 *")
+        self.assertEqual(hsched.compile_cron5({"kind": "interval", "every_minutes": 15}), "*/15 * * * *")
+        self.assertEqual(hsched.compile_cron5({"kind": "interval", "every_minutes": 120}), "0 */2 * * *")
+        with self.assertRaises(ValueError):
+            hsched.compile_cron5({"kind": "interval", "every_minutes": 45})
+
+        existing = "0 3 * * * /usr/local/bin/backup.sh\n# old note\n"
+        with_block = hsched._update_crontab_block(existing, ["30 8 * * * echo hi"])
+        self.assertIn("0 3 * * * /usr/local/bin/backup.sh", with_block)
+        self.assertIn(hsched.CRON_BEGIN, with_block)
+        self.assertIn("30 8 * * * echo hi", with_block)
+        self.assertIn(hsched.CRON_END, with_block)
+        cleared = hsched._update_crontab_block(with_block, [])
+        self.assertIn("0 3 * * * /usr/local/bin/backup.sh", cleared)
+        self.assertNotIn(hsched.CRON_BEGIN, cleared)
+
+    def test_windows_task_xml_compiler(self) -> None:
+        cli_win = Path(r"C:\Users\Alice\Agent Harness\harness\bin\harness_cli.py")
+        for spec in (
+            {"kind": "daily", "time": "08:30"},
+            {"kind": "weekly", "days": ["mon", "wed"], "time": "09:00"},
+            {"kind": "once", "date": "2026-12-31", "time": "14:00"},
+            {"kind": "interval", "every_minutes": 45},
+            {"kind": "cron", "cron": "0 9 * * 1-5"},
+        ):
+            with self.subTest(spec=spec):
+                xml_text = hsched.compile_windows_task_xml(self._make_entry(schedule=spec), r"C:\Python312\python.exe", cli_win)
+                self.assertTrue(xml_text.startswith('<?xml version="1.0" encoding="UTF-16"?>'))
+                root = ET.fromstring(xml_text)
+                ns = {"t": "http://schemas.microsoft.com/windows/2004/02/mit/task"}
+                args = root.findtext(".//t:Actions/t:Exec/t:Arguments", namespaces=ns)
+                self.assertIn('"C:\\Users\\Alice\\Agent Harness\\harness\\bin\\harness_cli.py" schedule run morning-audit', args)
+                self.assertEqual(root.findtext(".//t:Settings/t:MultipleInstancesPolicy", namespaces=ns), "IgnoreNew")
+
+        with self.assertRaises(ValueError):
+            hsched.compile_windows_task_xml(self._make_entry(schedule={"kind": "cron", "cron": "0 9 15 * 1"}), "python.exe", cli_win)
+
+
+class TestSyncBackends(TempScheduleEnv):
+    def test_systemd_sync_and_orphan_cleanup(self) -> None:
+        self.systemd_dir.mkdir(parents=True)
+        # Non-managed unit must never be removed.
+        unmanaged = self.systemd_dir / "harness-schedule-custom.timer"
+        unmanaged.write_text("[Unit]\nDescription=User owned\n")
+        stale = self.systemd_dir / "harness-schedule-old-task.timer"
+        stale.write_text(f"{hsched.SYSTEMD_MARKER}\n[Unit]\nDescription=Old\n")
+        stale_svc = self.systemd_dir / "harness-schedule-old-task.service"
+        stale_svc.write_text(f"{hsched.SYSTEMD_MARKER}\n[Unit]\nDescription=Old\n")
+
+        calls: list[list[str]] = []
+
+        def fake_run(cmd, **kwargs):
+            calls.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        sched = hsched.validate_schedule(self._make_entry())
+        with mock.patch.object(hsched.subprocess, "run", side_effect=fake_run):
+            res = hsched.sync_os_scheduler([sched], backend="systemd", harness_cli_path=Path("/opt/Agent Harness/harness_cli.py"), python_exe="/usr/bin/python3")
+
+        self.assertEqual(res["backend"], "systemd")
+        self.assertEqual(res["synced"], ["morning-audit"])
+        self.assertEqual(res["removed"], ["old-task"])
+        self.assertTrue((self.systemd_dir / "harness-schedule-morning-audit.timer").is_file())
+        self.assertFalse(stale.exists())
+        self.assertFalse(stale_svc.exists())
+        self.assertTrue(unmanaged.exists())
+        self.assertIn(["systemctl", "--user", "daemon-reload"], calls)
+        self.assertIn(["systemctl", "--user", "enable", "--now", "harness-schedule-morning-audit.timer"], calls)
+        self.assertIn(["systemctl", "--user", "disable", "--now", "harness-schedule-old-task.timer"], calls)
+
+    def test_crontab_sync_preserves_user_lines(self) -> None:
+        user_cron = "15 4 * * * /home/alice/backup.sh\n"
+        captured_stdin: list[str] = []
+
+        def fake_run(cmd, **kwargs):
+            if cmd == ["crontab", "-l"]:
+                return subprocess.CompletedProcess(cmd, 0, user_cron, "")
+            if cmd == ["crontab", "-"]:
+                captured_stdin.append(kwargs.get("input", ""))
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            raise AssertionError(f"Unexpected cmd: {cmd}")
+
+        sched = hsched.validate_schedule(self._make_entry())
+        with mock.patch.object(hsched.subprocess, "run", side_effect=fake_run):
+            res = hsched.sync_os_scheduler([sched], backend="cron", harness_cli_path=Path("/opt/Agent Harness/harness_cli.py"), python_exe="/usr/bin/python3")
+
+        self.assertEqual(res["synced"], ["morning-audit"])
+        installed = captured_stdin[0]
+        self.assertIn("/home/alice/backup.sh", installed)
+        self.assertIn("'/opt/Agent Harness/harness_cli.py'", installed)
+        self.assertIn(hsched.CRON_BEGIN, installed)
+        self.assertIn(hsched.CRON_END, installed)
+
+    def test_windows_sync_create_and_delete(self) -> None:
+        calls: list[list[str]] = []
+
+        def fake_run(cmd, **kwargs):
+            calls.append(list(cmd))
+            if cmd[:2] == ["schtasks", "/Query"]:
+                return subprocess.CompletedProcess(cmd, 0, '"\\Harness\\stale-one","Ready"\n"\\Other\\keep","Ready"\n', "")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        sched = hsched.validate_schedule(self._make_entry())
+        with mock.patch.object(hsched.subprocess, "run", side_effect=fake_run):
+            res = hsched.sync_os_scheduler([sched], backend="windows", harness_cli_path=Path(r"C:\Agent Harness\harness_cli.py"), python_exe=r"C:\Python\python.exe")
+
+        self.assertEqual(res["synced"], ["morning-audit"])
+        self.assertEqual(res["removed"], ["stale-one"])
+        delete_cmds = [c for c in calls if "/Delete" in c]
+        self.assertEqual(delete_cmds, [["schtasks", "/Delete", "/TN", "\\Harness\\stale-one", "/F"]])
+
+
+class TestScheduleCliAndRedaction(TempScheduleEnv):
+    def test_cli_crud_logs_redaction_and_forbids_run(self) -> None:
+        def run_cli(*args: str) -> tuple[int, str, str]:
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = hsched.run_schedule_cli(list(args), allow_run=False, default_project=str(self.project))
+            return rc, out.getvalue(), err.getvalue()
+
+        rc, out, err = run_cli("add", "--name", "Morning Audit", "--daily", "08:30", "--dir", str(self.project), "--prompt", "Check repo", "--mode", "cloud")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(stat.S_IMODE(hsched.SCHEDULES_FILE.stat().st_mode), 0o600)
+
+        rc, out, _ = run_cli("list", "--json")
+        self.assertEqual(rc, 0)
+        data = json.loads(out)
+        self.assertEqual(len(data["schedules"]), 1)
+        self.assertEqual(data["schedules"][0]["id"], "morning-audit")
+
+        rc, out, err = run_cli("edit", "morning-audit", "--daily", "09:15", "--prompt", "Updated prompt")
+        self.assertEqual(rc, 0, err)
+        rc, out, _ = run_cli("show", "morning-audit", "--json")
+        self.assertEqual(json.loads(out)["schedule"]["schedule"]["time"], "09:15")
+
+        rc, _, _ = run_cli("disable", "morning-audit")
+        self.assertEqual(rc, 0)
+        self.assertFalse(hsched.get_schedule("morning-audit")["enabled"])
+        rc, _, _ = run_cli("enable", "morning-audit")
+        self.assertEqual(rc, 0)
+        self.assertTrue(hsched.get_schedule("morning-audit")["enabled"])
+
+        # Log redaction
+        (self.config / "api-profiles.json").write_text(json.dumps({"profiles": [{"id": "p1", "api_key": "mycustomsecret123"}]}))
+        log_path = hsched.make_schedule_log_path("morning-audit")
+        log_path.write_text("ok\nkey=mycustomsecret123\ntoken=sk-1234567890abcdef\nAPI_KEY=plainsecret\n")
+        rc, out, _ = run_cli("logs", "morning-audit")
+        self.assertEqual(rc, 0)
+        for secret in ("mycustomsecret123", "sk-1234567890abcdef", "plainsecret"):
+            self.assertNotIn(secret, out)
+
+        # Agent wrapper forbids run
+        rc, _, err = run_cli("run", "morning-audit")
+        self.assertNotEqual(rc, 0)
+
+        rc, _, err = run_cli("delete", "morning-audit", "--yes")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(hsched.load_schedules(), [])
+
+
+class TestHeadlessAndRunner(TempScheduleEnv):
+    def test_headless_run_opencode_unattended_and_timeout(self) -> None:
+        cfg = cli.build_cloud_only_config(self.project, "m1", "https://api.example/v1", stack="team")
+        log_path = hsched.make_schedule_log_path("morning-audit")
+        captured: dict = {}
+
+        class FakeProc:
+            def __init__(self, cmd, cwd=None, env=None, **kwargs):
+                captured["cmd"] = cmd
+                captured["env"] = dict(env)
+                captured["config"] = json.loads(env["OPENCODE_CONFIG_CONTENT"])
+                instr_files = captured["config"].get("instructions", [])
+                task_files = [Path(p) for p in instr_files if p.endswith("scheduled-task.md")]
+                captured["task_mode"] = stat.S_IMODE(task_files[0].stat().st_mode)
+                captured["task_text"] = task_files[0].read_text()
+                self.stdout = io.StringIO("running...\nAPI_KEY=zzsecret99\ndone\n")
+                self.pid = 4242
+
+            def wait(self, timeout=None):
+                return 0
+
+            def poll(self):
+                return 0
+
+        with mock.patch.object(cli.subprocess, "Popen", FakeProc), \
+                mock.patch.object(cli.hs, "find_opencode", return_value=Path("/usr/bin/opencode")), \
+                mock.patch.object(cli, "confirm_project_trust", return_value=True), \
+                mock.patch.object(cli, "_set_terminal_title"), \
+                contextlib.redirect_stdout(io.StringIO()):
+            rc = cli._run_opencode(
+                self.project,
+                cfg,
+                "sk-super-secret-value",
+                "focused",
+                0,
+                prompt="Audit repo carefully",
+                timeout_seconds=30,
+                max_steps=12,
+                log_file=log_path,
+                unattended=True,
+                schedule_meta={"id": "morning-audit", "name": "Morning Audit"},
+            )
+        self.assertEqual(rc, 0)
+        self.assertEqual(captured["cmd"][:3], ["/usr/bin/opencode", "run", "--standalone"])
+        self.assertNotIn("sk-super-secret-value", json.dumps(captured["env"]))
+        self.assertEqual(captured["env"]["HARNESS_SCHEDULE_RUN_ID"], "morning-audit")
+        self.assertEqual(captured["task_mode"], 0o600)
+        self.assertIn("Audit repo carefully", captured["task_text"])
+        for name, agent in captured["config"]["agents"].items():
+            if not agent.get("disabled") and not agent.get("hidden"):
+                self.assertEqual(agent["steps"], 12, name)
+                self.assertIn({"action": "question", "resource": "*", "effect": "deny"}, agent["permissions"], name)
+        log_text = log_path.read_text()
+        self.assertNotIn("zzsecret99", log_text)
+        self.assertIn("[REDACTED]", log_text)
+
+        # Timeout test returns 124 and calls stop_process_tree
+        import threading
+        stopped: list = []
+
+        class SlowProc:
+            def __init__(self, *args, **kwargs):
+                r, w = os.pipe()
+                self._w = w
+                self.stdout = os.fdopen(r, "r", encoding="utf-8", errors="replace")
+                self.pid = 9999
+                self._rc = None
+                self._done = threading.Event()
+
+            def wait(self, timeout=None):
+                self._done.wait(timeout=timeout if timeout is not None else 5.0)
+                return self._rc if self._rc is not None else 0
+
+            def poll(self):
+                return self._rc
+
+        def fake_stop(proc):
+            stopped.append(proc.pid)
+            proc._rc = -9
+            proc._done.set()
+            with contextlib.suppress(OSError):
+                os.close(proc._w)
+
+        with mock.patch.object(cli.subprocess, "Popen", SlowProc), \
+                mock.patch.object(cli.hw, "stop_process_tree", side_effect=fake_stop), \
+                mock.patch.object(cli.hs, "find_opencode", return_value=Path("/usr/bin/opencode")), \
+                mock.patch.object(cli, "confirm_project_trust", return_value=True), \
+                mock.patch.object(cli, "_set_terminal_title"), \
+                contextlib.redirect_stdout(io.StringIO()):
+            rc = cli._run_opencode(
+                self.project,
+                cfg,
+                "sk-super-secret-value",
+                "focused",
+                0,
+                prompt="Hang forever",
+                timeout_seconds=1,
+                max_steps=5,
+                log_file=log_path,
+                unattended=True,
+                schedule_meta={"id": "slow-task", "name": "Slow"},
+            )
+        self.assertEqual(rc, 124)
+        self.assertTrue(stopped)
+        self.assertIn("TIMEOUT", log_path.read_text().upper())
+
+    def test_untrusted_project_fails_unattended(self) -> None:
+        (self.project / "AGENTS.md").write_text("# untrusted\n")
+        self.assertFalse(cli.is_project_trusted(self.project))
+        cfg = cli.build_cloud_only_config(self.project, "m1", "https://api.example/v1", stack="solo")
+        with mock.patch.object(cli.hs, "find_opencode", return_value=Path("/usr/bin/opencode")), \
+                mock.patch.object(cli.sys, "stdin", io.StringIO("")), \
+                contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+            rc = cli._run_opencode(self.project, cfg, "sk-x", "focused", 0, prompt="hi", unattended=True)
+        self.assertEqual(rc, 1)
+
+        ok, files = cli.trust_project_explicitly(self.project)
+        self.assertTrue(ok)
+        self.assertTrue(files)
+        self.assertTrue(cli.is_project_trusted(self.project))
+
+    def test_run_scheduled_task_lock_and_once_disable(self) -> None:
+        hsched.upsert_schedule(self._make_entry(id="cloud-once", schedule={"kind": "once", "date": "2099-01-01", "time": "09:00"}, mode="cloud"))
+        cli.upsert_api_profile("Demo", "https://api.example/v1", "sk-demo-key-123", "m1")
+
+        # Overlapping lock skips cleanly without running OpenCode
+        with hsched.acquire_named_lock("schedule-cloud-once", blocking=False) as locked:
+            self.assertTrue(locked)
+            with mock.patch.object(cli, "_run_opencode") as mock_run, contextlib.redirect_stdout(io.StringIO()):
+                rc = cli.run_scheduled_task("cloud-once")
+            self.assertEqual(rc, 0)
+            mock_run.assert_not_called()
+
+        # Future once date skips cleanly
+        with mock.patch.object(cli, "_run_opencode") as mock_run, contextlib.redirect_stdout(io.StringIO()):
+            rc = cli.run_scheduled_task("cloud-once")
+        self.assertEqual(rc, 0)
+        mock_run.assert_not_called()
+        self.assertTrue(hsched.get_schedule("cloud-once")["enabled"])
+
+        # Due once date runs in cloud mode without local server, then auto-disables
+        from datetime import datetime
+        today = datetime.now().strftime("%Y-%m-%d")
+        hsched.upsert_schedule(self._make_entry(id="cloud-once", schedule={"kind": "once", "date": today, "time": "09:00"}, mode="cloud"))
+        with mock.patch.object(cli, "_run_opencode", return_value=0) as mock_run, \
+                mock.patch.object(cli, "ensure_local_server") as mock_srv, \
+                mock.patch.object(cli.hs, "find_opencode", return_value=Path("/usr/bin/opencode")), \
+                contextlib.redirect_stdout(io.StringIO()):
+            rc = cli.run_scheduled_task("cloud-once")
+        self.assertEqual(rc, 0)
+        mock_run.assert_called_once()
+        mock_srv.assert_not_called()
+        self.assertFalse(hsched.get_schedule("cloud-once")["enabled"])
+
+    def test_run_scheduled_task_local_mismatch_fails_cleanly(self) -> None:
+        hsched.upsert_schedule(self._make_entry(id="local-job", mode="local", local_model="qwen3-4b"))
+        fake_model = {"id": "qwen3-4b", "label": "Qwen3 4B", "ctx_limit": 8192}
+        with mock.patch.object(cli, "resolve_active_local_model", return_value=fake_model), \
+                mock.patch.object(cli, "get_running_model_ids", return_value=["other-model"]), \
+                mock.patch.object(cli, "cleanup_server") as mock_cleanup, \
+                mock.patch.object(cli, "_run_opencode") as mock_run, \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            rc = cli.run_scheduled_task("local-job")
+        self.assertEqual(rc, 1)
+        mock_run.assert_not_called()
+        # Server cleanup only stops our spawned proc, never kills an unrelated running server
+        self.assertEqual(hsched.load_schedule_state()["local-job"]["status"], "error")
+        mock_cleanup.assert_called()
+
+
+if __name__ == "__main__":
+    unittest.main()

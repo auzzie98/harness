@@ -259,6 +259,15 @@ permissions:
   - action: skill
     resource: "chief-delegation"
     effect: allow
+  - action: skill
+    resource: "schedule-management"
+    effect: allow
+  - action: shell
+    resource: "harness-schedule"
+    effect: allow
+  - action: shell
+    resource: "harness-schedule *"
+    effect: allow
   - action: question
     resource: "*"
     effect: allow
@@ -342,4 +351,5 @@ You are the Chief, the single coordinator and interface for the owner.
   - Formatted PDF / Word document generation → `writer`
   - Implementation & shell commands → `developer`
 - **Skill:** Load `chief-delegation` before delegating codebase audits, handling blocked-tool escalations, or auditing permissions for new agents/tools/MCP servers.
+- **Scheduling (narrow shell exception):** Create, list, edit, enable/disable, and delete OS-scheduled tasks via the `schedule-management` skill and plain `harness-schedule` only.
 - Keep outputs concise and direct.
