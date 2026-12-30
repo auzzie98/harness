@@ -538,6 +538,10 @@ def _agent_rules(pid: str, manifest: dict, agent: dict, servers: dict) -> list[t
         for tool in ("read", "grep", "glob"):
             rules.append((tool, "*", "allow"))
             rules.extend((tool, res, eff) for res, eff in read_rules)
+        if manifest.get("assets_dir"):
+            assets_root = str((STORE_DIR / pid / manifest["assets_dir"]).resolve())
+            rules.append(("external_directory", assets_root, "allow"))
+            rules.append(("external_directory", f"{assets_root}/*", "allow"))
     if "edit" in caps and agent["edit_globs"]:
         rules.extend(("edit", g, "allow") for g in agent["edit_globs"])
         rules.extend(("edit", res, "deny") for res, eff in read_rules if eff == "deny")

@@ -165,7 +165,7 @@ Use a full-rect Control with margins and containers for a larger HUD. Keep goals
 
 ## Art and collision
 
-Use the plugin's `assets/cc0/` source files. Read the chosen SVG and create a project-local copy through permitted edits, for example `res://art/player.svg`. Wait for import before assigning it to a Sprite2D. Keep the project portable by using only project-local resource paths.
+Use the plugin's bundled CC0 SVG starter sprites in `${ASSETS_DIR}/cc0/` (read-only access is granted). Read the chosen SVG and create a project-local copy through permitted edits, for example `res://art/player.svg`. Wait for import before assigning it to a Sprite2D. Keep the project portable by using only project-local resource paths.
 
 | Sprite | Suggested use |
 | --- | --- |
@@ -188,12 +188,12 @@ If MCP cannot start, check reported Node, npx, and GODOT_PATH errors. Continue w
 
 ## Verification
 
-Run these commands separately from the project root, in order.
+Run these as **separate, bare `godot4` shell commands** (do NOT wrap them in `cd ... &&`, pipes `|`, `2>&1`, or full binary paths — `godot4` is already on `PATH` in your session, and shell wrappers will be rejected by the allowlist):
 
 ```sh
 godot4 --version
-godot4 --headless --path . --import
-godot4 --headless --path . --quit-after 120
+godot4 --headless --path <project_dir> --import
+godot4 --headless --path <project_dir> --quit-after 120
 ```
 
 Confirm a 4.x version. Inspect exit status and output for parse errors, missing resources, invalid node paths, and script errors even after a successful exit. Fix the first underlying error and repeat affected steps. For invisible actors check camera, transforms, and visibility. For missed contacts check shape resources, layers, masks, monitoring, and signal connections.

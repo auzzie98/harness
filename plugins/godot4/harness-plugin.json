@@ -49,7 +49,7 @@
     {
       "id": "dev",
       "name": "plg-godot4-dev",
-      "description": "Godot 4 game development engineer: builds playable 2D/3D games with GDScript, scenes, starter assets, Godot MCP, and headless verification.",
+      "description": "Godot 4 game development engineer: builds, launches/runs (plg-godot4_run_project), and verifies playable 2D/3D games with GDScript, scenes, starter assets, Godot MCP, and headless verification.",
       "mode": "primary",
       "prompt": "agents/godot4-dev.md",
       "temperature": 0.4,
@@ -57,6 +57,7 @@
       "capabilities": ["read", "edit", "shell"],
       "edit_globs": ["project.godot", "*/project.godot", "*.godot", "*.gd", "*.tscn", "*.tres", "*.gdshader", "*.svg", "*.cfg", "*.json", "*.md"],
       "shell_commands": [
+        "godot4 *",
         "godot4 --headless --path . --import",
         "godot4 --headless --path * --import",
         "godot4 --headless --path . --quit-after 120",
