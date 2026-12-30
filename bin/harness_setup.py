@@ -195,7 +195,8 @@ TIER_LABELS = {
     "3-Medium": "Medium (7B–8.2B)",
     "4-Mid": "Mid (9B–16B)",
     "5-Large": "Large (20B–35B)",
-    "6-XL": "XL (36B+)",
+    "6-XL": "XL (36B–119B)",
+    "7-Frontier": "Frontier (120B+)",
 }
 
 CUSTOM_MODELS_FILE = Path.home() / ".config" / "opencode" / "custom-models.json"
@@ -1454,6 +1455,238 @@ BUILTIN_LOCAL_MODELS: list[dict] = [
         "vram_hint": "~50 GiB (or GPU+RAM)",
         "starter_blurb": "Qwen3-Coder-Next 80B MoE (3B active) · fast flagship local coder",
     },
+    # --- Tier 7: Frontier (120B+) ---
+    {
+        "id": "gpt-oss-120b",
+        "label": "gpt-oss-120b Q4",
+        "kind": "gguf",
+        "rel_path": "gpt-oss-120b-UD-Q4_K_XL/gpt-oss-120b-UD-Q4_K_XL-00001-of-00002.gguf",
+        "single_launcher": None,
+        "parallel_launcher": None,
+        "single_ctx": 131072,
+        "parallel_ctx": 65536,
+        "params_b": 116.8,
+        "active_b": 5.1,
+        "tier": "7-Frontier",
+        "role": "Fast 120B MoE reasoning & coding (5.1B active)",
+        "speed": "Fast",
+        "reasoning": "Excellent",
+        "orch": "Excellent",
+        "review": "Excellent",
+        "tools": True,
+        "extra_flags": ["--top-p", "1.0", "--top-k", "0"],
+        "starter": False,
+        "hf_repo": "unsloth/gpt-oss-120b-GGUF",
+        "hf_fallback_repos": [],
+        "hf_file": "UD-Q4_K_XL/gpt-oss-120b-UD-Q4_K_XL-00001-of-00002.gguf",
+        "hf_files": [
+            "UD-Q4_K_XL/gpt-oss-120b-UD-Q4_K_XL-00001-of-00002.gguf",
+            "UD-Q4_K_XL/gpt-oss-120b-UD-Q4_K_XL-00002-of-00002.gguf",
+        ],
+        "size_gib": 58.69,
+        "vram_hint": "~64 GiB (or GPU+RAM)",
+        "starter_blurb": "OpenAI gpt-oss-120b MoE (5.1B active) · fast workstation frontier model",
+    },
+    {
+        "id": "qwen3.5-122b-a10b",
+        "label": "Qwen3.5-122B-A10B Q4",
+        "kind": "gguf",
+        "rel_path": "Qwen3.5-122B-A10B-UD-Q4_K_XL/Qwen3.5-122B-A10B-UD-Q4_K_XL-00001-of-00003.gguf",
+        "single_launcher": None,
+        "parallel_launcher": None,
+        "single_ctx": 131072,
+        "parallel_ctx": 65536,
+        "params_b": 122.0,
+        "active_b": 10.0,
+        "tier": "7-Frontier",
+        "role": "122B MoE coding, reasoning & planning (10B active)",
+        "speed": "Fast",
+        "reasoning": "Excellent",
+        "orch": "Excellent",
+        "review": "Excellent",
+        "tools": True,
+        "extra_flags": ["--top-p", "0.95", "--top-k", "20", "--min-p", "0.0", "--repeat-penalty", "1.0"],
+        "starter": False,
+        "hf_repo": "unsloth/Qwen3.5-122B-A10B-GGUF",
+        "hf_fallback_repos": [],
+        "hf_file": "UD-Q4_K_XL/Qwen3.5-122B-A10B-UD-Q4_K_XL-00001-of-00003.gguf",
+        "hf_files": [
+            "UD-Q4_K_XL/Qwen3.5-122B-A10B-UD-Q4_K_XL-00001-of-00003.gguf",
+            "UD-Q4_K_XL/Qwen3.5-122B-A10B-UD-Q4_K_XL-00002-of-00003.gguf",
+            "UD-Q4_K_XL/Qwen3.5-122B-A10B-UD-Q4_K_XL-00003-of-00003.gguf",
+        ],
+        "size_gib": 71.74,
+        "vram_hint": "~80 GiB (or GPU+RAM)",
+        "starter_blurb": "Qwen3.5 122B MoE (10B active) · 128K ctx · strong all-round workstation lead",
+    },
+    {
+        "id": "mistral-large-123b",
+        "label": "Mistral-Large-2411 (123B) Q4",
+        "kind": "gguf",
+        "rel_path": "Mistral-Large-Instruct-2411-Q4_K_M/Mistral-Large-Instruct-2411-Q4_K_M-00001-of-00002.gguf",
+        "single_launcher": None,
+        "parallel_launcher": None,
+        "single_ctx": 65536,
+        "parallel_ctx": 32768,
+        "params_b": 122.6,
+        "active_b": 122.6,
+        "tier": "7-Frontier",
+        "role": "Dense 123B instruction following & synthesis",
+        "speed": "Slow",
+        "reasoning": "Excellent",
+        "orch": "Excellent",
+        "review": "Excellent",
+        "tools": True,
+        "extra_flags": ["--top-p", "0.95", "--min-p", "0.01"],
+        "starter": False,
+        "hf_repo": "bartowski/Mistral-Large-Instruct-2411-GGUF",
+        "hf_fallback_repos": [],
+        "hf_file": "Mistral-Large-Instruct-2411-Q4_K_M/Mistral-Large-Instruct-2411-Q4_K_M-00001-of-00002.gguf",
+        "hf_files": [
+            "Mistral-Large-Instruct-2411-Q4_K_M/Mistral-Large-Instruct-2411-Q4_K_M-00001-of-00002.gguf",
+            "Mistral-Large-Instruct-2411-Q4_K_M/Mistral-Large-Instruct-2411-Q4_K_M-00002-of-00002.gguf",
+        ],
+        "size_gib": 68.19,
+        "vram_hint": "~76 GiB (or GPU+RAM)",
+        "starter_blurb": "Mistral Large 2411 (123B dense) · thorough code review & long-form writing",
+    },
+    {
+        "id": "minimax-m2.5",
+        "label": "MiniMax-M2.5 (230B) Q4",
+        "kind": "gguf",
+        "rel_path": "MiniMax-M2.5-UD-Q4_K_XL/MiniMax-M2.5-UD-Q4_K_XL-00001-of-00004.gguf",
+        "single_launcher": None,
+        "parallel_launcher": None,
+        "single_ctx": 131072,
+        "parallel_ctx": 65536,
+        "params_b": 229.0,
+        "active_b": 10.0,
+        "tier": "7-Frontier",
+        "role": "230B MoE agentic coding & tool use (10B active)",
+        "speed": "Fast",
+        "reasoning": "Excellent",
+        "orch": "Excellent",
+        "review": "Excellent",
+        "tools": True,
+        "extra_flags": ["--top-p", "0.95", "--top-k", "20", "--min-p", "0.01"],
+        "starter": False,
+        "hf_repo": "unsloth/MiniMax-M2.5-GGUF",
+        "hf_fallback_repos": [],
+        "hf_file": "UD-Q4_K_XL/MiniMax-M2.5-UD-Q4_K_XL-00001-of-00004.gguf",
+        "hf_files": [
+            "UD-Q4_K_XL/MiniMax-M2.5-UD-Q4_K_XL-00001-of-00004.gguf",
+            "UD-Q4_K_XL/MiniMax-M2.5-UD-Q4_K_XL-00002-of-00004.gguf",
+            "UD-Q4_K_XL/MiniMax-M2.5-UD-Q4_K_XL-00003-of-00004.gguf",
+            "UD-Q4_K_XL/MiniMax-M2.5-UD-Q4_K_XL-00004-of-00004.gguf",
+        ],
+        "size_gib": 122.30,
+        "vram_hint": "~136 GiB (or GPU+RAM)",
+        "starter_blurb": "MiniMax M2.5 (230B MoE, 10B active) · fast frontier coding & orchestration",
+    },
+    {
+        "id": "qwen3-235b-a22b",
+        "label": "Qwen3-235B-A22B Q4",
+        "kind": "gguf",
+        "rel_path": "Qwen3-235B-A22B-Instruct-2507-UD-Q4_K_XL/Qwen3-235B-A22B-Instruct-2507-UD-Q4_K_XL-00001-of-00003.gguf",
+        "single_launcher": None,
+        "parallel_launcher": None,
+        "single_ctx": 131072,
+        "parallel_ctx": 65536,
+        "params_b": 235.1,
+        "active_b": 22.0,
+        "tier": "7-Frontier",
+        "role": "Flagship 235B MoE general & reasoning (22B active)",
+        "speed": "Medium",
+        "reasoning": "Excellent",
+        "orch": "Excellent",
+        "review": "Excellent",
+        "tools": True,
+        "extra_flags": ["--top-p", "0.95", "--top-k", "20", "--min-p", "0.0", "--repeat-penalty", "1.0"],
+        "starter": False,
+        "hf_repo": "unsloth/Qwen3-235B-A22B-Instruct-2507-GGUF",
+        "hf_fallback_repos": [],
+        "hf_file": "UD-Q4_K_XL/Qwen3-235B-A22B-Instruct-2507-UD-Q4_K_XL-00001-of-00003.gguf",
+        "hf_files": [
+            "UD-Q4_K_XL/Qwen3-235B-A22B-Instruct-2507-UD-Q4_K_XL-00001-of-00003.gguf",
+            "UD-Q4_K_XL/Qwen3-235B-A22B-Instruct-2507-UD-Q4_K_XL-00002-of-00003.gguf",
+            "UD-Q4_K_XL/Qwen3-235B-A22B-Instruct-2507-UD-Q4_K_XL-00003-of-00003.gguf",
+        ],
+        "size_gib": 125.11,
+        "vram_hint": "~140 GiB (or GPU+RAM)",
+        "starter_blurb": "Qwen3 235B MoE (22B active) · flagship local reasoning, planning & coding",
+    },
+    {
+        "id": "qwen3-coder-480b",
+        "label": "Qwen3-Coder-480B-A35B Q4",
+        "kind": "gguf",
+        "rel_path": "Qwen3-Coder-480B-A35B-Instruct-UD-Q4_K_XL/Qwen3-Coder-480B-A35B-Instruct-UD-Q4_K_XL-00001-of-00006.gguf",
+        "single_launcher": None,
+        "parallel_launcher": None,
+        "single_ctx": 131072,
+        "parallel_ctx": 65536,
+        "params_b": 480.0,
+        "active_b": 35.0,
+        "tier": "7-Frontier",
+        "role": "Frontier 480B MoE software engineering (35B active)",
+        "speed": "Slow",
+        "reasoning": "Excellent",
+        "orch": "Excellent",
+        "review": "Excellent",
+        "tools": True,
+        "extra_flags": ["--top-p", "0.95", "--top-k", "20", "--min-p", "0.0", "--repeat-penalty", "1.0"],
+        "starter": False,
+        "hf_repo": "unsloth/Qwen3-Coder-480B-A35B-Instruct-GGUF",
+        "hf_fallback_repos": [],
+        "hf_file": "UD-Q4_K_XL/Qwen3-Coder-480B-A35B-Instruct-UD-Q4_K_XL-00001-of-00006.gguf",
+        "hf_files": [
+            "UD-Q4_K_XL/Qwen3-Coder-480B-A35B-Instruct-UD-Q4_K_XL-00001-of-00006.gguf",
+            "UD-Q4_K_XL/Qwen3-Coder-480B-A35B-Instruct-UD-Q4_K_XL-00002-of-00006.gguf",
+            "UD-Q4_K_XL/Qwen3-Coder-480B-A35B-Instruct-UD-Q4_K_XL-00003-of-00006.gguf",
+            "UD-Q4_K_XL/Qwen3-Coder-480B-A35B-Instruct-UD-Q4_K_XL-00004-of-00006.gguf",
+            "UD-Q4_K_XL/Qwen3-Coder-480B-A35B-Instruct-UD-Q4_K_XL-00005-of-00006.gguf",
+            "UD-Q4_K_XL/Qwen3-Coder-480B-A35B-Instruct-UD-Q4_K_XL-00006-of-00006.gguf",
+        ],
+        "size_gib": 256.63,
+        "vram_hint": "~280 GiB (server / Mac Studio Ultra)",
+        "starter_blurb": "Qwen3-Coder 480B MoE (35B active) · frontier agentic coding powerhouse",
+    },
+    {
+        "id": "deepseek-r1-0528-671b",
+        "label": "DeepSeek-R1-0528 (671B) Q4",
+        "kind": "gguf",
+        "rel_path": "DeepSeek-R1-0528-UD-Q4_K_XL/DeepSeek-R1-0528-UD-Q4_K_XL-00001-of-00008.gguf",
+        "single_launcher": None,
+        "parallel_launcher": None,
+        "single_ctx": 65536,
+        "parallel_ctx": 32768,
+        "params_b": 671.0,
+        "active_b": 37.0,
+        "tier": "7-Frontier",
+        "role": "Full 671B MoE deep reasoning flagship (37B active)",
+        "speed": "Slow",
+        "reasoning": "Excellent",
+        "orch": "Excellent",
+        "review": "Excellent",
+        "tools": True,
+        "extra_flags": ["--top-p", "0.95", "--min-p", "0.01"],
+        "starter": False,
+        "hf_repo": "unsloth/DeepSeek-R1-0528-GGUF",
+        "hf_fallback_repos": [],
+        "hf_file": "UD-Q4_K_XL/DeepSeek-R1-0528-UD-Q4_K_XL-00001-of-00008.gguf",
+        "hf_files": [
+            "UD-Q4_K_XL/DeepSeek-R1-0528-UD-Q4_K_XL-00001-of-00008.gguf",
+            "UD-Q4_K_XL/DeepSeek-R1-0528-UD-Q4_K_XL-00002-of-00008.gguf",
+            "UD-Q4_K_XL/DeepSeek-R1-0528-UD-Q4_K_XL-00003-of-00008.gguf",
+            "UD-Q4_K_XL/DeepSeek-R1-0528-UD-Q4_K_XL-00004-of-00008.gguf",
+            "UD-Q4_K_XL/DeepSeek-R1-0528-UD-Q4_K_XL-00005-of-00008.gguf",
+            "UD-Q4_K_XL/DeepSeek-R1-0528-UD-Q4_K_XL-00006-of-00008.gguf",
+            "UD-Q4_K_XL/DeepSeek-R1-0528-UD-Q4_K_XL-00007-of-00008.gguf",
+            "UD-Q4_K_XL/DeepSeek-R1-0528-UD-Q4_K_XL-00008-of-00008.gguf",
+        ],
+        "size_gib": 357.62,
+        "vram_hint": "~384 GiB (server / multi-GPU)",
+        "starter_blurb": "Full DeepSeek-R1-0528 (671B MoE, 37B active) · maximum offline reasoning",
+    },
 ]
 
 LOCAL_MODELS: list[dict] = []
@@ -2190,10 +2423,36 @@ def _valid_local_gguf(path: Optional[Path]) -> bool:
         return False
 
 
+def model_shard_paths(model: dict, models_dir: Path) -> list[Path]:
+    """Return local GGUF path(s) for single-file or multi-shard models."""
+    primary = model_file_path(model, models_dir)
+    if primary is None:
+        return []
+    hf_files = model.get("hf_files")
+    if not isinstance(hf_files, list) or len(hf_files) <= 1:
+        return [primary]
+    root = Path(models_dir).resolve()
+    paths: list[Path] = []
+    for hf_file in hf_files:
+        name = Path(str(hf_file).replace("\\", "/")).name
+        if not name or not _shard_gguf(name):
+            return []
+        cand = primary.parent / name
+        try:
+            resolved = cand.resolve()
+            if cand.is_symlink() or not resolved.is_relative_to(root):
+                return []
+            paths.append(resolved)
+        except (OSError, RuntimeError, ValueError):
+            return []
+    return paths
+
+
 def is_model_installed(model: dict, models_dir: Path) -> bool:
     if model.get("single_launcher") and model.get("parallel_launcher") and has_launcher_installed(model):
         return True
-    return _valid_local_gguf(model_file_path(model, models_dir))
+    shards = model_shard_paths(model, models_dir)
+    return bool(shards) and all(_valid_local_gguf(p) for p in shards)
 
 
 def get_installed_models(models_dir: Path) -> list[dict]:
@@ -2277,11 +2536,13 @@ def get_hf_url(
     repo: Optional[str] = None,
     filename: Optional[str] = None,
     revision: Optional[str] = None,
+    allow_shard: bool = False,
 ) -> Optional[str]:
     use_repo = repo or model.get("hf_repo")
     use_file = filename or model.get("hf_file")
     use_rev = str(revision or model.get("hf_revision") or "main").strip()
-    if not use_repo or not _valid_repo(use_repo) or not _main_gguf(use_file):
+    valid_file = _shard_gguf(use_file) if allow_shard else _main_gguf(use_file)
+    if not use_repo or not _valid_repo(use_repo) or not valid_file:
         return None
     if not _valid_revision(use_rev):
         return None
@@ -2289,11 +2550,15 @@ def get_hf_url(
     return f"https://huggingface.co/{use_repo}/resolve/{use_rev}/{encoded_file}"
 
 
-def _main_gguf(filename: str) -> bool:
+def _shard_gguf(filename: str) -> bool:
     return (_relative_gguf(filename) and "\\" not in filename and not re.search(
-        r"draft|mmproj|imatrix|projector|(?:^|[-_./])(?:mtp|aux|auxiliary|vocab|tokenizer)(?:[-_./]|$)|-\d+-of-\d+\.gguf$",
+        r"draft|mmproj|imatrix|projector|(?:^|[-_./])(?:mtp|aux|auxiliary|vocab|tokenizer)(?:[-_./]|$)",
         filename, re.I,
     ))
+
+
+def _main_gguf(filename: str) -> bool:
+    return _shard_gguf(filename) and not re.search(r"-\d+-of-\d+\.gguf$", filename, re.I)
 
 
 def _hf_open(url: str, token: str, headers: dict, timeout: int):
@@ -2436,7 +2701,8 @@ def resolve_hf_source(
     skip_direct: bool = False,
 ) -> Optional[tuple[str, str, str]]:
     repo, filename = model.get("hf_repo"), model.get("hf_file")
-    url = get_hf_url(model)
+    allow_shard = isinstance(model.get("hf_files"), list) and len(model["hf_files"]) > 1
+    url = get_hf_url(model, allow_shard=allow_shard)
     if not url:
         return None
     if skip_direct:
@@ -3125,18 +3391,38 @@ def download_model(model: dict, models_dir: Path, *, confirmed: bool = False,
         report(f"ERROR: Unsafe path or invalid source: {model.get('hf_repo')} / {model.get('hf_file')}", file=sys.stderr)
         return False
     repo, filename, url = source
-    part = dest.with_suffix(dest.suffix + ".part")
-    meta = part.with_suffix(".part.meta.json")
-    token = _hf_token()
+    raw_hf_files = model.get("hf_files")
+    if isinstance(raw_hf_files, list) and len(raw_hf_files) > 1:
+        shard_dests = model_shard_paths(model, models_dir)
+        if len(shard_dests) != len(raw_hf_files):
+            report(f"ERROR: Unsafe shard paths for {model.get('hf_repo')}", file=sys.stderr)
+            return False
+        shard_specs = []
+        for s_file, s_dest in zip(raw_hf_files, shard_dests):
+            s_url = get_hf_url(model, repo, s_file, allow_shard=True)
+            if not s_url:
+                report(f"ERROR: Invalid shard URL: {repo} / {s_file}", file=sys.stderr)
+                return False
+            shard_specs.append((s_file, s_dest, s_url))
+    else:
+        shard_specs = [(filename, dest, url)]
 
-    def check_paths():
-        if model_file_path(model, models_dir) != dest:
+    token = _hf_token()
+    current_part = dest.with_suffix(dest.suffix + ".part")
+    current_url = url
+    current_file = filename
+
+    def check_shard_paths(s_dest: Path, s_part: Path, s_meta: Path):
+        root = Path(models_dir).resolve()
+        if s_dest.is_symlink() or not s_dest.resolve().is_relative_to(root):
             raise OSError("Model path changed or escaped the models directory")
-        for path in (dest, part, meta):
+        for path in (s_dest, s_part, s_meta):
             _check_file(path)
 
     try:
-        check_paths()
+        for _s_file, s_dest, _s_url in shard_specs:
+            s_part = s_dest.with_suffix(s_dest.suffix + ".part")
+            check_shard_paths(s_dest, s_part, s_part.with_suffix(".part.meta.json"))
         if is_model_installed(model, models_dir):
             report(f"Already installed: {model['label']}")
             progress("done")
@@ -3147,24 +3433,42 @@ def download_model(model: dict, models_dir: Path, *, confirmed: bool = False,
         progress("metadata")
         if cancelled():
             return False
-        if status_cb is not None:
-            status_cb(f"Checking metadata for {repo} / {filename}...")
         revision = str(model.get("hf_revision") or "main").strip()
-        total_bytes, hf_digest = _hf_metadata(repo, filename, token, revision=revision)
         pinned_sha = str(model.get("sha256") or "").strip().removeprefix("sha256:").lower()
-        if pinned_sha and not re.fullmatch(r"[0-9a-f]{64}", pinned_sha):
+        if pinned_sha and len(shard_specs) == 1 and not re.fullmatch(r"[0-9a-f]{64}", pinned_sha):
             raise ValueError("Invalid pinned sha256 in model catalog entry")
-        if pinned_sha and hf_digest and hf_digest != pinned_sha:
-            raise ValueError(
-                f"SHA256 mismatch against pinned catalog hash (expected {pinned_sha[:12]}..., HF reports {hf_digest[:12]}...)"
-            )
-        digest = pinned_sha or hf_digest
+
+        shard_meta_list: list[tuple[str, Path, str, int, str]] = []
+        total_all_bytes = 0
+        any_unverified = False
+        for idx_s, (s_file, s_dest, s_url) in enumerate(shard_specs, start=1):
+            if cancelled():
+                return False
+            current_file, current_url = s_file, s_url
+            if status_cb is not None:
+                tag = f" ({idx_s}/{len(shard_specs)})" if len(shard_specs) > 1 else ""
+                status_cb(f"Checking metadata for {repo} / {s_file}{tag}...")
+            s_bytes, hf_digest = _hf_metadata(repo, s_file, token, revision=revision)
+            use_pin = pinned_sha if len(shard_specs) == 1 else ""
+            if use_pin and hf_digest and hf_digest != use_pin:
+                raise ValueError(
+                    f"SHA256 mismatch against pinned catalog hash (expected {use_pin[:12]}..., HF reports {hf_digest[:12]}...)"
+                )
+            digest = use_pin or hf_digest
+            if not digest:
+                any_unverified = True
+            total_all_bytes += s_bytes
+            shard_meta_list.append((s_file, s_dest, s_url, s_bytes, digest))
+
         if not confirmed:
             section(f"Download {model['label']} from Hugging Face")
-            field("Source", f"{repo}@{revision} / {filename}")
-            field("Target", dest)
-            field("Size", _format_bytes(total_bytes))
-        if not digest:
+            src_label = f"{repo}@{revision} / {filename}"
+            if len(shard_specs) > 1:
+                src_label += f" (+{len(shard_specs) - 1} shards)"
+            field("Source", src_label)
+            field("Target", short_path(dest.parent if len(shard_specs) > 1 else dest))
+            field("Size", _format_bytes(total_all_bytes))
+        if any_unverified:
             if os.environ.get("HARNESS_ALLOW_UNVERIFIED_MODEL") != "1":
                 raise ValueError(
                     "Refusing unverified download: no published SHA256 digest in Hugging Face metadata. "
@@ -3175,128 +3479,143 @@ def download_model(model: dict, models_dir: Path, *, confirmed: bool = False,
                 return False
         if not confirmed:
             profile = hhw.load_hardware_profile()
-            if profile and not hhw.evaluate_model({**model, "size_gib": total_bytes / 1024**3}, profile)["fits"]:
+            if profile and not hhw.evaluate_model({**model, "size_gib": total_all_bytes / 1024**3}, profile)["fits"]:
                 _explain_memory(profile)
                 report("WARNING: Too Big for available memory. This model may fail to load.")
-            if not _ask_yes_no(f"Download {_format_bytes(total_bytes)} now?", default_yes=False):
+            if not _ask_yes_no(f"Download {_format_bytes(total_all_bytes)} now?", default_yes=False):
                 return False
 
         dest.parent.mkdir(parents=True, exist_ok=True)
-        check_paths()
+        needed_bytes = sum(s_bytes for _sf, s_dest, _su, s_bytes, _dg in shard_meta_list if not _valid_local_gguf(s_dest))
         free = shutil.disk_usage(dest.parent).free
-        if confirmed and free < total_bytes + 512 * 1024**2:
-            raise OSError(f"Insufficient disk space: need {_format_bytes(total_bytes + 512 * 1024**2)}, "
+        if confirmed and free < needed_bytes + 512 * 1024**2:
+            raise OSError(f"Insufficient disk space: need {_format_bytes(needed_bytes + 512 * 1024**2)}, "
                           f"available {_format_bytes(free)}")
-        if not confirmed and free < total_bytes + 1024**3:
+        if not confirmed and free < needed_bytes + 1024**3:
             if not _ask_yes_no("Low disk space. Continue anyway?", default_yes=False):
                 return False
         if cancelled():
             return False
-        identity = {"url": url, "size": total_bytes, "sha256": digest}
-        resp, offset = _resume_stream(url, token, identity, part, meta)
-        if resp is not None:
-            with resp:
-                if resp.status != (206 if offset else 200):
-                    raise ValueError(f"Unexpected HTTP status {resp.status}")
-                _check_binary(resp, total_bytes - offset)
-                check_paths()
-                if cancelled():
-                    return False
-                if offset:
-                    report(f"Resuming from {_format_bytes(offset)}...")
-                else:
-                    meta.unlink(missing_ok=True)
-                    part.unlink(missing_ok=True)
-                    with open(meta, "x", encoding="utf-8", opener=_nofollow) as out:
-                        json.dump({**identity, "etag": resp.headers.get("ETag")}, out)
-                downloaded = offset
-                start_time = time.monotonic()
-                session_bytes = 0
-                last_print = 0.0
 
-                with open(part, "ab" if offset else "xb", opener=_nofollow) as out:
-                    if os.fstat(out.fileno()).st_size != offset or os.fstat(out.fileno()).st_nlink != 1:
-                        raise OSError("Partial file changed")
-                    progress("downloading", offset, total_bytes)
-                    while True:
-                        if cancelled():
-                            return False
-                        chunk = resp.read(DOWNLOAD_CHUNK_BYTES)
-                        if not chunk:
-                            break
-                        if downloaded + len(chunk) > total_bytes or (not downloaded and chunk[:4] != b"GGUF"):
-                            out.close()
-                            part.unlink()
-                            meta.unlink()
-                            raise ValueError("Invalid GGUF header or oversized response")
-                        out.write(chunk)
-                        n = len(chunk)
-                        downloaded += n
-                        session_bytes += n
-                        now = time.monotonic()
-                        if now - last_print >= 0.2:
-                            elapsed = max(now - start_time, 0.001)
-                            speed_bps = session_bytes / elapsed
-                            speed_mbps = speed_bps / (1024 * 1024)
-                            progress("downloading", downloaded, total_bytes, speed_mbps)
-                            last_print = now
-                            if confirmed:
-                                continue
-                            if total_bytes > 0:
-                                pct = min(downloaded * 100.0 / total_bytes, 100.0)
-                                bar_w = max(6, min(24, _width() - 60))
-                                filled = int(bar_w * pct / 100.0)
-                                full, empty = ("━", "─") if _unicode() else ("#", "-")
-                                bar = rgb(full * filled, *GLACIER) + empty * (bar_w - filled)
-                                eta = _format_eta((total_bytes - downloaded) / speed_bps) if speed_bps > 0 else "--:--"
-                                line = (
-                                    f"\r  [{bar}] {pct:5.1f}%  "
-                                    f"{_format_bytes(downloaded)} / {_format_bytes(total_bytes)}  "
-                                    f"{speed_mbps:5.1f} MB/s  ETA {eta}   "
-                                )
-                            else:
-                                line = f"\r  {_format_bytes(downloaded)}  {speed_mbps:5.1f} MB/s   "
-                            sys.stdout.write(line if sys.stdout.isatty() else line.strip() + "\n")
-                            sys.stdout.flush()
-
-        if cancelled():
-            return False
-        if not confirmed:
-            print("")
-        check_paths()
-        final_size = part.stat().st_size
-        if final_size != total_bytes:
-            raise OSError(f"Incomplete download ({final_size} of {total_bytes} bytes)")
-        progress("verifying", final_size, total_bytes)
-        if cancelled():
-            return False
-        with open(part, "rb", opener=_nofollow) as src:
-            valid = src.read(4) == b"GGUF"
-            if valid and digest:
-                report("Verifying SHA256...")
-                src.seek(0)
-                sha = hashlib.sha256()
-                for chunk in iter(lambda: src.read(DOWNLOAD_CHUNK_BYTES), b""):
+        completed_bytes = 0
+        for idx_s, (s_file, s_dest, s_url, s_bytes, digest) in enumerate(shard_meta_list, start=1):
+            part = s_dest.with_suffix(s_dest.suffix + ".part")
+            meta = part.with_suffix(".part.meta.json")
+            current_part, current_url, current_file = part, s_url, s_file
+            check_shard_paths(s_dest, part, meta)
+            if _valid_local_gguf(s_dest) and s_dest.stat().st_size == s_bytes:
+                completed_bytes += s_bytes
+                continue
+            if len(shard_meta_list) > 1:
+                report(f"Downloading shard {idx_s}/{len(shard_meta_list)}: {s_dest.name} ({_format_bytes(s_bytes)})")
+            identity = {"url": s_url, "size": s_bytes, "sha256": digest}
+            resp, offset = _resume_stream(s_url, token, identity, part, meta)
+            if resp is not None:
+                with resp:
+                    if resp.status != (206 if offset else 200):
+                        raise ValueError(f"Unexpected HTTP status {resp.status}")
+                    _check_binary(resp, s_bytes - offset)
+                    check_shard_paths(s_dest, part, meta)
                     if cancelled():
                         return False
-                    sha.update(chunk)
-                valid = sha.hexdigest() == digest
-        if valid and hhw.read_gguf_metadata(part) is None:
-            valid = False
-        check_paths()
-        if cancelled():
-            return False
-        if not valid:
-            part.unlink()
+                    if offset:
+                        report(f"Resuming from {_format_bytes(offset)}...")
+                    else:
+                        meta.unlink(missing_ok=True)
+                        part.unlink(missing_ok=True)
+                        with open(meta, "x", encoding="utf-8", opener=_nofollow) as out:
+                            json.dump({**identity, "etag": resp.headers.get("ETag")}, out)
+                    downloaded = offset
+                    start_time = time.monotonic()
+                    session_bytes = 0
+                    last_print = 0.0
+
+                    with open(part, "ab" if offset else "xb", opener=_nofollow) as out:
+                        if os.fstat(out.fileno()).st_size != offset or os.fstat(out.fileno()).st_nlink != 1:
+                            raise OSError("Partial file changed")
+                        progress("downloading", completed_bytes + offset, total_all_bytes)
+                        while True:
+                            if cancelled():
+                                return False
+                            chunk = resp.read(DOWNLOAD_CHUNK_BYTES)
+                            if not chunk:
+                                break
+                            if downloaded + len(chunk) > s_bytes or (not downloaded and chunk[:4] != b"GGUF"):
+                                out.close()
+                                part.unlink()
+                                meta.unlink()
+                                raise ValueError("Invalid GGUF header or oversized response")
+                            out.write(chunk)
+                            n = len(chunk)
+                            downloaded += n
+                            session_bytes += n
+                            now = time.monotonic()
+                            if now - last_print >= 0.2:
+                                elapsed = max(now - start_time, 0.001)
+                                speed_bps = session_bytes / elapsed
+                                speed_mbps = speed_bps / (1024 * 1024)
+                                overall_done = completed_bytes + downloaded
+                                progress("downloading", overall_done, total_all_bytes, speed_mbps)
+                                last_print = now
+                                if confirmed:
+                                    continue
+                                if total_all_bytes > 0:
+                                    pct = min(overall_done * 100.0 / total_all_bytes, 100.0)
+                                    bar_w = max(6, min(24, _width() - 60))
+                                    filled = int(bar_w * pct / 100.0)
+                                    full, empty = ("━", "─") if _unicode() else ("#", "-")
+                                    bar = rgb(full * filled, *GLACIER) + empty * (bar_w - filled)
+                                    eta = _format_eta((total_all_bytes - overall_done) / speed_bps) if speed_bps > 0 else "--:--"
+                                    line = (
+                                        f"\r  [{bar}] {pct:5.1f}%  "
+                                        f"{_format_bytes(overall_done)} / {_format_bytes(total_all_bytes)}  "
+                                        f"{speed_mbps:5.1f} MB/s  ETA {eta}   "
+                                    )
+                                else:
+                                    line = f"\r  {_format_bytes(overall_done)}  {speed_mbps:5.1f} MB/s   "
+                                sys.stdout.write(line if sys.stdout.isatty() else line.strip() + "\n")
+                                sys.stdout.flush()
+
+            if cancelled():
+                return False
+            if not confirmed:
+                print("")
+            check_shard_paths(s_dest, part, meta)
+            final_size = part.stat().st_size
+            if final_size != s_bytes:
+                raise OSError(f"Incomplete download ({final_size} of {s_bytes} bytes)")
+            progress("verifying", completed_bytes + final_size, total_all_bytes)
+            if cancelled():
+                return False
+            with open(part, "rb", opener=_nofollow) as src:
+                valid = src.read(4) == b"GGUF"
+                if valid and digest:
+                    report(f"Verifying SHA256 ({s_dest.name})..." if len(shard_meta_list) > 1 else "Verifying SHA256...")
+                    src.seek(0)
+                    sha = hashlib.sha256()
+                    for chunk in iter(lambda: src.read(DOWNLOAD_CHUNK_BYTES), b""):
+                        if cancelled():
+                            return False
+                        sha.update(chunk)
+                    valid = sha.hexdigest() == digest
+            if valid and idx_s == 1 and hhw.read_gguf_metadata(part) is None:
+                valid = False
+            check_shard_paths(s_dest, part, meta)
+            if cancelled():
+                return False
+            if not valid:
+                part.unlink()
+                meta.unlink()
+                raise ValueError("GGUF metadata or SHA256 mismatch. Removed corrupt download.")
             meta.unlink()
-            raise ValueError("GGUF metadata or SHA256 mismatch. Removed corrupt download.")
-        meta.unlink()
-        os.replace(part, dest)
-        progress("done", final_size, total_bytes)
+            os.replace(part, s_dest)
+            completed_bytes += final_size
+
+        progress("done", total_all_bytes, total_all_bytes)
         if status_cb is not None:
             status_cb(f"Installed {model['label']} at {dest}")
         if not confirmed:
-            print(f"  {status_badge(True)} {model['label']} ({_format_bytes(final_size)}) -> {dest}")
+            print(f"  {status_badge(True)} {model['label']} ({_format_bytes(total_all_bytes)}) -> {short_path(dest)}")
             print(
                 f"Tip: Run 'harness bench --local-model {model['id']}' "
                 "(or Tests & Benchmarks) to optimize speed for your computer."
@@ -3304,17 +3623,17 @@ def download_model(model: dict, models_dir: Path, *, confirmed: bool = False,
         return True
 
     except KeyboardInterrupt:
-        report(f"\nDownload paused. Partial file kept at:\n  {part}\nRe-run to resume.")
+        report(f"\nDownload paused. Partial file kept at:\n  {current_part}\nRe-run to resume.")
         return False
     except urllib.error.HTTPError as exc:
         report(
             f"\nERROR: Hugging Face download failed (HTTP {exc.code}: {exc.reason}).\n"
-            f"URL: {url}\nPartial file (if any) kept at {part} for resume.",
+            f"URL: {current_url}\nPartial file (if any) kept at {current_part} for resume.",
             file=sys.stderr,
         )
         return False
     except (OSError, ValueError, RecursionError, http.client.HTTPException) as exc:
-        report(f"ERROR: Cannot install {repo} / {filename}: {exc}", file=sys.stderr)
+        report(f"ERROR: Cannot install {repo} / {current_file}: {exc}", file=sys.stderr)
         return False
 
 
@@ -3421,6 +3740,7 @@ def run_model_installer_menu(
         "4": "4-Mid",
         "5": "5-Large",
         "6": "6-XL",
+        "7": "7-Frontier",
     }
     tier_to_num = {v: k for k, v in tab_to_tier.items()}
 
@@ -3479,17 +3799,18 @@ def run_model_installer_menu(
             _tab_label("3", "[t3] Med 7-8.2B"),
             _tab_label("4", "[t4] Mid 9-16B"),
             _tab_label("5", "[t5] Large 20-35B"),
-            _tab_label("6", "[t6] XL 36B+"),
+            _tab_label("6", "[t6] XL 36-119B"),
+            _tab_label("7", "[t7] Frontier 120B+"),
         ]
-        if avail >= 128:
+        if avail >= 148:
             print(f"\n  {t_rec}  {t_all}  |  " + "  ".join(t_tiers) + "\n")
-        elif avail >= 88:
+        elif avail >= 108:
             print(f"\n  {t_rec}   {t_all}")
             print("  " + "  ".join(t_tiers) + "\n")
         else:
             print(f"\n  {t_rec}   {t_all}")
-            print("  " + "   ".join(t_tiers[:3]))
-            print("  " + "   ".join(t_tiers[3:]) + "\n")
+            print("  " + "   ".join(t_tiers[:4]))
+            print("  " + "   ".join(t_tiers[4:]) + "\n")
 
         eval_map: dict[str, dict] = {}
         rows: list[dict] = []
@@ -3588,7 +3909,7 @@ def run_model_installer_menu(
                 speed_val = r["speed_full"] if use_full_speed else r["speed_short"]
                 catalog.row(r["idx"], r["label"], r["size"], r["status"], r["mode"], speed_val, r["role"])
 
-        print("\n  Type a number to download (e.g. 2 or 1,3), a filter (a/r/t1-t6 or search word),")
+        print("\n  Type a number to download (e.g. 2 or 1,3), a filter (a/r/t1-t7 or search word),")
         print("  or 's' to go back.")
         try:
             raw = read_prompt("Choice: ").strip().lower()
@@ -3601,7 +3922,7 @@ def run_model_installer_menu(
             search_query = ""
             active_tab = raw
             continue
-        if raw in ("t1", "t2", "t3", "t4", "t5", "t6"):
+        if raw in ("t1", "t2", "t3", "t4", "t5", "t6", "t7"):
             search_query = ""
             active_tab = raw[1]
             continue

@@ -2806,6 +2806,16 @@ def recommend_models(
             ),
             "Workstation",
         )
+        _add(
+            _pick_from_tier(
+                evaluated,
+                "7-Frontier",
+                1,
+                ("gpt-oss-120b", "qwen3.5-122b-a10b", "qwen3-235b-a22b", "minimax-m2.5", "qwen3-coder-480b", "deepseek-r1-0528-671b"),
+                seen,
+            ),
+            "Frontier",
+        )
 
     # Top up if any tier had fewer matches than desired.
     if len(picks) < limit:
