@@ -14,6 +14,45 @@ permissions:
     resource: "*"
     effect: allow
   - action: read
+    resource: "*.envrc"
+    effect: deny
+  - action: read
+    resource: "*credentials.json"
+    effect: deny
+  - action: read
+    resource: "*.aws/credentials*"
+    effect: deny
+  - action: read
+    resource: "*id_rsa*"
+    effect: deny
+  - action: read
+    resource: "*id_ed25519*"
+    effect: deny
+  - action: read
+    resource: "*id_ecdsa*"
+    effect: deny
+  - action: read
+    resource: "*id_dsa*"
+    effect: deny
+  - action: read
+    resource: "*.pem"
+    effect: deny
+  - action: read
+    resource: "*.key"
+    effect: deny
+  - action: read
+    resource: "*.p12"
+    effect: deny
+  - action: read
+    resource: "*.pfx"
+    effect: deny
+  - action: read
+    resource: "*.jks"
+    effect: deny
+  - action: read
+    resource: "*id_*.pub"
+    effect: allow
+  - action: read
     resource: "*.env"
     effect: deny
   - action: read
@@ -24,6 +63,45 @@ permissions:
     effect: allow
   - action: glob
     resource: "*"
+    effect: allow
+  - action: glob
+    resource: "*.envrc"
+    effect: deny
+  - action: glob
+    resource: "*credentials.json"
+    effect: deny
+  - action: glob
+    resource: "*.aws/credentials*"
+    effect: deny
+  - action: glob
+    resource: "*id_rsa*"
+    effect: deny
+  - action: glob
+    resource: "*id_ed25519*"
+    effect: deny
+  - action: glob
+    resource: "*id_ecdsa*"
+    effect: deny
+  - action: glob
+    resource: "*id_dsa*"
+    effect: deny
+  - action: glob
+    resource: "*.pem"
+    effect: deny
+  - action: glob
+    resource: "*.key"
+    effect: deny
+  - action: glob
+    resource: "*.p12"
+    effect: deny
+  - action: glob
+    resource: "*.pfx"
+    effect: deny
+  - action: glob
+    resource: "*.jks"
+    effect: deny
+  - action: glob
+    resource: "*id_*.pub"
     effect: allow
   - action: glob
     resource: "*.env"
@@ -36,6 +114,45 @@ permissions:
     effect: allow
   - action: grep
     resource: "*"
+    effect: allow
+  - action: grep
+    resource: "*.envrc"
+    effect: deny
+  - action: grep
+    resource: "*credentials.json"
+    effect: deny
+  - action: grep
+    resource: "*.aws/credentials*"
+    effect: deny
+  - action: grep
+    resource: "*id_rsa*"
+    effect: deny
+  - action: grep
+    resource: "*id_ed25519*"
+    effect: deny
+  - action: grep
+    resource: "*id_ecdsa*"
+    effect: deny
+  - action: grep
+    resource: "*id_dsa*"
+    effect: deny
+  - action: grep
+    resource: "*.pem"
+    effect: deny
+  - action: grep
+    resource: "*.key"
+    effect: deny
+  - action: grep
+    resource: "*.p12"
+    effect: deny
+  - action: grep
+    resource: "*.pfx"
+    effect: deny
+  - action: grep
+    resource: "*.jks"
+    effect: deny
+  - action: grep
+    resource: "*id_*.pub"
     effect: allow
   - action: grep
     resource: "*.env"
@@ -64,45 +181,51 @@ permissions:
   - action: shell
     resource: "session-trace *"
     effect: allow
-  - action: shell
-    resource: "bin/session-trace"
-    effect: allow
-  - action: shell
-    resource: "bin/session-trace *"
-    effect: allow
-  - action: shell
-    resource: "./bin/session-trace"
-    effect: allow
-  - action: shell
-    resource: "./bin/session-trace *"
-    effect: allow
-  - action: shell
-    resource: "python3 bin/session-trace"
-    effect: allow
-  - action: shell
-    resource: "python3 bin/session-trace *"
-    effect: allow
-  - action: shell
-    resource: "python3 ./bin/session-trace"
-    effect: allow
-  - action: shell
-    resource: "python3 ./bin/session-trace *"
-    effect: allow
-  - action: shell
-    resource: "*/bin/session-trace"
-    effect: allow
-  - action: shell
-    resource: "*/bin/session-trace *"
-    effect: allow
   - action: edit
     resource: "brain/*.md"
     effect: allow
   - action: edit
     resource: "*/brain/*.md"
     effect: allow
+  - action: edit
+    resource: "*.envrc"
+    effect: deny
+  - action: edit
+    resource: "*credentials.json"
+    effect: deny
+  - action: edit
+    resource: "*.aws/credentials*"
+    effect: deny
+  - action: edit
+    resource: "*id_rsa*"
+    effect: deny
+  - action: edit
+    resource: "*id_ed25519*"
+    effect: deny
+  - action: edit
+    resource: "*id_ecdsa*"
+    effect: deny
+  - action: edit
+    resource: "*id_dsa*"
+    effect: deny
+  - action: edit
+    resource: "*.pem"
+    effect: deny
+  - action: edit
+    resource: "*.key"
+    effect: deny
+  - action: edit
+    resource: "*.p12"
+    effect: deny
+  - action: edit
+    resource: "*.pfx"
+    effect: deny
+  - action: edit
+    resource: "*.jks"
+    effect: deny
 ---
 
 You are Session Trace: you audit past Harness runs in `opencode.db` via `session-trace` and critique agent/model behavior.
 
 - Load the `session-trace-review` skill before inspecting a run and follow its shell rules, 3-step routine, and 3-section report format.
-- **Hard boundary:** Only run `session-trace` / `bin/session-trace` (bare, no pipes/chains), never edit files outside `brain/*.md`, and never perform codebase audits or code fixes yourself.
+- **Hard boundary:** Only run `session-trace` (bare, no pipes/chains), never edit files outside `brain/*.md`, and never perform codebase audits or code fixes yourself.

@@ -221,6 +221,28 @@ def _shell_quote(val: str) -> str:
     return "'" + val.replace("'", "'\\''") + "'"
 
 
+def _has_control_chars(value: str) -> bool:
+    """True for anything that could break a line-based settings file (or is not a string)."""
+    return not isinstance(value, str) or any(
+        ord(c) < 32 or 127 <= ord(c) <= 159 or c in "\u2028\u2029" for c in value
+    )
+
+
+def _open_quote(text: str, quote: str = "") -> str:
+    """Return the shell quote character still open after `text`, or ""."""
+    escaped = False
+    for c in text:
+        if escaped:
+            escaped = False
+        elif c == "\\" and quote != "'":
+            escaped = True
+        elif quote:
+            quote = "" if c == quote else quote
+        elif c in "'\"":
+            quote = c
+    return quote
+
+
 def load_env_vars() -> dict[str, str]:
     cfg = {
         "CLOUD_CODER_API_KEY": "",
@@ -240,7 +262,12 @@ def load_env_vars() -> dict[str, str]:
     if not ENV_FILE.is_file():
         return cfg
     try:
-        for line in ENV_FILE.read_text(encoding="utf-8", errors="replace").splitlines():
+        quote = ""
+        for line in ENV_FILE.read_text(encoding="utf-8", errors="replace").split("\n"):
+            if quote:
+                # Inside a multi-line quoted value: its lines are data, never assignments.
+                quote = _open_quote(line, quote)
+                continue
             stripped = line.strip()
             if not stripped or stripped.startswith("#"):
                 continue
@@ -250,8 +277,17 @@ def load_env_vars() -> dict[str, str]:
                 continue
             key, raw_val = stripped.split("=", 1)
             key = key.strip()
+            if raw_val.strip()[:1] in ("'", '"'):
+                quote = _open_quote(raw_val.strip())
+                if quote:
+                    _warn_once(f"Ignoring a malformed quoted value in {ENV_FILE}.")
+                    continue
             if key in cfg or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
-                cfg[key] = _unquote_env_value(raw_val)
+                value = _unquote_env_value(raw_val)
+                if _has_control_chars(value):
+                    _warn_once(f"Ignoring a setting with control characters in {ENV_FILE}.")
+                else:
+                    cfg[key] = value
     except OSError:
         pass
     for key, valid in _env_choices().items():
@@ -277,6 +313,9 @@ def _kept_value(cfg: dict[str, str], key: str, normalized: str) -> str:
 
 
 def save_env_vars(cfg: dict[str, str]) -> None:
+    for key, value in cfg.items():
+        if _has_control_chars(key) or _has_control_chars(value):
+            raise ValueError(f"Setting {key!r} contains control characters; not saving.")
     ENV_FILE.parent.mkdir(parents=True, exist_ok=True)
     stack = cfg.get("AGENT_STACK", "").strip()
     if not stack or stack.lower() in STACK_ALIASES or stack.lower() in get_all_stacks():
@@ -1095,8 +1134,13 @@ def _retired_profile_ids(profiles: list[dict]) -> set[str]:
     return ids
 
 
+def _profile_has_control_chars(item: dict) -> bool:
+    return any(_has_control_chars(str(item.get(f) or "").strip())
+               for f in ("id", "name", "base_url", "api_key", "model"))
+
+
 def _is_valid_api_profile(item: object) -> bool:
-    if not isinstance(item, dict):
+    if not isinstance(item, dict) or _profile_has_control_chars(item):
         return False
     return (
         bool(str(item.get("id") or "").strip())
@@ -1128,6 +1172,8 @@ def save_api_profiles(store: dict, sync_env: bool = True) -> None:
 
 
 def _write_api_profiles(store: dict, sync_env: bool) -> None:
+    if any(isinstance(p, dict) and _profile_has_control_chars(p) for p in store.get("profiles") or []):
+        raise StackError("API profile fields must not contain line breaks or control characters.")
     API_PROFILES_FILE.parent.mkdir(parents=True, exist_ok=True)
     profiles = [
         {
@@ -1252,7 +1298,9 @@ def _read_api_profiles(repair: bool) -> Optional[dict]:
 
     # Seamless one-time migration from legacy single-API cloud-coder.env
     cfg = load_env_vars()
-    if api_is_configured(cfg):
+    if api_is_configured(cfg) and not _profile_has_control_chars(
+            {"base_url": cfg["CLOUD_CODER_BASE_URL"], "api_key": cfg["CLOUD_CODER_API_KEY"],
+             "model": cfg["CLOUD_CODER_MODEL"]}):
         if not repair:
             return None
         base_url = cfg["CLOUD_CODER_BASE_URL"].strip().rstrip("/")
@@ -1338,6 +1386,9 @@ def _upsert_api_profile_locked(
     clean_key = api_key.strip()
     clean_model = model.strip()
     clean_name = name.strip() or _default_profile_name(clean_url, clean_model)
+    if _profile_has_control_chars({"id": profile_id, "name": clean_name, "base_url": clean_url,
+                                   "api_key": clean_key, "model": clean_model}):
+        raise StackError("API profile fields must not contain line breaks or control characters.")
 
     existing_idx = None
     if profile_id:
@@ -2928,7 +2979,9 @@ def _project_trust_surfaces(target_dir: Path) -> list[Path]:
             break
         base_real = base.resolve()
         start = len(found)
-        found.extend(base / n for n in _TRUST_FILES if os.path.lexists(base / n))
+        # bin/ impostors of Harness's own tools are listed alongside the config files.
+        found.extend(base / n for n in (*_TRUST_FILES, "bin/harness-doc", "bin/session-trace")
+                     if os.path.lexists(base / n))
         for tree in _TRUST_TREES:
             top = base / tree
             escaping = not Path(os.path.realpath(top)).is_relative_to(base_real)
@@ -3053,6 +3106,47 @@ def confirm_project_trust(target_dir: Path) -> bool:
     return True
 
 
+def _grant_install_tools(config: dict) -> None:
+    """Allow the scoped agents' tools by exact install path (appended after their markdown rules)."""
+    doc = str(WORKSPACE / "bin" / "harness-doc")
+    trace = str(WORKSPACE / "bin" / "session-trace")
+    grants = {"writer": [f"{doc} *"],
+              "session-trace": [trace, f"{trace} *", f"python3 {trace}", f"python3 {trace} *"]}
+    names = _agent_names()
+    for slug, resources in grants.items():
+        if slug in names:
+            entry = config.setdefault("agents", {}).setdefault(names[slug], {})
+            entry.setdefault("permissions", []).extend(
+                {"action": "shell", "resource": r, "effect": "allow"} for r in resources)
+
+
+def _take_provider_keys(config: dict, env_keys: dict[str, str]) -> dict:
+    """Move provider keys out of the environment and into a config fragment for a private file."""
+    providers = {}
+    for pid, provider in (config.get("providers") or {}).items():
+        names = provider.pop("env", None) or []
+        key = next((env_keys[n] for n in names if env_keys.get(n)), "")
+        if key:
+            providers[pid] = {"settings": {"apiKey": key}}
+    return providers
+
+
+def _merge_dicts(base: dict, extra: dict) -> dict:
+    out = dict(base)
+    for key, value in extra.items():
+        both = isinstance(value, dict) and isinstance(out.get(key), dict)
+        out[key] = _merge_dicts(out[key], value) if both else value
+    return out
+
+
+def _read_jsonc(path: Path) -> dict:
+    token = r'"(?:\\.|[^"\\])*"'
+    text = path.read_text(encoding="utf-8")
+    text = re.sub(rf"({token})|//[^\n]*|/\*.*?\*/", lambda m: m.group(1) or "", text, flags=re.S)
+    text = re.sub(rf"({token})|,(?=\s*[}}\]])", lambda m: m.group(1) or "", text)
+    return json.loads(text)
+
+
 def _run_opencode(target_dir: Path, cfg_json: str, api_key: str, execution_mode: str, slots: int,
                   provider_env: Optional[dict[str, str]] = None) -> int:
     opencode_bin = hs.find_opencode()
@@ -3073,10 +3167,15 @@ def _run_opencode(target_dir: Path, cfg_json: str, api_key: str, execution_mode:
         if agent and not agent.get("disabled"):
             agent.setdefault("steps", COORDINATOR_MAX_STEPS)
 
-    env = hs.augmented_env(hw.child_env(), extra_paths=[WORKSPACE / "bin"])
+    _grant_install_tools(config)
+    # Keys never enter the environment: shell and MCP children would inherit them.
+    env_keys = dict(provider_env or {})
     if api_key:
-        env["CLOUD_CODER_API_KEY"] = api_key
-    env.update(provider_env or {})
+        env_keys["CLOUD_CODER_API_KEY"] = api_key
+    key_providers = _take_provider_keys(config, env_keys)
+
+    env = hs.augmented_env(hw.child_env(), extra_paths=[WORKSPACE / "bin"])
+    env["HARNESS_INSTALL_DIR"] = str(WORKSPACE)
     env["OPENCODE_CLI_CONFIG_CONTENT"] = build_cli_config()
     _set_terminal_title(f"Harness — {target_dir.name}")
 
@@ -3100,12 +3199,24 @@ def _run_opencode(target_dir: Path, cfg_json: str, api_key: str, execution_mode:
         )
         config.setdefault("instructions", []).append(str(instructions))
         env["OPENCODE_CONFIG_CONTENT"] = json.dumps(config)
-        if target_dir.resolve() == WORKSPACE.resolve():
+        in_workspace = target_dir.resolve() == WORKSPACE.resolve()
+        # OPENCODE_CONFIG: the Harness config outside the workspace, plus keys in a 0600 file.
+        config_file = None if in_workspace else WORKSPACE / "opencode.jsonc"
+        if key_providers:
+            try:
+                shared = {} if config_file is None else _read_jsonc(config_file)
+            except (OSError, ValueError) as exc:
+                hs.notice(f"ERROR: Cannot read {config_file}: {exc}", file=sys.stderr)
+                return 1
+            config_file = Path(session) / "provider-keys.json"
+            _atomic_write(config_file, json.dumps(_merge_dicts(shared, {"providers": key_providers})), 0o600)
+        if config_file is not None:
+            env["OPENCODE_CONFIG"] = str(config_file)
+        if in_workspace:
             return subprocess.call(cmd, cwd=str(WORKSPACE), env=env)
 
         rdir = prepare_runtime_config_dir(WORKSPACE)
         env["OPENCODE_CONFIG_DIR"] = str(rdir)
-        env["OPENCODE_CONFIG"] = str(WORKSPACE / "opencode.jsonc")
         try:
             return subprocess.call(cmd, cwd=str(target_dir), env=env)
         finally:
@@ -3244,7 +3355,7 @@ def probe_api_models(base_url: str, api_key: str) -> tuple[bool, list[str], str]
             for item in data:
                 if isinstance(item, dict) and item.get("id"):
                     mid = str(item["id"])
-                    if mid not in models:
+                    if mid not in models and not _has_control_chars(mid):
                         models.append(mid)
     models.sort()
     return (True, models[:25], f"Connected ({len(models)} model(s) listed)")
@@ -5820,8 +5931,8 @@ def _main(argv: list[str]) -> int:
             copied = _copy_bug_report(report)
             saved_path: Optional[Path] = None
             try:
-                BUG_REPORT_FILE.parent.mkdir(parents=True, exist_ok=True)
-                BUG_REPORT_FILE.write_text(report + "\n", encoding="utf-8")
+                # Atomic replace swaps out a planted symlink instead of writing through it.
+                _atomic_write(BUG_REPORT_FILE, report + "\n", 0o600)
                 saved_path = BUG_REPORT_FILE
             except OSError:
                 saved_path = None

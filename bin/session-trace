@@ -37,7 +37,23 @@ MAX_TREE_DEPTH = 64
 _BEGIN_PRIV_KEY_RE = re.compile(r"-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----")
 _END_PRIV_KEY_RE = re.compile(r"-----END [A-Z0-9 ]{0,40}PRIVATE KEY-----")
 
+# Names may carry a prefix (FOO_API_KEY, DB_PASSWORD). Short words need a "_"/"-" before the
+# suffix, and token counters (max_token, input_token, ...) are not secrets.
+_SECRET_NAMES = (
+    r"[A-Za-z0-9_-]{0,64}?(?:api[_-]?key|secret[_-]?access[_-]?key|secret[_-]?key|private[_-]?key|access[_-]?key|"
+    r"access[_-]?token|refresh[_-]?token|auth[_-]?token|session[_-]?token|client[_-]?secret|credential|secret|"
+    r"password|passwd)"
+    r"|(?:[A-Za-z0-9_-]{0,64}?[_-])?(?<!max_)(?<!input_)(?<!output_)(?<!prompt_)(?<!completion_)"
+    r"(?<!reasoning_)(?<!total_)(?<!num_)(?:token|cred|pwd|pass)"
+    r"|key"
+)
+
 REDACT_PATTERNS = [
+    # URL userinfo (user:pass@ or token@)
+    (
+        re.compile(r"(?<![A-Za-z0-9+.-])([A-Za-z][A-Za-z0-9+.-]{0,31}://)(?!\[REDACTED\]@)[^\s/?#'\"`<>]+@"),
+        r"\1[REDACTED]@",
+    ),
     # Authorization header values (Bearer/Basic/Token or bare value)
     (
         re.compile(
@@ -50,8 +66,7 @@ REDACT_PATTERNS = [
     # Quoted key-value credentials (supports short values and JSON "key": "val")
     (
         re.compile(
-            r"(?i)\b(CLOUD_CODER_API_KEY|x-api-key|api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|"
-            r"auth[_-]?token|session[_-]?token|client[_-]?secret|credential|cred|token|secret|password|passwd|pwd|pass|key)"
+            r"(?i)(?<![A-Za-z0-9_-])(" + _SECRET_NAMES + r")"
             r"(['\"]?\s*[=:]\s*)(['\"])([^'\"\r\n]+)\3"
         ),
         r"\1\2\3[REDACTED]\3",
@@ -59,9 +74,8 @@ REDACT_PATTERNS = [
     # Unquoted key-value credentials (supports short values)
     (
         re.compile(
-            r"(?i)\b(CLOUD_CODER_API_KEY|x-api-key|api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|"
-            r"auth[_-]?token|session[_-]?token|client[_-]?secret|credential|cred|token|secret|password|passwd|pwd|pass|key)"
-            r"(['\"]?\s*[=:]\s*)(?!['\"])([^\s'\"`,;\]\}\r\n]+)"
+            r"(?i)(?<![A-Za-z0-9_-])(" + _SECRET_NAMES + r")"
+            r"(['\"]?\s*[=:]\s*)(?!['\"]|\[REDACTED)([^\s'\"`,;\]\}\r\n]+)"
         ),
         r"\1\2[REDACTED]",
     ),
@@ -85,8 +99,16 @@ REDACT_PATTERNS = [
     (re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"), "[REDACTED]"),
     # Known token prefixes (including shorter tokens in titles)
     (re.compile(r"\b(?:sk-|pk-|rk-|gh[pousr]_|github_pat_|hf_|xox[baprs]-|AIza|glpat-|npm_)[A-Za-z0-9_-]{6,}\b"), "[REDACTED]"),
+    # Absolute home paths (Linux, macOS, Windows)
+    (
+        re.compile(
+            r"(?:(?<![A-Za-z0-9_.~-])/(?:home|Users)/|(?<![A-Za-z])[A-Za-z]:[\\/]+Users[\\/]+)"
+            r"[^\s/\\'\"`,;:<>|\]\[\)\}]+(?:[\\/][^\s'\"`,;<>|\]\)\}]*)?"
+        ),
+        "~/[REDACTED]",
+    ),
     # Tilde home paths
-    (re.compile(r"(?<![A-Za-z0-9_./~-])~/[^\s'\"`,;<>\]\)\}\r\n]+"), "~/[REDACTED]"),
+    (re.compile(r"(?<![A-Za-z0-9_./~-])~/(?!\[REDACTED\])[^\s'\"`,;<>\]\)\}\r\n]+"), "~/[REDACTED]"),
 ]
 
 
@@ -142,9 +164,19 @@ def redact(text):
         return ""
     out = _safe_str(text)
     out = _redact_private_keys(out)
+    home = os.path.expanduser("~").rstrip("/\\")
+    if len(home) > 1 and home != "~":
+        out = re.sub(
+            re.escape(home) + r"(?![A-Za-z0-9_.-])(?:[\\/][^\s'\"`,;<>|\]\)\}]*)?", "~/[REDACTED]", out
+        )
     for pat, repl in REDACT_PATTERNS:
         out = pat.sub(repl, out)
     return out
+
+
+def emit(text=""):
+    """Every line of list/search/stats/show output passes redaction here."""
+    print(redact(text) if text else "")
 
 
 def parse_json(raw):
@@ -334,12 +366,16 @@ def fmt_tokens(n):
 
 def project_name(directory):
     clean = _safe_str(directory)
-    return os.path.basename(clean.rstrip("/\\")) or clean or "?"
+    trimmed = clean.rstrip("/\\")
+    # A home directory's basename is the username.
+    if trimmed == os.path.expanduser("~") or re.fullmatch(r"(?:[A-Za-z]:)?[\\/](?:home|Users)[\\/][^\\/]+", trimmed):
+        return "~"
+    return redact(os.path.basename(trimmed) or clean) or "?"
 
 
 def print_session_table(conn, items):
-    print("| Session ID | Updated | Project | Agent | Model | Tokens | Children | Title |")
-    print("| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |")
+    emit("| Session ID | Updated | Project | Agent | Model | Tokens | Children | Title |")
+    emit("| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |")
     for row, parent_model, children in items:
         if children:
             parts = [f"{c['agent'] or '?'}:{format_model(c['model'])}" for c in children]
@@ -347,7 +383,7 @@ def print_session_table(conn, items):
         else:
             child_str = "0"
         title = redact(_safe_str(row["title"]) or "(untitled)").replace("|", "\\|").replace("\n", " ")
-        print(
+        emit(
             f"| `{_safe_str(row['id'])}` | {fmt_ts(row['time_updated'])} | {redact(project_name(row['directory']))} "
             f"| {display_agent(conn, row, children)} | `{parent_model}` | {fmt_tokens(total_tokens(row, children))} "
             f"| {child_str} | {title} |"
@@ -390,7 +426,7 @@ def cmd_list(conn, args):
             break
 
     if not matched:
-        print("No matching sessions found. Try 'session-trace list --all' or 'session-trace search <keywords>'.")
+        emit("No matching sessions found. Try 'session-trace list --all' or 'session-trace search <keywords>'.")
         return
 
     print_session_table(conn, matched)
@@ -407,7 +443,7 @@ def cmd_search(conn, args):
     if not tokens:
         tokens = seen
     if not tokens:
-        print("No search keywords provided.")
+        emit("No search keywords provided.")
         return
 
     clauses = ["parent_id IS NULL"]
@@ -477,7 +513,7 @@ def cmd_search(conn, args):
         scored.append(((phrase_hit, any_hits, meta_hits, _safe_int(row["time_updated"], 0)), (row, parent_model, children)))
 
     if not scored:
-        print("No matching sessions found.")
+        emit("No matching sessions found.")
         return
 
     scored.sort(key=lambda item: item[0], reverse=True)
@@ -694,20 +730,20 @@ def cmd_stats(conn, args):
     root = resolve_session(conn, args.session, target_dir)
     children = collect_descendants(conn, root["id"])
     title = redact(_safe_str(root["title"]) or "(untitled)")
-    print(f"# Session Stats `{_safe_str(root['id'])}`")
-    print(f"- **Title:** {title}")
-    print(f"- **Project:** {redact(project_name(root['directory']))} | **Model:** `{format_model(root['model'])}`")
-    print(
+    emit(f"# Session Stats `{_safe_str(root['id'])}`")
+    emit(f"- **Title:** {title}")
+    emit(f"- **Project:** {redact(project_name(root['directory']))} | **Model:** `{format_model(root['model'])}`")
+    emit(
         f"- **Duration:** {fmt_duration(root['time_created'], root['time_updated'])} | "
         f"**Total Tokens (in+out, incl. children):** {fmt_tokens(total_tokens(root, children))} | "
         f"**Children:** {len(children)}"
     )
-    print("")
-    print(
+    emit()
+    emit(
         "| Role | Session ID | Agent | Model | Duration | Tokens (in/out) | Tools | "
         "Thinking (turns/total/max) | Flags | Title |"
     )
-    print("| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |")
+    emit("| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |")
 
     all_errors = []
     entries = [("parent", root, children)] + [
@@ -734,7 +770,7 @@ def cmd_stats(conn, args):
             flags.append(f"{st['tool_err_count']}x tool-err")
         flag_str = ", ".join(flags) if flags else "ok"
         rtitle = redact(_safe_str(row["title"]) or "(untitled)").replace("|", "\\|").replace("\n", " ")
-        print(
+        emit(
             f"| {role} | `{_safe_str(row['id'])}` | {display_agent(conn, row, row_children)} "
             f"| `{format_model(row['model'])}` | {fmt_duration(row['time_created'], row['time_updated'])} "
             f"| {fmt_tokens(row['tokens_input'])}/{fmt_tokens(row['tokens_output'])} "
@@ -748,9 +784,9 @@ def cmd_stats(conn, args):
             all_errors.append(f"- `{row['id']}` ({role}) **tool-err:** {terr}")
 
     if all_errors:
-        print("\n## Errors & Cutoff Warnings")
+        emit("\n## Errors & Cutoff Warnings")
         for line in all_errors:
-            print(line)
+            emit(line)
 
 
 def render_session(conn, row, max_tool_chars, max_thinking_chars=1200, full_reads=False, is_child=False):
@@ -760,13 +796,13 @@ def render_session(conn, row, max_tool_chars, max_thinking_chars=1200, full_read
     sess_model = format_model(row["model"])
     title = redact(_safe_str(row["title"]) or "(untitled)")
     if is_child:
-        print(f"\n---\n\n## Subagent Session `{_safe_str(sid)}` (parent: `{_safe_str(row['parent_id'])}`)")
+        emit(f"\n---\n\n## Subagent Session `{_safe_str(sid)}` (parent: `{_safe_str(row['parent_id'])}`)")
     else:
-        print(f"# Session `{_safe_str(sid)}`")
-    print(f"- **Title:** {title}")
-    print(f"- **Agent:** `{sess_agent}` | **Model:** `{sess_model}`")
-    print(f"- **Created:** {fmt_ts(row['time_created'])} | **Updated:** {fmt_ts(row['time_updated'])}")
-    print(
+        emit(f"# Session `{_safe_str(sid)}`")
+    emit(f"- **Title:** {title}")
+    emit(f"- **Agent:** `{sess_agent}` | **Model:** `{sess_model}`")
+    emit(f"- **Created:** {fmt_ts(row['time_created'])} | **Updated:** {fmt_ts(row['time_updated'])}")
+    emit(
         f"- **Tokens (in/out/reasoning):** "
         f"{_safe_int(row['tokens_input'])} / {_safe_int(row['tokens_output'])} / {_safe_int(row['tokens_reasoning'])}"
     )
@@ -791,17 +827,17 @@ def render_session(conn, row, max_tool_chars, max_thinking_chars=1200, full_read
             mdata = {}
         if mtype == "user":
             text = redact(_safe_str(mdata.get("text")).strip())
-            print("\n### [USER]")
-            print(text if text else "(empty)")
+            emit("\n### [USER]")
+            emit(text if text else "(empty)")
             files = mdata.get("files")
             if files:
-                print(f"- Files: `{redact(json.dumps(files, ensure_ascii=False))}`")
+                emit(f"- Files: `{redact(json.dumps(files, ensure_ascii=False))}`")
         elif mtype == "synthetic":
-            print("\n### [SYSTEM · synthetic continuation after output limit]")
+            emit("\n### [SYSTEM · synthetic continuation after output limit]")
         elif mtype == "idle":
             err = mdata.get("error")
             if err:
-                print(f"\n> **[SESSION ERROR: {redact(format_error_obj(err))}]**")
+                emit(f"\n> **[SESSION ERROR: {redact(format_error_obj(err))}]**")
         elif mtype == "assistant":
             m_agent = _safe_str(mdata.get("agent")) or sess_agent
             m_model = format_model(mdata.get("model")) if mdata.get("model") else sess_model
@@ -818,7 +854,7 @@ def render_session(conn, row, max_tool_chars, max_thinking_chars=1200, full_read
             ).fetchall()
             if not parts:
                 continue
-            print(f"\n### [ASSISTANT · {m_agent} · {m_model}]")
+            emit(f"\n### [ASSISTANT · {m_agent} · {m_model}]")
             for part in parts:
                 ptype = part["type"]
                 pdata = parse_json(part["data"])
@@ -827,44 +863,44 @@ def render_session(conn, row, max_tool_chars, max_thinking_chars=1200, full_read
                 if ptype == "reasoning":
                     rtext = redact(_safe_str(pdata.get("text")).strip())
                     if rtext:
-                        print("\n**[THINKING]**")
-                        print(trim_thinking(rtext, max_thinking_chars))
+                        emit("\n**[THINKING]**")
+                        emit(trim_thinking(rtext, max_thinking_chars))
                 elif ptype == "tool":
                     tname = _safe_str(pdata.get("name")) or "tool"
                     raw_state = pdata.get("state")
                     state = raw_state if isinstance(raw_state, dict) else {}
                     status = _safe_str(state.get("status")) or "unknown"
-                    print(f"\n**[TOOL · {tname} · {status}]**")
+                    emit(f"\n**[TOOL · {tname} · {status}]**")
                     tinput = state.get("input")
                     if tinput is not None:
                         if tname in ("shell", "bash") and isinstance(tinput, dict) and tinput.get("command"):
-                            print("```sh")
-                            print(redact(_safe_str(tinput["command"])))
-                            print("```")
+                            emit("```sh")
+                            emit(redact(_safe_str(tinput["command"])))
+                            emit("```")
                         else:
-                            print(f"- Input: `{redact(json.dumps(tinput, ensure_ascii=False))}`")
+                            emit(f"- Input: `{redact(json.dumps(tinput, ensure_ascii=False))}`")
                     err = state.get("error")
                     if err:
-                        print(f"- Error: {redact(format_error_obj(err))}")
+                        emit(f"- Error: {redact(format_error_obj(err))}")
                     raw_out = extract_tool_content(state.get("content"))
                     if raw_out:
                         if tname == "read" and status == "completed" and not full_reads:
-                            print(f"- Output: [read ok: {len(raw_out)} chars — pass --full-reads to include]")
+                            emit(f"- Output: [read ok: {len(raw_out)} chars — pass --full-reads to include]")
                         else:
                             clean_out = redact(raw_out.strip())
                             if max_tool_chars > 0 and len(clean_out) > max_tool_chars:
                                 omitted = len(clean_out) - max_tool_chars
                                 clean_out = clean_out[:max_tool_chars] + f"\n[...truncated {omitted} chars]"
-                            print("```text")
-                            print(clean_out)
-                            print("```")
+                            emit("```text")
+                            emit(clean_out)
+                            emit("```")
                 elif ptype == "text":
                     ttext = redact(_safe_str(pdata.get("text")).strip())
                     if ttext:
-                        print("\n**[REPLY]**")
-                        print(ttext)
+                        emit("\n**[REPLY]**")
+                        emit(ttext)
             if mdata.get("finish") == "length":
-                print("\n> **[STOPPED: hit output token limit (`finish=length`)]**")
+                emit("\n> **[STOPPED: hit output token limit (`finish=length`)]**")
 
 
 def cmd_show(conn, args):
@@ -881,13 +917,13 @@ def cmd_show(conn, args):
     children = collect_descendants(conn, root["id"])
     if args.no_children:
         if children:
-            print("\n## Child Subagent Sessions (omitted — run `session-trace show <id>` to inspect)")
-            print("| Subagent ID | Agent | Model | Tokens | Title |")
-            print("| :--- | :--- | :--- | :--- | :--- |")
+            emit("\n## Child Subagent Sessions (omitted — run `session-trace show <id>` to inspect)")
+            emit("| Subagent ID | Agent | Model | Tokens | Title |")
+            emit("| :--- | :--- | :--- | :--- | :--- |")
             for child in children:
                 ctok = _safe_int(child["tokens_input"]) + _safe_int(child["tokens_output"])
                 ctitle = redact(_safe_str(child["title"]) or "(untitled)").replace("|", "\\|").replace("\n", " ")
-                print(
+                emit(
                     f"| `{_safe_str(child['id'])}` | {_safe_str(child['agent']) or '?'} | `{format_model(child['model'])}` "
                     f"| {fmt_tokens(ctok)} | {ctitle} |"
                 )
@@ -959,8 +995,9 @@ def main():
     )
 
     args = parser.parse_args()
-    conn = open_ro(args.db)
+    conn = None
     try:
+        conn = open_ro(args.db)
         if args.cmd == "list":
             cmd_list(conn, args)
         elif args.cmd == "search":
@@ -969,6 +1006,10 @@ def main():
             cmd_stats(conn, args)
         elif args.cmd == "show":
             cmd_show(conn, args)
+    except SystemExit as exc:
+        if isinstance(exc.code, str):
+            raise SystemExit(redact(exc.code)) from None
+        raise
     except BrokenPipeError:
         try:
             sys.stdout.close()
@@ -983,7 +1024,8 @@ def main():
     except sqlite3.Error as exc:
         raise SystemExit(f"ERROR: SQLite error: {exc}")
     finally:
-        conn.close()
+        if conn is not None:
+            conn.close()
 
 
 if __name__ == "__main__":
