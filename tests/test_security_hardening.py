@@ -983,6 +983,49 @@ class TestWriteTargets(PluginCase):  # #45
         # Full agents may name an outside file openly; OpenCode's own permissions decide that.
         self.assert_calls("write", [], [{"path": str(self.victim)}], "developer")
 
+    def test_harness_doc_write_targets(self) -> None:
+        outside = [
+            "harness-doc docx notes.md ../outside/out.docx",
+            f"harness-doc pdf notes.md {self.outside}/out.pdf",
+            "harness-doc preview notes.pdf ../outside/page",
+            f"harness-doc reference {self.outside}/ref.docx",
+            f"harness-doc -- reference {self.outside}/ref.docx",
+            "harness-doc docx notes.md outdir/out.docx",
+            "harness-doc docx notes.md leak.md",
+            "harness-doc docx notes.md dangling.md",
+            'harness-doc docx notes.md "$OUT"',
+            "harness-doc $ARGS",
+            "cd .. && harness-doc docx notes.md out.docx",
+            "env harness-doc docx notes.md ../outside/out.docx",
+        ]
+        secrets = [
+            "harness-doc docx notes.md .env",
+            "harness-doc docx notes.md envlink.md",
+            "harness-doc reference .env",
+        ]
+        fine = [
+            "harness-doc docx notes.md out.docx",
+            "harness-doc pdf notes.md sub/out.pdf",
+            "harness-doc preview notes.pdf sub/page",
+            "harness-doc reference sub/ref.docx",
+            "harness-doc --help",
+        ]
+        for agent in self.SCOPED:
+            self.shell(outside + secrets, fine, agent)
+        for agent in ("developer", "worker", "solo"):
+            self.shell(
+                secrets + [
+                    "harness-doc docx notes.md outdir/out.docx",
+                    "harness-doc docx notes.md leak.md",
+                    "harness-doc docx notes.md dangling.md",
+                ],
+                fine + [
+                    f"harness-doc docx notes.md {self.outside}/out.docx",
+                    f"harness-doc reference {self.outside}/ref.docx",
+                ],
+                agent,
+            )
+
 
 class TestSecretStores(PluginCase):  # #46
     STORES = {

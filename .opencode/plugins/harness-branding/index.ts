@@ -1199,6 +1199,26 @@ function checkWrite(word: Word, state: ShellState, run: ShellRun): void {
   }
 }
 
+function checkHarnessDoc(args: Word[], state: ShellState, run: ShellRun): void {
+  const pos: Word[] = []
+  let afterDoubleDash = false
+  for (const w of args) {
+    if (!afterDoubleDash && w.value === "--") {
+      afterDoubleDash = true
+      continue
+    }
+    if (!afterDoubleDash && w.value.startsWith("-")) continue
+    pos.push(w)
+  }
+  if (pos.length === 0) return
+  if (pos.length === 1) {
+    if (!FULL_AGENTS.has(run.agent) && (pos[0].dynamic || expanded(pos[0], state).unknown)) throw new Error(OUTSIDE)
+    return
+  }
+  checkWrite(pos[pos.length - 1], state, run)
+  if (expanded(pos[0], state).texts.includes("reference") && pos.length > 2) checkWrite(pos[1], state, run)
+}
+
 // "<rev>:<path>" and ":<stage>:<path>" name a file without it being a path on disk.
 function protectedRevision(arg: string): boolean {
   const m = arg.match(/^(?!-)[^:]*:(?:[0-3]:)?(.+)$/)
@@ -1509,6 +1529,7 @@ function checkInvocation(words: Word[], redirects: Word[], state: ShellState, ru
         if (word.value.startsWith("of=")) checkWrite({ ...word, value: word.value.slice(3) }, here, run)
       }
     }
+    if (name === "harness-doc") checkHarnessDoc(words.slice(i + 1), here, run)
     return name
   }
   return ""
