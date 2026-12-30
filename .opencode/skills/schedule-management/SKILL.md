@@ -35,6 +35,8 @@ description: Use when the owner asks to create, list, inspect, edit, enable, dis
 - `--stack <solo|dual|team|custom-id>`
 - `--mode {local,api,cloud}`
 - `--exec-mode {focused,parallel}`
+- `--run-when {background,session_only}` (`background` runs anytime via OS timer; `session_only` runs only while a Harness interactive session is open)
+- `--window {hidden,minimized,open}` (for `background` mode: headless logs only, open agent window minimized, or open visible agent window)
 - `--local-model <id>`, `--api-profile <name>`
 - `--timeout MINUTES` (default `20`), `--max-steps N` (default `30`)
 - `--disabled` (on `add`), `--enable` / `--disable` (on `edit`)

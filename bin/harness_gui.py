@@ -2417,6 +2417,7 @@ class HarnessMainWindow(QMainWindow):
         self._sched_editing_id = ""
         self._sched_id_edited = False
         self._sched_snapshot: Optional[dict] = None
+        self._sched_user_modified = False
         self._sched_guarding = False
         self._sched_running_id = ""
         self._sched_backend = "none"
@@ -4651,7 +4652,7 @@ class HarnessMainWindow(QMainWindow):
         self.sched_id.textEdited.connect(self._on_sched_id_edited)
         self.sched_enabled = QCheckBox("Enabled (sync to OS scheduler)")
         self.sched_enabled.setChecked(True)
-        self.sched_enabled.toggled.connect(self._update_sched_dirty_ui)
+        self.sched_enabled.clicked.connect(self._mark_sched_user_modified)
         id_form.addRow("Name:", self.sched_name)
         id_form.addRow("ID:", self.sched_id)
         id_form.addRow("", self.sched_enabled)
@@ -4669,6 +4670,7 @@ class HarnessMainWindow(QMainWindow):
         self.sched_kind.addItem("One-time", "once")
         self.sched_kind.addItem("Custom Cron", "cron")
         self.sched_kind.currentIndexChanged.connect(self._on_sched_kind_changed)
+        self.sched_kind.activated.connect(self._mark_sched_user_modified)
         timing_form.addRow("Frequency:", self.sched_kind)
 
         self.sched_time_lbl = QLabel("Time (24h):")
@@ -4676,6 +4678,7 @@ class HarnessMainWindow(QMainWindow):
         self.sched_time.setDisplayFormat("HH:mm")
         self.sched_time.setTime(QTime(9, 0))
         self.sched_time.timeChanged.connect(self._on_sched_timing_changed)
+        self.sched_time.timeChanged.connect(self._mark_sched_user_modified)
         timing_form.addRow(self.sched_time_lbl, self.sched_time)
 
         self.sched_days_lbl = QLabel("Days:")
@@ -4695,6 +4698,7 @@ class HarnessMainWindow(QMainWindow):
         ):
             cb = QCheckBox(day_label)
             cb.toggled.connect(self._on_sched_timing_changed)
+            cb.clicked.connect(self._mark_sched_user_modified)
             self.sched_day_checks[day_key] = cb
             days_row.addWidget(cb)
         days_row.addStretch(1)
@@ -4706,6 +4710,7 @@ class HarnessMainWindow(QMainWindow):
         self.sched_interval.setValue(60)
         self.sched_interval.setSuffix(" min")
         self.sched_interval.valueChanged.connect(self._on_sched_timing_changed)
+        self.sched_interval.valueChanged.connect(self._mark_sched_user_modified)
         timing_form.addRow(self.sched_interval_lbl, self.sched_interval)
 
         self.sched_date_lbl = QLabel("Date:")
@@ -4714,12 +4719,14 @@ class HarnessMainWindow(QMainWindow):
         self.sched_date.setDisplayFormat("yyyy-MM-dd")
         self.sched_date.setDate(QDate.currentDate())
         self.sched_date.dateChanged.connect(self._on_sched_timing_changed)
+        self.sched_date.dateChanged.connect(self._mark_sched_user_modified)
         timing_form.addRow(self.sched_date_lbl, self.sched_date)
 
         self.sched_cron_lbl = QLabel("Cron (5-field):")
         self.sched_cron = QLineEdit()
         self.sched_cron.setPlaceholderText("e.g. 0 9 * * 1-5")
         self.sched_cron.textChanged.connect(self._on_sched_timing_changed)
+        self.sched_cron.textEdited.connect(self._mark_sched_user_modified)
         timing_form.addRow(self.sched_cron_lbl, self.sched_cron)
 
         self.sched_trigger_preview = QLabel("")
@@ -4736,7 +4743,9 @@ class HarnessMainWindow(QMainWindow):
         proj_row = QHBoxLayout()
         self.sched_project = QComboBox()
         self.sched_project.setEditable(True)
-        self.sched_project.currentTextChanged.connect(self._update_sched_dirty_ui)
+        self.sched_project.activated.connect(self._mark_sched_user_modified)
+        if self.sched_project.lineEdit() is not None:
+            self.sched_project.lineEdit().textEdited.connect(self._mark_sched_user_modified)
         btn_sched_browse = QPushButton("Browse...")
         btn_sched_browse.clicked.connect(self._browse_sched_project)
         proj_row.addWidget(self.sched_project, 1)
@@ -4746,7 +4755,7 @@ class HarnessMainWindow(QMainWindow):
         self.sched_prompt = QPlainTextEdit()
         self.sched_prompt.setMinimumHeight(100)
         self.sched_prompt.setPlaceholderText("Describe the task the agent should execute on each scheduled run...")
-        self.sched_prompt.textChanged.connect(self._update_sched_dirty_ui)
+        self.sched_prompt.textChanged.connect(self._mark_sched_user_modified)
         proj_form.addRow("Task Prompt:", self.sched_prompt)
         ed_layout.addWidget(proj_box)
 
@@ -4757,6 +4766,7 @@ class HarnessMainWindow(QMainWindow):
 
         self.sched_stack = QComboBox()
         self.sched_stack.currentIndexChanged.connect(self._on_sched_mode_changed)
+        self.sched_stack.activated.connect(self._mark_sched_user_modified)
         exec_form.addRow("Agent Stack:", self.sched_stack)
 
         self.sched_mode = QComboBox()
@@ -4764,20 +4774,36 @@ class HarnessMainWindow(QMainWindow):
         self.sched_mode.addItem("Hybrid API (cloud + local)", "api")
         self.sched_mode.addItem("Cloud API (saved API profile)", "cloud")
         self.sched_mode.currentIndexChanged.connect(self._on_sched_mode_changed)
+        self.sched_mode.activated.connect(self._mark_sched_user_modified)
         exec_form.addRow("Run Mode:", self.sched_mode)
 
         self.sched_exec_mode = QComboBox()
         self.sched_exec_mode.addItem("Focused (1 role at a time)", "focused")
         self.sched_exec_mode.addItem("Parallel (multiple roles)", "parallel")
-        self.sched_exec_mode.currentIndexChanged.connect(self._update_sched_dirty_ui)
+        self.sched_exec_mode.activated.connect(self._mark_sched_user_modified)
         exec_form.addRow("Execution Mode:", self.sched_exec_mode)
 
+        self.sched_run_when = QComboBox()
+        self.sched_run_when.addItem("Background (runs anytime via OS timer)", "background")
+        self.sched_run_when.addItem("Active session only (only while a Harness session is open)", "session_only")
+        self.sched_run_when.currentIndexChanged.connect(self._on_sched_run_when_changed)
+        self.sched_run_when.activated.connect(self._mark_sched_user_modified)
+        exec_form.addRow("Run When:", self.sched_run_when)
+
+        self.sched_window_lbl = QLabel("Background Window:")
+        self.sched_window_mode = QComboBox()
+        self.sched_window_mode.addItem("Hidden (no window — background log only)", "hidden")
+        self.sched_window_mode.addItem("Minimized (open agent window minimized)", "minimized")
+        self.sched_window_mode.addItem("Open (show visible agent window)", "open")
+        self.sched_window_mode.activated.connect(self._mark_sched_user_modified)
+        exec_form.addRow(self.sched_window_lbl, self.sched_window_mode)
+
         self.sched_local_model = QComboBox()
-        self.sched_local_model.currentIndexChanged.connect(self._update_sched_dirty_ui)
+        self.sched_local_model.activated.connect(self._mark_sched_user_modified)
         exec_form.addRow("Local Model:", self.sched_local_model)
 
         self.sched_api_profile = QComboBox()
-        self.sched_api_profile.currentIndexChanged.connect(self._update_sched_dirty_ui)
+        self.sched_api_profile.activated.connect(self._mark_sched_user_modified)
         exec_form.addRow("API Profile:", self.sched_api_profile)
 
         limits_row = QHBoxLayout()
@@ -4785,11 +4811,11 @@ class HarnessMainWindow(QMainWindow):
         self.sched_timeout.setRange(hsched.MIN_TIMEOUT_MINUTES, hsched.MAX_TIMEOUT_MINUTES)
         self.sched_timeout.setValue(hsched.DEFAULT_TIMEOUT_MINUTES)
         self.sched_timeout.setSuffix(" min")
-        self.sched_timeout.valueChanged.connect(self._update_sched_dirty_ui)
+        self.sched_timeout.valueChanged.connect(self._mark_sched_user_modified)
         self.sched_max_steps = QSpinBox()
         self.sched_max_steps.setRange(hsched.MIN_MAX_STEPS, hsched.MAX_MAX_STEPS)
         self.sched_max_steps.setValue(hsched.DEFAULT_MAX_STEPS)
-        self.sched_max_steps.valueChanged.connect(self._update_sched_dirty_ui)
+        self.sched_max_steps.valueChanged.connect(self._mark_sched_user_modified)
         limits_row.addWidget(QLabel("Timeout:"))
         limits_row.addWidget(self.sched_timeout)
         limits_row.addSpacing(16)
@@ -4849,7 +4875,7 @@ class HarnessMainWindow(QMainWindow):
         layout.addWidget(splitter, 1)
 
         self._on_sched_kind_changed()
-        self._load_sched_into_form(None)
+        self._on_sched_run_when_changed()
         return root
 
     def _sched_set_combo_data(self, combo: QComboBox, value: str, fallback_idx: int = 0) -> None:
@@ -4883,7 +4909,7 @@ class HarnessMainWindow(QMainWindow):
             self.sched_project.setCurrentIndex(-1)
             self.sched_project.setEditText(d)
         self.sched_project.blockSignals(False)
-        self._update_sched_dirty_ui()
+        self._mark_sched_user_modified()
 
     def _sched_timing_spec_from_form(self) -> dict:
         kind = self.sched_kind.currentData() or "daily"
@@ -4918,21 +4944,35 @@ class HarnessMainWindow(QMainWindow):
             "stack": str(self.sched_stack.currentData() or hsched.DEFAULT_STACK),
             "mode": str(self.sched_mode.currentData() or hsched.DEFAULT_MODE),
             "exec_mode": str(self.sched_exec_mode.currentData() or hsched.DEFAULT_EXEC_MODE),
+            "run_when": str(self.sched_run_when.currentData() or hsched.DEFAULT_RUN_WHEN),
+            "window_mode": str(self.sched_window_mode.currentData() or hsched.DEFAULT_WINDOW_MODE),
             "local_model": str(self.sched_local_model.currentData() or ""),
             "api_profile": str(self.sched_api_profile.currentData() or ""),
             "timeout": self.sched_timeout.value(),
             "max_steps": self.sched_max_steps.value(),
         }
 
+    def _mark_sched_user_modified(self, *_args) -> None:
+        if self._sched_guarding or self._initial_load:
+            return
+        self._sched_user_modified = True
+        self._update_sched_dirty_ui()
+
+    def _on_sched_run_when_changed(self) -> None:
+        is_bg = (self.sched_run_when.currentData() or hsched.DEFAULT_RUN_WHEN) == "background"
+        self.sched_window_lbl.setVisible(is_bg)
+        self.sched_window_mode.setVisible(is_bg)
+        self.sched_window_mode.setEnabled(is_bg)
+
     def _sched_dirty(self) -> bool:
-        if self._sched_snapshot is None:
+        if not self._sched_user_modified or self._sched_snapshot is None:
             return False
         return self._sched_current_state() != self._sched_snapshot
 
     def _confirm_discard_schedules(self) -> bool:
         if not self._sched_dirty():
             return True
-        return (
+        ok = (
             QMessageBox.question(
                 self,
                 "Unsaved Schedule",
@@ -4940,6 +4980,11 @@ class HarnessMainWindow(QMainWindow):
             )
             == QMessageBox.Yes
         )
+        if ok:
+            self._sched_user_modified = False
+            entry = next((s for s in self._sched_entries if s["id"] == self._sched_editing_id), None)
+            self._load_sched_into_form(entry, reload_log=False)
+        return ok
 
     def _update_sched_trigger_preview(self) -> None:
         spec = self._sched_timing_spec_from_form()
@@ -5001,11 +5046,11 @@ class HarnessMainWindow(QMainWindow):
             self.sched_id.blockSignals(True)
             self.sched_id.setText(hsched.slugify_schedule_id(text, existing_ids) if text.strip() else "")
             self.sched_id.blockSignals(False)
-        self._update_sched_dirty_ui()
+        self._mark_sched_user_modified()
 
     def _on_sched_id_edited(self, _text: str) -> None:
         self._sched_id_edited = True
-        self._update_sched_dirty_ui()
+        self._mark_sched_user_modified()
 
     def _on_sched_mode_changed(self) -> None:
         mode = self.sched_mode.currentData() or "local"
@@ -5047,6 +5092,14 @@ class HarnessMainWindow(QMainWindow):
         self.btn_sched_reload_log.setEnabled(has_existing)
 
     def _sched_refresh_option_combos(self) -> None:
+        prev_guard = self._sched_guarding
+        self._sched_guarding = True
+        try:
+            self._sched_refresh_option_combos_inner()
+        finally:
+            self._sched_guarding = prev_guard
+
+    def _sched_refresh_option_combos_inner(self) -> None:
         prev_proj = self._resolve_sched_project_path() if self._sched_snapshot is not None else ""
         self.sched_project.blockSignals(True)
         self.sched_project.clear()
@@ -5127,6 +5180,8 @@ class HarnessMainWindow(QMainWindow):
             self.sched_stack,
             self.sched_mode,
             self.sched_exec_mode,
+            self.sched_run_when,
+            self.sched_window_mode,
             self.sched_local_model,
             self.sched_api_profile,
             self.sched_timeout,
@@ -5158,6 +5213,8 @@ class HarnessMainWindow(QMainWindow):
             self._sched_set_combo_data(self.sched_stack, hc.get_agent_stack(self.cfg) or hsched.DEFAULT_STACK)
             self._sched_set_combo_data(self.sched_mode, hsched.DEFAULT_MODE)
             self._sched_set_combo_data(self.sched_exec_mode, hsched.DEFAULT_EXEC_MODE)
+            self._sched_set_combo_data(self.sched_run_when, hsched.DEFAULT_RUN_WHEN)
+            self._sched_set_combo_data(self.sched_window_mode, hsched.DEFAULT_WINDOW_MODE)
             self._sched_set_combo_data(self.sched_local_model, "")
             self._sched_set_combo_data(self.sched_api_profile, "")
             self.sched_timeout.setValue(hsched.DEFAULT_TIMEOUT_MINUTES)
@@ -5196,6 +5253,8 @@ class HarnessMainWindow(QMainWindow):
             self._sched_set_combo_data(self.sched_stack, str(entry.get("stack") or hsched.DEFAULT_STACK))
             self._sched_set_combo_data(self.sched_mode, str(entry.get("mode") or hsched.DEFAULT_MODE))
             self._sched_set_combo_data(self.sched_exec_mode, str(entry.get("exec_mode") or hsched.DEFAULT_EXEC_MODE))
+            self._sched_set_combo_data(self.sched_run_when, str(entry.get("run_when") or hsched.DEFAULT_RUN_WHEN))
+            self._sched_set_combo_data(self.sched_window_mode, str(entry.get("window_mode") or hsched.DEFAULT_WINDOW_MODE))
 
             local_model = str(entry.get("local_model") or "")
             if local_model and self.sched_local_model.findData(local_model) < 0:
@@ -5215,7 +5274,9 @@ class HarnessMainWindow(QMainWindow):
 
         self._on_sched_kind_changed()
         self._on_sched_mode_changed()
+        self._on_sched_run_when_changed()
         self._sched_snapshot = self._sched_current_state()
+        self._sched_user_modified = False
         self._sched_guarding = False
         if reload_log:
             self._sched_reload_log()
@@ -5236,6 +5297,20 @@ class HarnessMainWindow(QMainWindow):
         self.sched_table.blockSignals(False)
 
     def _reload_schedules(
+        self,
+        select_id: Optional[str] = None,
+        *,
+        preserve_dirty: bool = True,
+        reload_log: bool = True,
+    ) -> None:
+        prev_guard = self._sched_guarding
+        self._sched_guarding = True
+        try:
+            self._reload_schedules_inner(select_id=select_id, preserve_dirty=preserve_dirty, reload_log=reload_log)
+        finally:
+            self._sched_guarding = prev_guard
+
+    def _reload_schedules_inner(
         self,
         select_id: Optional[str] = None,
         *,
@@ -5302,6 +5377,12 @@ class HarnessMainWindow(QMainWindow):
             self.sched_table.setItem(row, 1, QTableWidgetItem(status_text))
 
             when_text = hsched.describe_schedule(entry["schedule"])
+            if entry.get("run_when") == "session_only":
+                when_text += " (session only)"
+            elif entry.get("window_mode") == "minimized":
+                when_text += " (minimized)"
+            elif entry.get("window_mode") == "open":
+                when_text += " (open)"
             when_item = QTableWidgetItem(when_text)
             nxt = self._sched_next_runs.get(sid)
             if nxt:
@@ -5498,6 +5579,8 @@ class HarnessMainWindow(QMainWindow):
             "stack": str(self.sched_stack.currentData() or hsched.DEFAULT_STACK),
             "mode": str(self.sched_mode.currentData() or hsched.DEFAULT_MODE),
             "exec_mode": str(self.sched_exec_mode.currentData() or hsched.DEFAULT_EXEC_MODE),
+            "run_when": str(self.sched_run_when.currentData() or hsched.DEFAULT_RUN_WHEN),
+            "window_mode": str(self.sched_window_mode.currentData() or hsched.DEFAULT_WINDOW_MODE),
             "local_model": str(self.sched_local_model.currentData() or "") if self.sched_local_model.isEnabled() else "",
             "api_profile": str(self.sched_api_profile.currentData() or "") if self.sched_api_profile.isEnabled() else "",
             "timeout_minutes": self.sched_timeout.value(),
@@ -5609,7 +5692,7 @@ class HarnessMainWindow(QMainWindow):
                 if not sid:
                     return
 
-        argv = _harness_argv(["schedule", "run", sid])
+        argv = _harness_argv(["schedule", "run", sid, "--force", "--in-window"])
         self.sched_log_view.clear()
         self._sched_append_log_text(f"$ harness schedule run {sid}\n")
         self.sched_last_run_label.setText(f"Status: running ({sid})...")

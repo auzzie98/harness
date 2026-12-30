@@ -3423,15 +3423,16 @@ def _run_opencode(target_dir: Path, cfg_json: str, api_key: str, execution_mode:
             finally:
                 if not in_workspace:
                     cleanup_runtime()
-        if in_workspace:
-            return subprocess.call(cmd, cwd=str(WORKSPACE), env=env)
+        with hsched.register_active_session(target_dir):
+            if in_workspace:
+                return subprocess.call(cmd, cwd=str(WORKSPACE), env=env)
 
-        rdir = prepare_runtime_config_dir(WORKSPACE)
-        env["OPENCODE_CONFIG_DIR"] = str(rdir)
-        try:
-            return subprocess.call(cmd, cwd=str(target_dir), env=env)
-        finally:
-            cleanup_runtime()
+            rdir = prepare_runtime_config_dir(WORKSPACE)
+            env["OPENCODE_CONFIG_DIR"] = str(rdir)
+            try:
+                return subprocess.call(cmd, cwd=str(target_dir), env=env)
+            finally:
+                cleanup_runtime()
 
 
 def ensure_ready_for_launch(allow_interactive: bool = True, require_local_model: bool = True) -> bool:
@@ -4015,8 +4016,97 @@ def _read_log_tail_redacted(path: Path, lines: int = 20) -> str:
     return hsched.redact_output("\n".join(text.splitlines()[-max(1, lines):]))
 
 
-def run_scheduled_task(schedule_id: str, dry_run: bool = False) -> int:
-    """Execute a saved scheduled task headlessly with locks, timeout, and redacted logging."""
+def _spawn_scheduled_in_terminal(
+    schedule_id: str,
+    window_mode: str,
+    *,
+    force: bool = False,
+) -> bool:
+    """Open a scheduled task inside a terminal window (open or minimized).
+
+    Returns True when the window process was spawned successfully, or False if no
+    graphical session / terminal emulator is available (caller falls back to headless).
+    """
+    inner_argv = [
+        sys.executable,
+        str(WORKSPACE / "bin" / "harness_cli.py"),
+        "schedule",
+        "run",
+        schedule_id,
+        "--in-window",
+        *(["--force"] if force else []),
+    ]
+    aug_env = hs.augmented_env(hw.child_env())
+    if hs.IS_WINDOWS:
+        try:
+            si = subprocess.STARTUPINFO()
+            si.dwFlags |= getattr(subprocess, "STARTF_USESHOWWINDOW", 1)
+            # SW_SHOWMINNOACTIVE = 7, SW_SHOWNORMAL = 1
+            si.wShowWindow = 7 if window_mode == "minimized" else 1
+            subprocess.Popen(
+                ["cmd.exe", "/k", *inner_argv],
+                cwd=str(WORKSPACE),
+                env=aug_env,
+                startupinfo=si,
+                creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0),
+            )
+            return True
+        except OSError:
+            return False
+
+    if not aug_env.get("DISPLAY") and not aug_env.get("WAYLAND_DISPLAY"):
+        return False
+
+    shell_cmd = " ".join(shlex.quote(a) for a in inner_argv)
+    shell_wrap = (
+        f"{shell_cmd}; rc=$?; echo; "
+        "echo '[Harness scheduled task finished (exit '$rc') — press Enter to close]'; "
+        "read -r"
+    )
+    if window_mode == "minimized":
+        candidates = [
+            ("xfce4-terminal", ["--minimize", "-e", f"bash -lc {shlex.quote(shell_wrap)}"]),
+            ("kitty", ["--start-as=minimized", "bash", "-lc", shell_wrap]),
+            ("xterm", ["-iconic", "-e", "bash", "-lc", shell_wrap]),
+            ("konsole", ["--qwindowiconic", "-e", "bash", "-lc", shell_wrap]),
+            ("gnome-terminal", ["--", "bash", "-lc", shell_wrap]),
+            ("x-terminal-emulator", ["-e", "bash", "-lc", shell_wrap]),
+            ("alacritty", ["-e", "bash", "-lc", shell_wrap]),
+        ]
+    else:
+        candidates = [
+            ("x-terminal-emulator", ["-e", "bash", "-lc", shell_wrap]),
+            ("gnome-terminal", ["--", "bash", "-lc", shell_wrap]),
+            ("konsole", ["-e", "bash", "-lc", shell_wrap]),
+            ("xfce4-terminal", ["-e", f"bash -lc {shlex.quote(shell_wrap)}"]),
+            ("kitty", ["bash", "-lc", shell_wrap]),
+            ("alacritty", ["-e", "bash", "-lc", shell_wrap]),
+            ("xterm", ["-e", "bash", "-lc", shell_wrap]),
+        ]
+    for term_name, term_args in candidates:
+        term_bin = shutil.which(term_name, path=aug_env.get("PATH"))
+        if not term_bin:
+            continue
+        try:
+            subprocess.Popen(
+                [term_bin, *term_args],
+                cwd=str(WORKSPACE),
+                env=aug_env,
+                start_new_session=True,
+            )
+            return True
+        except OSError:
+            continue
+    return False
+
+
+def run_scheduled_task(
+    schedule_id: str,
+    dry_run: bool = False,
+    force: bool = False,
+    in_window: bool = False,
+) -> int:
+    """Execute a saved scheduled task headlessly (or in a window) with locks, timeout, and redacted logging."""
     schedule = hsched.get_schedule(schedule_id)
     if schedule is None:
         hs.notice(f"ERROR: Schedule '{schedule_id}' not found.", file=sys.stderr)
@@ -4036,6 +4126,8 @@ def run_scheduled_task(schedule_id: str, dry_run: bool = False) -> int:
 
     mode = schedule["mode"]
     exec_mode = schedule["exec_mode"]
+    run_when = schedule.get("run_when", hsched.DEFAULT_RUN_WHEN)
+    window_mode = schedule.get("window_mode", hsched.DEFAULT_WINDOW_MODE)
     saved_profiles = get_saved_api_profiles()
     route_info = resolve_effective_routes(
         spec,
@@ -4053,6 +4145,10 @@ def run_scheduled_task(schedule_id: str, dry_run: bool = False) -> int:
         hs.field("Trusted", "yes" if trusted else "NO (approval required before unattended run)")
         hs.field("Stack", f"{stack} ({exec_mode})")
         hs.field("Mode", mode)
+        hs.field("Run When", run_when)
+        if run_when == "background":
+            hs.field("Window", window_mode)
+        hs.field("Active Session", "yes" if hsched.has_active_session() else "no")
         if schedule.get("local_model"):
             hs.field("Local Model", schedule["local_model"])
         if schedule.get("api_profile"):
@@ -4069,6 +4165,25 @@ def run_scheduled_task(schedule_id: str, dry_run: bool = False) -> int:
         )
         return 0
 
+    if (
+        run_when == "background"
+        and window_mode in ("open", "minimized")
+        and not in_window
+        and not sys.stdout.isatty()
+    ):
+        if schedule["schedule"].get("kind") == "once" and not hsched.is_once_due_today(schedule["schedule"]):
+            print(
+                f"Skipping one-shot task '{schedule_id}': scheduled for "
+                f"{schedule['schedule'].get('date')}, not today."
+            )
+            return 0
+        if _spawn_scheduled_in_terminal(schedule_id, window_mode, force=force):
+            return 0
+        print(
+            f"Note: Could not open terminal window ({window_mode}) for '{schedule_id}'; "
+            "falling back to headless run."
+        )
+
     with hsched.acquire_named_lock(f"schedule-{schedule_id}", blocking=False) as locked:
         if not locked:
             print(f"Skipping scheduled task '{schedule_id}': another run is already in progress.")
@@ -4077,6 +4192,20 @@ def run_scheduled_task(schedule_id: str, dry_run: bool = False) -> int:
             print(
                 f"Skipping one-shot task '{schedule_id}': scheduled for "
                 f"{schedule['schedule'].get('date')}, not today."
+            )
+            return 0
+        if run_when == "session_only" and not force and not hsched.has_active_session():
+            print(
+                f"Skipping scheduled task '{schedule_id}': set to active-session-only "
+                "and no Harness session is currently open."
+            )
+            hsched.record_run_finish(
+                schedule_id,
+                0,
+                0.0,
+                None,
+                "Skipped: no active Harness session",
+                status_override="skipped",
             )
             return 0
 
@@ -6356,6 +6485,16 @@ def _add_schedule_wizard() -> None:
 
     raw_timeout = _read_prompt(f"Timeout in minutes [{hsched.DEFAULT_TIMEOUT_MINUTES}]: ").strip()
     raw_steps = _read_prompt(f"Max agent steps [{hsched.DEFAULT_MAX_STEPS}]: ").strip()
+    raw_run_when = _read_prompt(
+        f"Run when (background/session_only) [{hsched.DEFAULT_RUN_WHEN}]: "
+    ).strip().lower()
+    run_when = raw_run_when or hsched.DEFAULT_RUN_WHEN
+    window_mode = hsched.DEFAULT_WINDOW_MODE
+    if run_when == "background":
+        raw_win = _read_prompt(
+            f"Background window (hidden/minimized/open) [{hsched.DEFAULT_WINDOW_MODE}]: "
+        ).strip().lower()
+        window_mode = raw_win or hsched.DEFAULT_WINDOW_MODE
     try:
         timeout_min = int(raw_timeout) if raw_timeout else hsched.DEFAULT_TIMEOUT_MINUTES
         max_steps = int(raw_steps) if raw_steps else hsched.DEFAULT_MAX_STEPS
@@ -6369,6 +6508,8 @@ def _add_schedule_wizard() -> None:
             "stack": stack,
             "mode": mode,
             "exec_mode": exec_mode,
+            "run_when": run_when,
+            "window_mode": window_mode,
             "local_model": local_model,
             "api_profile": api_profile,
             "timeout_minutes": timeout_min,
@@ -6380,6 +6521,7 @@ def _add_schedule_wizard() -> None:
         hs.field("OS Trigger", hsched.preview_os_trigger(timing))
         hs.field("Project", entry["project"])
         hs.field("Stack/Mode", f"{stack} / {mode} ({exec_mode})")
+        hs.field("Run When", run_when if run_when != "background" else f"background (window: {window_mode})")
         hs.field("Limits", f"timeout={timeout_min}m, max_steps={max_steps}")
         if not _confirm("Save and sync this scheduled job? [Y/n]: ", default=True):
             print("Cancelled.")
@@ -6433,6 +6575,14 @@ def _edit_schedule_wizard(sid: str) -> None:
 
     raw_timeout = _read_prompt(f"Timeout in minutes [{existing['timeout_minutes']}]: ").strip()
     raw_steps = _read_prompt(f"Max agent steps [{existing['max_steps']}]: ").strip()
+    cur_run_when = existing.get("run_when", hsched.DEFAULT_RUN_WHEN)
+    raw_run_when = _read_prompt(f"Run when (background/session_only) [{cur_run_when}]: ").strip().lower()
+    run_when = raw_run_when or cur_run_when
+    cur_win = existing.get("window_mode", hsched.DEFAULT_WINDOW_MODE)
+    window_mode = cur_win
+    if run_when == "background":
+        raw_win = _read_prompt(f"Background window (hidden/minimized/open) [{cur_win}]: ").strip().lower()
+        window_mode = raw_win or cur_win
     enabled = _confirm(
         f"Enabled? [{'Y/n' if existing['enabled'] else 'y/N'}]: ",
         default=bool(existing["enabled"]),
@@ -6448,6 +6598,8 @@ def _edit_schedule_wizard(sid: str) -> None:
             "stack": stack,
             "mode": mode,
             "exec_mode": exec_mode,
+            "run_when": run_when,
+            "window_mode": window_mode,
             "local_model": local_model,
             "api_profile": api_profile,
             "timeout_minutes": int(raw_timeout) if raw_timeout else existing["timeout_minutes"],

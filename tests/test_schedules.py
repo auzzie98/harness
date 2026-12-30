@@ -47,6 +47,7 @@ class TempScheduleEnv(unittest.TestCase):
                 "SCHEDULE_STATE_FILE": self.config / "schedule-state.json",
                 "SCHEDULE_LOGS_DIR": self.config / "schedule-logs",
                 "SCHEDULE_LOCKS_DIR": self.config / "schedule-locks",
+                "ACTIVE_SESSIONS_DIR": self.config / "active-sessions",
             }),
             (cli, {
                 "ENV_FILE": self.config / "cloud-coder.env",
@@ -557,6 +558,168 @@ class TestHeadlessAndRunner(TempScheduleEnv):
         # Server cleanup only stops our spawned proc, never kills an unrelated running server
         self.assertEqual(hsched.load_schedule_state()["local-job"]["status"], "error")
         mock_cleanup.assert_called()
+
+    def test_active_session_lock_lifecycle_and_stale_cleanup(self) -> None:
+        self.assertFalse(hsched.has_active_session())
+        with hsched.register_active_session(self.project) as lock_path:
+            self.assertTrue(lock_path.is_file())
+            self.assertTrue(hsched.has_active_session())
+        self.assertFalse(lock_path.exists())
+        self.assertFalse(hsched.has_active_session())
+
+        # Stale unlocked lock file is cleaned up and reported as inactive.
+        hsched.ACTIVE_SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
+        stale = hsched.ACTIVE_SESSIONS_DIR / "session-999999-deadbeef.lock"
+        stale.write_text('{"pid": 999999}\n')
+        self.assertFalse(hsched.has_active_session())
+        self.assertFalse(stale.exists())
+
+    def test_run_when_and_window_mode_validation_xml_and_cli(self) -> None:
+        # Backwards-compatible defaults when omitted
+        entry = self._make_entry()
+        entry.pop("run_when", None)
+        entry.pop("window_mode", None)
+        clean = hsched.validate_schedule(entry)
+        self.assertEqual(clean["run_when"], "background")
+        self.assertEqual(clean["window_mode"], "hidden")
+
+        with self.assertRaises(ValueError):
+            hsched.validate_schedule(self._make_entry(run_when="sometimes"))
+        with self.assertRaises(ValueError):
+            hsched.validate_schedule(self._make_entry(window_mode="maximized"))
+
+        # Windows XML <Hidden> reflects background window mode
+        ns = {"t": "http://schemas.microsoft.com/windows/2004/02/mit/task"}
+        hidden_xml = hsched.compile_windows_task_xml(self._make_entry(run_when="background", window_mode="hidden"), "python.exe", Path("harness_cli.py"))
+        self.assertEqual(ET.fromstring(hidden_xml).findtext(".//t:Settings/t:Hidden", namespaces=ns), "true")
+        for wmode in ("minimized", "open"):
+            vis_xml = hsched.compile_windows_task_xml(self._make_entry(run_when="background", window_mode=wmode), "python.exe", Path("harness_cli.py"))
+            self.assertEqual(ET.fromstring(vis_xml).findtext(".//t:Settings/t:Hidden", namespaces=ns), "false")
+
+        # CLI add/edit/show round-trip
+        def run_cli(*args: str) -> tuple[int, str, str]:
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = hsched.run_schedule_cli(list(args), allow_run=False, default_project=str(self.project))
+            return rc, out.getvalue(), err.getvalue()
+
+        rc, _, err = run_cli(
+            "add", "--name", "Session Job", "--daily", "10:00",
+            "--dir", str(self.project), "--prompt", "Check status",
+            "--run-when", "session_only", "--window", "minimized",
+        )
+        self.assertEqual(rc, 0, err)
+        rc, out, _ = run_cli("show", "session-job")
+        self.assertEqual(rc, 0)
+        self.assertIn("Run when: session_only", out)
+
+        rc, _, err = run_cli("edit", "session-job", "--run-when", "background", "--window", "open")
+        self.assertEqual(rc, 0, err)
+        rc, out, _ = run_cli("show", "session-job")
+        self.assertIn("Run when: background", out)
+        self.assertIn("Window:   open", out)
+
+    def test_session_only_schedule_skip_active_and_force(self) -> None:
+        from datetime import datetime
+        today = datetime.now().strftime("%Y-%m-%d")
+        cli.upsert_api_profile("Demo", "https://api.example/v1", "sk-demo-key-123", "m1")
+        hsched.upsert_schedule(self._make_entry(
+            id="sess-once",
+            schedule={"kind": "once", "date": today, "time": "09:00"},
+            mode="cloud",
+            run_when="session_only",
+        ))
+
+        # No active session: skips cleanly, records skipped, does NOT disable due once job.
+        with mock.patch.object(cli, "_run_opencode") as mock_run, \
+                mock.patch.object(cli, "ensure_local_server") as mock_srv, \
+                mock.patch.object(cli.hs, "find_opencode", return_value=Path("/usr/bin/opencode")), \
+                contextlib.redirect_stdout(io.StringIO()):
+            rc = cli.run_scheduled_task("sess-once")
+        self.assertEqual(rc, 0)
+        mock_run.assert_not_called()
+        mock_srv.assert_not_called()
+        self.assertEqual(hsched.load_schedule_state()["sess-once"]["status"], "skipped")
+        self.assertTrue(hsched.get_schedule("sess-once")["enabled"])
+
+        # Force overrides session_only even without an active session.
+        with mock.patch.object(cli, "_run_opencode", return_value=0) as mock_run, \
+                mock.patch.object(cli.hs, "find_opencode", return_value=Path("/usr/bin/opencode")), \
+                contextlib.redirect_stdout(io.StringIO()):
+            rc = cli.run_scheduled_task("sess-once", force=True)
+        self.assertEqual(rc, 0)
+        mock_run.assert_called_once()
+        # Re-enable for the active-session test below.
+        hsched.set_schedule_enabled("sess-once", True)
+
+        # With an active Harness session registered: runs normally.
+        with hsched.register_active_session(self.project):
+            with mock.patch.object(cli, "_run_opencode", return_value=0) as mock_run, \
+                    mock.patch.object(cli.hs, "find_opencode", return_value=Path("/usr/bin/opencode")), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                rc = cli.run_scheduled_task("sess-once")
+        self.assertEqual(rc, 0)
+        mock_run.assert_called_once()
+
+    def test_background_window_mode_handoff_and_fallback(self) -> None:
+        cli.upsert_api_profile("Demo", "https://api.example/v1", "sk-demo-key-123", "m1")
+        hsched.upsert_schedule(self._make_entry(
+            id="win-job",
+            mode="cloud",
+            run_when="background",
+            window_mode="minimized",
+        ))
+        non_tty = mock.Mock()
+        non_tty.isatty.return_value = False
+        non_tty.write = lambda *_a, **_kw: 0
+        non_tty.flush = lambda: None
+
+        # Non-TTY + in_window=False hands off to _spawn_scheduled_in_terminal.
+        with mock.patch.object(cli.sys, "stdout", non_tty), \
+                mock.patch.object(cli, "_spawn_scheduled_in_terminal", return_value=True) as mock_spawn, \
+                mock.patch.object(cli, "_run_opencode") as mock_run:
+            rc = cli.run_scheduled_task("win-job")
+        self.assertEqual(rc, 0)
+        mock_spawn.assert_called_once_with("win-job", "minimized", force=False)
+        mock_run.assert_not_called()
+
+        # If spawn fails (no display / terminal), falls back to headless run.
+        with mock.patch.object(cli.sys, "stdout", non_tty), \
+                mock.patch.object(cli, "_spawn_scheduled_in_terminal", return_value=False) as mock_spawn, \
+                mock.patch.object(cli, "_run_opencode", return_value=0) as mock_run, \
+                mock.patch.object(cli.hs, "find_opencode", return_value=Path("/usr/bin/opencode")):
+            rc = cli.run_scheduled_task("win-job")
+        self.assertEqual(rc, 0)
+        mock_spawn.assert_called_once()
+        mock_run.assert_called_once()
+
+        # in_window=True executes directly without re-spawning.
+        with mock.patch.object(cli.sys, "stdout", non_tty), \
+                mock.patch.object(cli, "_spawn_scheduled_in_terminal") as mock_spawn, \
+                mock.patch.object(cli, "_run_opencode", return_value=0) as mock_run, \
+                mock.patch.object(cli.hs, "find_opencode", return_value=Path("/usr/bin/opencode")):
+            rc = cli.run_scheduled_task("win-job", in_window=True)
+        self.assertEqual(rc, 0)
+        mock_spawn.assert_not_called()
+        mock_run.assert_called_once()
+
+    def test_interactive_run_opencode_registers_active_session(self) -> None:
+        cfg = cli.build_cloud_only_config(self.project, "m1", "https://api.example/v1", stack="solo")
+        seen_active: list[bool] = []
+
+        def fake_call(cmd, cwd=None, env=None):
+            seen_active.append(hsched.has_active_session())
+            return 0
+
+        with mock.patch.object(cli.subprocess, "call", side_effect=fake_call), \
+                mock.patch.object(cli.hs, "find_opencode", return_value=Path("/bin/true")), \
+                mock.patch.object(cli, "confirm_project_trust", return_value=True), \
+                mock.patch.object(cli, "_set_terminal_title"), \
+                contextlib.redirect_stdout(io.StringIO()):
+            rc = cli._run_opencode(self.project, cfg, "sk-x", "focused", 0)
+        self.assertEqual(rc, 0)
+        self.assertEqual(seen_active, [True])
+        self.assertFalse(hsched.has_active_session())
 
 
 if __name__ == "__main__":

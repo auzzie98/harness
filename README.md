@@ -271,7 +271,7 @@ Run recurring or one-shot Harness prompts unattended using native OS timers—no
 - **CLI (`harness schedule`):** Manage tasks from the terminal with `harness schedule list`, `show <id>`, `add`, `edit <id>`, `enable <id>`, `disable <id>`, `delete <id> --yes`, `logs <id>`, `sync`, `pause`, `resume`, or `run <id>`.
 - **Natural-Language Scheduling:** Ask `Chief`, `Dual Chief`, or `Solo` to schedule a task; they load the `schedule-management` skill and invoke the scoped `harness-schedule` wrapper (which intentionally forbids `run` to prevent recursive agent loops).
 - **OS Backends:** Uses `systemd --user` timers with a `crontab` fallback on Linux, and Windows Task Scheduler on Windows.
-- **Unattended Guardrails:** Project trust gate, `question` tool denied, per-schedule step (`--max-steps`, default `30`) and timeout (`--timeout`, default `20` min) caps, per-schedule lock to prevent overlapping runs, redacted log output, and single shared `llama.cpp` server reuse.
+- **Unattended Guardrails:** Choose per schedule between **Background** (`hidden`, `minimized`, or `open` agent window) and **Active session only** (skips cleanly unless a Harness session is open). Also includes project trust gate, `question` tool denied, per-schedule step (`--max-steps`, default `30`) and timeout (`--timeout`, default `20` min) caps, per-schedule lock to prevent overlapping runs, redacted log output, and single shared `llama.cpp` server reuse.
 
 ---
 

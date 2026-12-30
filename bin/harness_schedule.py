@@ -13,6 +13,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import shlex
 import shutil
 import stat
@@ -38,6 +39,8 @@ SCHEDULES_FILE = CONFIG_DIR / "schedules.json"
 SCHEDULE_STATE_FILE = CONFIG_DIR / "schedule-state.json"
 SCHEDULE_LOGS_DIR = CONFIG_DIR / "schedule-logs"
 SCHEDULE_LOCKS_DIR = CONFIG_DIR / "schedule-locks"
+ACTIVE_SESSIONS_DIR = CONFIG_DIR / "active-sessions"
+_DEFAULT_ACTIVE_SESSIONS_DIR = ACTIVE_SESSIONS_DIR
 
 VALID_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
 VALID_DAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
@@ -60,6 +63,8 @@ DOW_NAME_MAP["7"] = 0
 VALID_KINDS = ("daily", "weekly", "interval", "once", "cron")
 VALID_MODES = ("local", "api", "cloud")
 VALID_EXEC_MODES = ("focused", "parallel")
+VALID_RUN_WHEN = ("background", "session_only")
+VALID_WINDOW_MODES = ("hidden", "minimized", "open")
 VALID_BACKENDS = ("auto", "systemd", "cron", "windows", "none")
 
 DEFAULT_TIMEOUT_MINUTES = 20
@@ -73,6 +78,8 @@ MAX_NAME_CHARS = 80
 DEFAULT_STACK = "team"
 DEFAULT_MODE = "local"
 DEFAULT_EXEC_MODE = "focused"
+DEFAULT_RUN_WHEN = "background"
+DEFAULT_WINDOW_MODE = "hidden"
 
 SYSTEMD_MARKER = "# Managed-By: harness-schedule"
 CRON_BEGIN = "# BEGIN HARNESS SCHEDULES"
@@ -228,6 +235,132 @@ def acquire_named_lock(name: str, *, blocking: bool = False):
             os.chmod(SCHEDULE_LOCKS_DIR, 0o700)
     with _file_lock(SCHEDULE_LOCKS_DIR / safe, blocking=blocking) as acquired:
         yield acquired
+
+
+def _active_sessions_dir() -> Path:
+    if ACTIVE_SESSIONS_DIR != _DEFAULT_ACTIVE_SESSIONS_DIR:
+        return ACTIVE_SESSIONS_DIR
+    return Path.home() / ".config" / "opencode" / "active-sessions"
+
+
+@contextlib.contextmanager
+def register_active_session(project: Optional[Path] = None):
+    """Register a live interactive Harness session via an OS-held lock file.
+
+    When the session exits cleanly the lock is released and unlinked; if the process
+    crashes or is SIGKILLed, the OS releases the lock automatically so stale files
+    never block or falsely trigger `has_active_session()`.
+    """
+    sessions_dir = _active_sessions_dir()
+    lock_path: Optional[Path] = None
+    fd: Optional[int] = None
+    locked = False
+    try:
+        sessions_dir.mkdir(parents=True, exist_ok=True)
+        if os.name != "nt":
+            with contextlib.suppress(OSError):
+                os.chmod(sessions_dir, 0o700)
+        lock_path = sessions_dir / f"session-{os.getpid()}-{secrets.token_hex(4)}.lock"
+        flags = os.O_CREAT | os.O_EXCL | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(str(lock_path), flags, 0o600)
+        if fcntl is not None:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            locked = True
+        elif msvcrt is not None:  # pragma: no cover - Windows
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            locked = True
+        else:  # pragma: no cover
+            locked = True
+        meta = json.dumps({
+            "pid": os.getpid(),
+            "project": str(project) if project is not None else "",
+            "started_at": _utc_now_iso(),
+        })
+        os.write(fd, meta.encode("utf-8"))
+    except OSError:
+        if fd is not None:
+            if locked:
+                if fcntl is not None:
+                    with contextlib.suppress(OSError):
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+                elif msvcrt is not None:  # pragma: no cover - Windows
+                    with contextlib.suppress(OSError):
+                        os.lseek(fd, 0, os.SEEK_SET)
+                        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            with contextlib.suppress(OSError):
+                os.close(fd)
+            fd = None
+        if lock_path is not None:
+            with contextlib.suppress(OSError):
+                if not lock_path.is_symlink():
+                    lock_path.unlink()
+            lock_path = None
+        locked = False
+    try:
+        yield lock_path
+    finally:
+        if fd is not None:
+            if locked:
+                if fcntl is not None:
+                    with contextlib.suppress(OSError):
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+                elif msvcrt is not None:  # pragma: no cover - Windows
+                    with contextlib.suppress(OSError):
+                        os.lseek(fd, 0, os.SEEK_SET)
+                        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            with contextlib.suppress(OSError):
+                os.close(fd)
+        if lock_path is not None:
+            with contextlib.suppress(OSError):
+                if not lock_path.is_symlink():
+                    lock_path.unlink()
+
+
+def has_active_session() -> bool:
+    """Return True if at least one live Harness interactive session holds a lock."""
+    sessions_dir = _active_sessions_dir()
+    if not sessions_dir.is_dir():
+        return False
+    found_live = False
+    for path in sessions_dir.glob("session-*.lock"):
+        if path.is_symlink():
+            continue
+        fd: Optional[int] = None
+        try:
+            flags = os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(str(path), flags)
+            if fcntl is not None:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    found_live = True
+                    break
+                else:
+                    with contextlib.suppress(OSError):
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+            elif msvcrt is not None:  # pragma: no cover - Windows
+                try:
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                except OSError:
+                    found_live = True
+                    break
+                else:
+                    with contextlib.suppress(OSError):
+                        os.lseek(fd, 0, os.SEEK_SET)
+                        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            # Lock succeeded -> stale file left behind by a dead process; clean it up.
+            os.close(fd)
+            fd = None
+            with contextlib.suppress(OSError):
+                if not path.is_symlink():
+                    path.unlink()
+        except OSError:
+            continue
+        finally:
+            if fd is not None:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+    return found_live
 
 
 # ---------------------------------------------------------------------------
@@ -533,6 +666,14 @@ def validate_schedule(entry: dict, *, allowed_stacks: Optional[set[str]] = None)
     if exec_mode not in VALID_EXEC_MODES:
         raise ValueError(f"Invalid exec_mode '{exec_mode}'. Choose one of: {', '.join(VALID_EXEC_MODES)}.")
 
+    run_when = str(entry.get("run_when") or DEFAULT_RUN_WHEN).strip().lower()
+    if run_when not in VALID_RUN_WHEN:
+        raise ValueError(f"Invalid run_when '{run_when}'. Choose one of: {', '.join(VALID_RUN_WHEN)}.")
+
+    window_mode = str(entry.get("window_mode") or DEFAULT_WINDOW_MODE).strip().lower()
+    if window_mode not in VALID_WINDOW_MODES:
+        raise ValueError(f"Invalid window_mode '{window_mode}'. Choose one of: {', '.join(VALID_WINDOW_MODES)}.")
+
     local_model = str(entry.get("local_model") or "").strip()
     if _has_control_chars(local_model):
         raise ValueError("Invalid local_model value.")
@@ -571,6 +712,8 @@ def validate_schedule(entry: dict, *, allowed_stacks: Optional[set[str]] = None)
         "stack": stack,
         "mode": mode,
         "exec_mode": exec_mode,
+        "run_when": run_when,
+        "window_mode": window_mode,
         "local_model": local_model,
         "api_profile": api_profile,
         "timeout_minutes": timeout_minutes,
@@ -786,9 +929,13 @@ def record_run_finish(
     duration_s: float,
     log_path: Optional[Path],
     summary: str = "",
+    *,
+    status_override: Optional[str] = None,
 ) -> None:
     clean_summary = redact_output((summary or "").strip())[-1000:]
-    if exit_code == 0:
+    if status_override:
+        status = status_override
+    elif exit_code == 0:
         status = "ok"
     elif exit_code == 124:
         status = "timeout"
@@ -1307,7 +1454,8 @@ def compile_windows_task_xml(schedule: dict, python_exe: str, harness_cli_path: 
     ET.SubElement(settings, "DisallowStartIfOnBatteries").text = "false"
     ET.SubElement(settings, "StopIfGoingOnBatteries").text = "false"
     ET.SubElement(settings, "StartWhenAvailable").text = "false"
-    ET.SubElement(settings, "Hidden").text = "true"
+    show_window = clean.get("run_when") == "background" and clean.get("window_mode") in ("open", "minimized")
+    ET.SubElement(settings, "Hidden").text = "false" if show_window else "true"
     ET.SubElement(settings, "Enabled").text = "true"
 
     actions = ET.SubElement(root, "Actions", {"Context": "Author"})
@@ -1515,6 +1663,20 @@ def _add_common_flags(p: argparse.ArgumentParser, *, is_edit: bool = False) -> N
     p.add_argument("--stack", default=None, help="Agent stack id (default: team)")
     p.add_argument("--mode", choices=VALID_MODES, default=None, help="Run mode: local, api, or cloud")
     p.add_argument("--exec-mode", dest="exec_mode", choices=VALID_EXEC_MODES, default=None, help="focused or parallel")
+    p.add_argument(
+        "--run-when",
+        dest="run_when",
+        choices=VALID_RUN_WHEN,
+        default=None,
+        help="background (anytime) or session_only (only while a Harness session is open)",
+    )
+    p.add_argument(
+        "--window",
+        dest="window_mode",
+        choices=VALID_WINDOW_MODES,
+        default=None,
+        help="For background mode: hidden (no window), minimized, or open",
+    )
     p.add_argument("--local-model", dest="local_model", default=None, help="Local model id override")
     p.add_argument("--api-profile", dest="api_profile", default=None, help="Saved API profile id/name override")
     p.add_argument("--timeout", type=int, default=None, metavar="MINUTES", help="Wall-clock timeout (1-240)")
@@ -1564,6 +1726,12 @@ def _format_schedule_table(schedules: list[dict], state: dict, next_runs: dict[s
     for s in schedules:
         on = "yes" if s["enabled"] else "no"
         when = describe_schedule(s["schedule"])
+        if s.get("run_when") == "session_only":
+            when += " [session]"
+        elif s.get("window_mode") == "open":
+            when += " [open]"
+        elif s.get("window_mode") == "minimized":
+            when += " [min]"
         mode = f"{s['stack']}/{s['mode']}"
         last = (state.get(s["id"]) or {}).get("status", "-")
         lines.append(f"{s['id']:<22} {on:<4} {when:<28} {mode:<12} {last:<12} {s['name']}")
@@ -1626,6 +1794,8 @@ def run_schedule_cli(
         p_run = sub.add_parser("run", help="Execute a scheduled task now")
         p_run.add_argument("id", help="Schedule id")
         p_run.add_argument("--dry-run", action="store_true", help="Print plan without executing")
+        p_run.add_argument("--force", action="store_true", help="Run even if set to session_only with no active session")
+        p_run.add_argument("--in-window", dest="in_window", action="store_true", help=argparse.SUPPRESS)
 
     if not argv:
         argv = ["list"]
@@ -1685,6 +1855,10 @@ def run_schedule_cli(
                 print(f"Project:  {sched['project']}")
                 print(f"Stack:    {sched['stack']} ({sched['exec_mode']})")
                 print(f"Mode:     {sched['mode']}")
+                run_when = sched.get("run_when", DEFAULT_RUN_WHEN)
+                print(f"Run when: {run_when}")
+                if run_when == "background":
+                    print(f"Window:   {sched.get('window_mode', DEFAULT_WINDOW_MODE)}")
                 if sched.get("local_model"):
                     print(f"Local:    {sched['local_model']}")
                 if sched.get("api_profile"):
@@ -1716,6 +1890,8 @@ def run_schedule_cli(
                 "stack": args.stack or DEFAULT_STACK,
                 "mode": args.mode or DEFAULT_MODE,
                 "exec_mode": args.exec_mode or DEFAULT_EXEC_MODE,
+                "run_when": args.run_when or DEFAULT_RUN_WHEN,
+                "window_mode": args.window_mode or DEFAULT_WINDOW_MODE,
                 "local_model": args.local_model or "",
                 "api_profile": args.api_profile or "",
                 "timeout_minutes": args.timeout if args.timeout is not None else DEFAULT_TIMEOUT_MINUTES,
@@ -1761,6 +1937,10 @@ def run_schedule_cli(
                 updated["mode"] = args.mode
             if args.exec_mode is not None:
                 updated["exec_mode"] = args.exec_mode
+            if args.run_when is not None:
+                updated["run_when"] = args.run_when
+            if args.window_mode is not None:
+                updated["window_mode"] = args.window_mode
             if args.local_model is not None:
                 updated["local_model"] = args.local_model
             if args.api_profile is not None:
@@ -1848,7 +2028,7 @@ def run_schedule_cli(
             if run_handler is None:
                 print("ERROR: No run handler configured.", file=sys.stderr)
                 return 1
-            return int(run_handler(args.id, bool(args.dry_run)))
+            return int(run_handler(args.id, bool(args.dry_run), bool(args.force), bool(args.in_window)))
 
         parser.print_help()
         return 1
