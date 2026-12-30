@@ -67,7 +67,8 @@ VALID_KINDS = ("daily", "weekly", "interval", "once", "cron", "infinite")
 VALID_MODES = ("local", "api", "cloud")
 VALID_EXEC_MODES = ("focused", "parallel")
 VALID_RUN_WHEN = ("background", "session_only")
-VALID_WINDOW_MODES = ("hidden", "minimized", "open")
+VISIBLE_WINDOW_MODES = ("open", "terminal", "minimized")
+VALID_WINDOW_MODES = ("hidden", *VISIBLE_WINDOW_MODES)
 VALID_BACKENDS = ("auto", "systemd", "cron", "windows", "none")
 
 DEFAULT_CYCLE_PAUSE_SECONDS = 30
@@ -940,6 +941,20 @@ def validate_schedule(entry: dict, *, allowed_stacks: Optional[set[str]] = None)
     if allowed_stacks is not None and stack not in allowed_stacks:
         raise ValueError(f"Unknown stack '{stack}'. Available: {', '.join(sorted(allowed_stacks))}.")
 
+    agents = entry.get("agents", {})
+    if not isinstance(agents, dict):
+        raise ValueError("Schedule agents must map names to role settings.")
+    for agent, choice in agents.items():
+        if not isinstance(agent, str) or not agent.strip() or _has_control_chars(agent):
+            raise ValueError("Invalid schedule agent name.")
+        if not isinstance(choice, dict) or set(choice) - {"route", "model"}:
+            raise ValueError(f"Invalid settings for {agent}.")
+        route, model = choice.get("route"), choice.get("model", "")
+        if not isinstance(route, str) or _has_control_chars(route) or not re.fullmatch(r"inherit|local|api:.+", route):
+            raise ValueError(f"Invalid route for {agent}.")
+        if not isinstance(model, str) or _has_control_chars(model) or (model and not route.startswith("api:")):
+            raise ValueError(f"Invalid API model for {agent}.")
+
     mode = str(entry.get("mode") or DEFAULT_MODE).strip().lower()
     if mode not in VALID_MODES:
         raise ValueError(f"Invalid mode '{mode}'. Choose one of: {', '.join(VALID_MODES)}.")
@@ -995,6 +1010,7 @@ def validate_schedule(entry: dict, *, allowed_stacks: Optional[set[str]] = None)
         "project": project,
         "prompt": prompt,
         "stack": stack,
+        **({"agents": agents} if agents else {}),
         "mode": mode,
         "exec_mode": exec_mode,
         "run_when": run_when,
@@ -1124,12 +1140,18 @@ def load_schedules() -> list[dict]:
 
 
 def _validate_for_save(entry: dict, allowed_stacks: Optional[set[str]] = None) -> dict:
-    from harness_cli import get_all_stacks
+    from harness_cli import get_all_stacks, scheduled_stack, resolve_effective_routes
 
-    available = set(get_all_stacks())
+    stacks = get_all_stacks()
+    available = set(stacks)
     if allowed_stacks is not None:
         available.intersection_update(allowed_stacks)
     clean = validate_schedule(entry, allowed_stacks=available)
+    if clean.get("agents"):
+        spec = scheduled_stack(stacks[clean["stack"]], clean)
+        conflicts = resolve_effective_routes(spec, clean["mode"])["conflicts"]
+        if conflicts:
+            raise ValueError(" ".join(conflicts))
     if clean["schedule"]["kind"] != "infinite":
         backend = detect_scheduler_backend()
         if backend == "cron":
@@ -2041,7 +2063,7 @@ def compile_windows_task_xml(schedule: dict, python_exe: str, harness_cli_path: 
     ET.SubElement(settings, "DisallowStartIfOnBatteries").text = "false"
     ET.SubElement(settings, "StopIfGoingOnBatteries").text = "false"
     ET.SubElement(settings, "StartWhenAvailable").text = "false"
-    show_window = clean.get("run_when") == "background" and clean.get("window_mode") in ("open", "minimized")
+    show_window = clean.get("run_when") == "background" and clean.get("window_mode") in VISIBLE_WINDOW_MODES
     ET.SubElement(settings, "Hidden").text = "false" if show_window else "true"
     ET.SubElement(settings, "Enabled").text = "true"
 
@@ -2314,7 +2336,7 @@ def _add_common_flags(p: argparse.ArgumentParser, *, is_edit: bool = False) -> N
         dest="window_mode",
         choices=VALID_WINDOW_MODES,
         default=None,
-        help="For background mode: hidden (no window), minimized, or open",
+        help="Background window: open (OpenCode UI), terminal (text), minimized, or hidden (default)",
     )
     p.add_argument("--local-model", dest="local_model", default=None, help="Local model id override")
     p.add_argument("--api-profile", dest="api_profile", default=None, help="Saved API profile id/name override")
@@ -2409,7 +2431,9 @@ def _format_schedule_table(schedules: list[dict], state: dict, next_runs: dict[s
         if s.get("run_when") == "session_only":
             when += " [session]"
         elif s.get("window_mode") == "open":
-            when += " [open]"
+            when += " [OpenCode UI]"
+        elif s.get("window_mode") == "terminal":
+            when += " [terminal]"
         elif s.get("window_mode") == "minimized":
             when += " [min]"
         mode = f"{s['stack']}/{s['mode']}"
@@ -2568,6 +2592,8 @@ def run_schedule_cli(
                 print(f"When:     {describe_schedule(sched['schedule'])}")
                 print(f"Project:  {sched['project']}")
                 print(f"Stack:    {sched['stack']} ({sched['exec_mode']})")
+                for name, choice in sched.get("agents", {}).items():
+                    print(f"  {name}: {choice['route']} {choice.get('model', '')}".rstrip())
                 print(f"Mode:     {sched['mode']}")
                 run_when = sched.get("run_when", DEFAULT_RUN_WHEN)
                 print(f"Run when: {run_when}")
@@ -2661,7 +2687,8 @@ def run_schedule_cli(
             if args.project is not None:
                 updated["project"] = str(Path(args.project).expanduser().resolve())
                 check_project(updated["project"])
-            if args.stack is not None:
+            if args.stack is not None and args.stack != existing["stack"]:
+                updated.pop("agents", None)
                 updated["stack"] = args.stack
             if args.mode is not None and args.mode != existing["mode"]:
                 updated.update(mode=args.mode, local_model="", api_profile="")

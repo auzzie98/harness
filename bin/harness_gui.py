@@ -1471,6 +1471,132 @@ def _stop_live_threads() -> None:
             thread.wait(500)
 
 
+class _ScheduleModelsThread(QThread):
+    ready = Signal(str, list, str)
+
+    def __init__(self, profile: dict) -> None:
+        super().__init__()
+        self.profile = profile
+
+    def run(self) -> None:
+        p = self.profile
+        try:
+            ok, models, message = hc.probe_api_models(p["base_url"], p["api_key"], limit=None)
+        except ValueError as exc:
+            ok, models, message = False, [], str(exc)
+        self.ready.emit(p["id"], models, "" if ok and models else hsched.redact_output(message, [p["api_key"]]))
+
+
+class ScheduleAgentsDialog(QDialog):
+    """Edit a schedule's roster and model overrides independently of the shared stack."""
+    def __init__(self, parent, spec: dict, choices: dict, mode: str, profile_id: str) -> None:
+        super().__init__(parent)
+        self.setWindowTitle(f"Agents and models — {spec['label']}")
+        self.resize(850, 460)
+        self.rows = {}
+        self.profiles = {p["id"]: p for p in hc.get_saved_api_profiles()}
+        self.catalogs = {}
+        self.pending = set()
+        layout = QVBoxLayout(self)
+        hint = QLabel("The primary agent is required. Uncheck other roles to exclude them. "
+                      "Select an API profile to fetch models or type a model ID. Blank uses the profile default.")
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        body = QWidget()
+        grid = QGridLayout(body)
+        grid.setColumnStretch(1, 1)
+        grid.setColumnStretch(2, 2)
+        for col, label in enumerate(("Include", "Agent route", "API model")):
+            grid.addWidget(QLabel(label), 0, col)
+        defaults = hc.resolve_effective_routes(spec, mode, api_profile_id=profile_id)["routes"]
+        for i, name in enumerate(spec["active_agents"], 1):
+            choice = choices.get(name, {})
+            primary = name == spec["default_agent"]
+            check = QCheckBox(name + (" (primary)" if primary else ""))
+            check.setChecked(primary or not choices or name in choices)
+            check.setEnabled(not primary)
+            source = QComboBox()
+            default = defaults[name]
+            if default.startswith("api:"):
+                pid = default[4:]
+                profile = hc.get_active_api_profile() if pid == "active" else self.profiles.get(pid)
+                default = f"{profile['name']} / {profile['model']}" if profile else f"{pid} (missing)"
+            source.addItem(f"Default · {default}", "inherit")
+            source.addItem("Local", "local")
+            for pid, p in self.profiles.items():
+                source.addItem(f"API · {p['name']}", f"api:{pid}")
+            route = choice.get("route", "inherit")
+            if source.findData(route) < 0:
+                source.addItem(f"{route} (missing)", route)
+            source.setCurrentIndex(source.findData(route))
+            model = QComboBox()
+            model.setEditable(True)
+            model.setInsertPolicy(QComboBox.NoInsert)
+            model.completer().setFilterMode(Qt.MatchContains)
+            for combo in (source, model):
+                combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+                combo.setMinimumContentsLength(12)
+            fetch = QPushButton("Fetch models")
+            self.rows[name] = (check, source, model, fetch)
+            for col, widget in enumerate(self.rows[name]):
+                grid.addWidget(widget, i, col)
+            check.toggled.connect(lambda _, n=name: self._refresh(n))
+            source.currentIndexChanged.connect(lambda _, n=name: self._refresh(n, reset=True))
+            fetch.clicked.connect(lambda _, n=name: self._fetch(n))
+            self._refresh(name)
+            model.setEditText(choice.get("model", ""))
+        grid.setRowStretch(len(self.rows) + 1, 1)
+        scroll.setWidget(body)
+        layout.addWidget(scroll)
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def _refresh(self, name: str, reset: bool = False) -> None:
+        check, source, model, fetch = self.rows[name]
+        pid = source.currentData().removeprefix("api:")
+        profile = self.profiles.get(pid) if source.currentData().startswith("api:") else None
+        source.setEnabled(check.isChecked())
+        source.setToolTip(source.currentText())
+        model.setEnabled(check.isChecked() and bool(profile))
+        fetch.setEnabled(model.isEnabled() and pid not in self.pending)
+        fetch.setText("Loading…" if pid in self.pending else "Fetch models")
+        text = "" if reset else model.currentText()
+        model.clear()
+        if profile:
+            model.addItems(list(dict.fromkeys([profile["model"], *self.catalogs.get(pid, [])])))
+        model.setCurrentIndex(-1)
+        model.setEditText(text)
+        model.lineEdit().setPlaceholderText(profile["model"] if profile else "—")
+
+    def _fetch(self, name: str) -> None:
+        pid = self.rows[name][1].currentData()[4:]
+        self.pending.add(pid)
+        for role, (_, source, _, _) in self.rows.items():
+            if source.currentData() == f"api:{pid}":
+                self._refresh(role)
+        thread = _ScheduleModelsThread(self.profiles[pid])
+        thread.ready.connect(self._loaded)
+        _start_thread(thread)
+
+    def _loaded(self, pid: str, models: list, error: str) -> None:
+        self.pending.discard(pid)
+        if models:
+            self.catalogs[pid] = models
+        for name, (_, source, _, _) in self.rows.items():
+            if source.currentData() == f"api:{pid}":
+                self._refresh(name)
+        if error and self.isVisible():
+            QMessageBox.warning(self, "Model list unavailable", error + "\nYou can enter a model ID manually.")
+
+    def selection(self) -> dict:
+        return {name: {"route": source.currentData(), "model": model.currentText().strip()}
+                for name, (check, source, model, _) in self.rows.items() if check.isChecked()}
+
+
 class _ModelDownloadThread(QThread):
     progress = Signal(int, str)
     status = Signal(str)
@@ -4909,6 +5035,10 @@ class HarnessMainWindow(QMainWindow):
         self.sched_stack.currentIndexChanged.connect(self._on_sched_stack_changed)
         self.sched_stack.activated.connect(self._mark_sched_user_modified)
         exec_form.addRow("Agent Stack:", self.sched_stack)
+        self._sched_agents = {}
+        self.sched_agents_button = QPushButton("Choose agents and models…")
+        self.sched_agents_button.clicked.connect(self._choose_schedule_agents)
+        exec_form.addRow("Roles:", self.sched_agents_button)
 
         self.sched_mode = QComboBox()
         self.sched_mode.addItem("Local (runs privately on your PC)", "local")
@@ -4933,9 +5063,10 @@ class HarnessMainWindow(QMainWindow):
 
         self.sched_window_lbl = QLabel("Background Window:")
         self.sched_window_mode = QComboBox()
+        self.sched_window_mode.addItem("OpenCode UI (interactive)", "open")
+        self.sched_window_mode.addItem("Terminal (live text output)", "terminal")
         self.sched_window_mode.addItem("Hidden (no window — background log only)", "hidden")
-        self.sched_window_mode.addItem("Minimized (open agent window minimized)", "minimized")
-        self.sched_window_mode.addItem("Open (show visible agent window)", "open")
+        self.sched_window_mode.addItem("Minimized (terminal)", "minimized")
         self.sched_window_mode.activated.connect(self._mark_sched_user_modified)
         exec_form.addRow(self.sched_window_lbl, self.sched_window_mode)
 
@@ -5099,6 +5230,7 @@ class HarnessMainWindow(QMainWindow):
             "project": self._resolve_sched_project_path(),
             "prompt": self.sched_prompt.toPlainText().replace("\r\n", "\n").replace("\r", "\n").strip(),
             "stack": str(self.sched_stack.currentData() or hsched.DEFAULT_STACK),
+            "agents": self._sched_agents,
             "mode": str(self.sched_mode.currentData() or hsched.DEFAULT_MODE),
             "exec_mode": str(self.sched_exec_mode.currentData() or hsched.DEFAULT_EXEC_MODE),
             "run_when": str(self.sched_run_when.currentData() or hsched.DEFAULT_RUN_WHEN),
@@ -5225,8 +5357,35 @@ class HarnessMainWindow(QMainWindow):
             return "api"
         return "local"
 
+    def _choose_schedule_agents(self) -> None:
+        spec = hc.get_all_stacks().get(self.sched_stack.currentData())
+        if not spec:
+            QMessageBox.warning(self, "Missing stack", "Select an available stack first.")
+            return
+        dlg = ScheduleAgentsDialog(self, spec, self._sched_agents, self.sched_mode.currentData(),
+                                   self.sched_api_profile.currentData() or "")
+        if dlg.exec() == QDialog.Accepted:
+            selected = dlg.selection()
+            try:
+                effective = hc.scheduled_stack(spec, {**self._sched_current_state(), "agents": selected})
+            except hc.StackError as exc:
+                QMessageBox.warning(self, "Select an API profile", str(exc))
+            else:
+                recommended = self._sched_recommended_mode(effective)
+                if recommended and recommended != self.sched_mode.currentData():
+                    # Changing modes can silently change inherited routes on stock stacks.
+                    for name, choice in selected.items():
+                        if choice["route"] == "inherit" and "agent_models" not in spec:
+                            choice["route"] = effective["agent_models"][name]
+                    self._sched_set_combo_data(self.sched_mode, recommended)
+            self._sched_agents = selected
+            self._on_sched_mode_changed()
+            self._mark_sched_user_modified()
+        dlg.deleteLater()
+
     def _on_sched_stack_changed(self) -> None:
         if not self._sched_guarding:
+            self._sched_agents = {}
             sid = str(self.sched_stack.currentData() or hsched.DEFAULT_STACK)
             spec = hc.get_all_stacks().get(sid, {})
             recommended = self._sched_recommended_mode(spec)
@@ -5243,31 +5402,23 @@ class HarnessMainWindow(QMainWindow):
         mode = self.sched_mode.currentData() or "local"
         sid = str(self.sched_stack.currentData() or hsched.DEFAULT_STACK)
         spec = hc.get_all_stacks().get(sid, {})
-        main_roles = [r for r in spec.get("active_agents", []) if r not in UTILITY_ROLES]
+        members = self._sched_agents or spec.get("active_agents", ())
+        self.sched_agents_button.setText(f"Choose agents and models… ({len(members)} selected)")
+        self.sched_agents_button.setToolTip(", ".join(members))
+        main_roles = [r for r in members if r not in UTILITY_ROLES]
         is_solo = sid == "solo" or (bool(spec) and len(main_roles) <= 1)
-        explicit = "agent_models" in spec
-        uses_local = (
-            any(spec["agent_models"].get(a, "local") == "local" for a in spec.get("active_agents", ()))
-            if explicit
-            else mode != "cloud"
+        defaults = hc.resolve_effective_routes(spec, mode)["routes"] if spec else {}
+        inherited = [name for name in members if self._sched_agents.get(name, {}).get("route", "inherit") == "inherit"]
+        uses_local = any(defaults.get(name) == "local" for name in inherited) or any(
+            choice["route"] == "local" for choice in self._sched_agents.values()
         )
-
+        uses_profile = "agent_models" not in spec and any(
+            defaults.get(name, "").startswith("api:") for name in inherited
+        )
         self.sched_local_model.setEnabled(mode != "cloud" and uses_local)
-        self.sched_local_model.setToolTip(
-            "Disabled in Cloud API mode — all agents use your saved Cloud API profile."
-            if mode == "cloud"
-            else (
-                "Disabled — every agent in this custom stack uses a Cloud API route."
-                if explicit and not uses_local
-                else "Local GGUF model to use (optional override)."
-            )
-        )
-        self.sched_api_profile.setEnabled(mode != "local" and not explicit)
-        self.sched_api_profile.setToolTip(
-            "Disabled in Local mode."
-            if mode == "local"
-            else ("Managed per-agent by this custom stack." if explicit else "Saved API profile to use (optional override).")
-        )
+        self.sched_local_model.setToolTip("GGUF model shared by roles set to Local.")
+        self.sched_api_profile.setEnabled(mode != "local" and uses_profile)
+        self.sched_api_profile.setToolTip("Default API profile for roles without a model override.")
         if is_solo:
             self.sched_exec_mode.blockSignals(True)
             self._sched_set_combo_data(self.sched_exec_mode, "focused")
@@ -5406,6 +5557,7 @@ class HarnessMainWindow(QMainWindow):
 
         # Keep the revision displayed in the form even if the table refreshes while dirty.
         self._sched_original = entry
+        self._sched_agents = (entry or {}).get("agents", {})
         if entry is None:
             self._sched_editing_id = ""
             self._sched_id_edited = False
@@ -5430,7 +5582,7 @@ class HarnessMainWindow(QMainWindow):
             self._sched_set_combo_data(self.sched_mode, hsched.DEFAULT_MODE)
             self._sched_set_combo_data(self.sched_exec_mode, hsched.DEFAULT_EXEC_MODE)
             self._sched_set_combo_data(self.sched_run_when, hsched.DEFAULT_RUN_WHEN)
-            self._sched_set_combo_data(self.sched_window_mode, hsched.DEFAULT_WINDOW_MODE)
+            self._sched_set_combo_data(self.sched_window_mode, "open")
             self._sched_set_combo_data(self.sched_local_model, "")
             self._sched_set_combo_data(self.sched_api_profile, "")
             self.sched_timeout.setValue(hsched.DEFAULT_TIMEOUT_MINUTES)
@@ -5620,7 +5772,9 @@ class HarnessMainWindow(QMainWindow):
             elif entry.get("window_mode") == "minimized":
                 when_text += " (minimized)"
             elif entry.get("window_mode") == "open":
-                when_text += " (open)"
+                when_text += " (OpenCode UI)"
+            elif entry.get("window_mode") == "terminal":
+                when_text += " (terminal)"
             when_item = QTableWidgetItem(when_text)
             nxt = self._sched_next_runs.get(sid)
             if nxt:
@@ -5838,6 +5992,7 @@ class HarnessMainWindow(QMainWindow):
             "project": self._resolve_sched_project_path(),
             "prompt": self.sched_prompt.toPlainText(),
             "stack": str(self.sched_stack.currentData() or hsched.DEFAULT_STACK),
+            "agents": self._sched_agents,
             "mode": str(self.sched_mode.currentData() or hsched.DEFAULT_MODE),
             "exec_mode": str(self.sched_exec_mode.currentData() or hsched.DEFAULT_EXEC_MODE),
             "run_when": str(self.sched_run_when.currentData() or hsched.DEFAULT_RUN_WHEN),
@@ -5847,16 +6002,17 @@ class HarnessMainWindow(QMainWindow):
             "timeout_minutes": self.sched_timeout.value(),
             "max_steps": self.sched_max_steps.value(),
         }
-        allowed_stacks = set(hc.get_all_stacks().keys())
+        stacks = hc.get_all_stacks()
+        allowed_stacks = set(stacks)
         try:
             if existing:
                 entry["revision"] = existing["revision"]
             validated = hsched.validate_schedule(entry, allowed_stacks=allowed_stacks)
+            spec = hc.scheduled_stack(stacks[validated["stack"]], validated)
         except ValueError as exc:
             QMessageBox.warning(self, "Invalid Schedule", str(exc))
             return
 
-        spec = hc.get_all_stacks().get(validated["stack"], {})
         if "agent_models" in spec:
             route_info = hc.resolve_effective_routes(
                 spec,
@@ -5868,9 +6024,9 @@ class HarnessMainWindow(QMainWindow):
                 QMessageBox.warning(
                     self,
                     "Stack / Run Mode Conflict",
-                    "This custom stack's per-agent routes conflict with the selected Run Mode:\n\n"
+                    "Check the selected agents and their model settings:\n\n"
                     + "\n".join(f"• {c}" for c in route_info["conflicts"])
-                    + "\n\nAdjust Run Mode (Local / Hybrid API / Cloud API) or fix the custom stack's API profiles before saving.",
+                    + "\n\nAdjust Run Mode (Local / Hybrid API / Cloud API) or update the API profiles in Choose agents and models.",
                 )
                 return
 
@@ -5982,7 +6138,7 @@ class HarnessMainWindow(QMainWindow):
         saved_entry = hsched.get_schedule(sid) or {}
         run_when = str(saved_entry.get("run_when") or hsched.DEFAULT_RUN_WHEN)
         window_mode = str(saved_entry.get("window_mode") or hsched.DEFAULT_WINDOW_MODE)
-        use_visible_window = run_when == "background" and window_mode in ("open", "minimized")
+        use_visible_window = run_when == "background" and window_mode in hsched.VISIBLE_WINDOW_MODES
 
         run_args = ["schedule", "run", sid, "--force"]
         if not use_visible_window:
@@ -5991,8 +6147,9 @@ class HarnessMainWindow(QMainWindow):
         self.sched_log_view.clear()
         self._sched_append_log_text(f"$ harness schedule run {sid}\n")
         if use_visible_window:
+            window_label = {"open": "OpenCode UI", "terminal": "terminal", "minimized": "minimized terminal"}[window_mode]
             self._sched_append_log_text(
-                f"Opening {window_mode} agent terminal window for '{sid}'...\n"
+                f"Opening {window_label} for '{sid}'...\n"
                 "Click 'Stop Run' anytime to cancel.\n\n"
             )
         self.sched_last_run_label.setText(f"Status: running ({sid})...")

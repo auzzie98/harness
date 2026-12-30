@@ -3138,7 +3138,7 @@ def _build_config(target_dir: Path, spec: dict, local_model: Optional[dict],
             profiles = _stack_profiles(spec)
         keys = {}
         for agent, profile in profiles.items():
-            key = keys.setdefault(profile["id"], f"cloud_{len(keys)}")
+            key = keys.setdefault((profile["id"], profile["model"]), f"cloud_{len(keys)}")
             if key not in providers:
                 env_name = f"HARNESS_{key.upper()}_API_KEY"
                 secrets[env_name] = profile["api_key"]
@@ -3527,6 +3527,81 @@ class _ScheduleCancelled(BaseException):
     """Raised on SIGTERM to cancel a scheduled run cleanly."""
 
 
+def _opencode_ui_result(db: Path, session_id: str) -> Optional[tuple[int, str]]:
+    """Read only the scheduled root session. Tool calls and idle subagents don't end a cycle."""
+    if not db.is_file():
+        return None
+    with contextlib.closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=0.25)) as conn:
+        row = conn.execute(
+            "SELECT type, CASE WHEN type='idle' THEN data END FROM session_message "
+            "WHERE session_id=? ORDER BY seq DESC LIMIT 1",
+            (session_id,),
+        ).fetchone()
+        if not row or row[0] != "idle":
+            return None
+        idle = json.loads(row[1])
+        if idle["outcome"] == "interrupted":
+            return 130, "OpenCode session interrupted."
+        if idle["outcome"] != "succeeded":
+            error = idle.get("error") or {}
+            return 1, f"OpenCode failed: {error.get('message') or idle['outcome']}"
+        parts = conn.execute(
+            "SELECT data FROM session_part WHERE message_id=("
+            "SELECT id FROM session_message WHERE session_id=? AND type='assistant' ORDER BY seq DESC LIMIT 1"
+            ") AND type='text' ORDER BY ordinal", (session_id,),
+        )
+        return 0, "\n".join(json.loads(part)["text"] for part, in parts) or "OpenCode session completed."
+
+
+def _run_scheduled_ui(cmd: list[str], cwd: str, env: dict[str, str], session_id: str,
+                      timeout_seconds: Optional[float], log_file: Optional[Path]) -> int:
+    """Give OpenCode the terminal until its initial turn ends, then return to the scheduler."""
+    started = time.monotonic()
+    deadline = started + timeout_seconds if timeout_seconds else math.inf
+    db = default_opencode_db_path()
+    if env.get("XDG_DATA_HOME"):
+        db = Path(env["XDG_DATA_HOME"]).resolve() / "opencode" / "opencode.db"
+    kwargs = {} if hs.IS_WINDOWS else {"start_new_session": True}
+    proc = subprocess.Popen(cmd, cwd=cwd, env=env, **kwargs)
+    try:
+        while True:
+            try:
+                result = _opencode_ui_result(db, session_id)
+            except sqlite3.OperationalError as exc:
+                if "locked" in str(exc) or ("no such table" in str(exc) and time.monotonic() - started < 10):
+                    result = None
+                else:
+                    raise
+            if result is not None:
+                rc, message = result
+                break
+            if proc.poll() is not None:
+                rc = 130 if proc.returncode in (0, 130, -signal.SIGINT) else 1
+                message = "OpenCode closed before the scheduled turn finished."
+                break
+            if time.monotonic() >= deadline:
+                rc, message = 124, "[TIMEOUT] OpenCode session exceeded the scheduled time limit."
+                break
+            time.sleep(0.3)
+    except (KeyboardInterrupt, _ScheduleCancelled):
+        rc, message = 130, "[CANCELLED] Scheduled task cancelled."
+    except (sqlite3.Error, ValueError, KeyError, TypeError, AttributeError) as exc:
+        rc, message = 1, f"Cannot read OpenCode v2 session status ({exc}). Select Terminal for text output."
+    finally:
+        # Let the TUI restore the terminal and shut down its private server first.
+        if not hs.IS_WINDOWS and proc.poll() is None:
+            with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                proc.terminate()
+                proc.wait(timeout=1)
+        hw.stop_process_tree(proc, timeout=1)
+    safe = hsched.redact_output(message)
+    if log_file is not None:
+        with _open_private_log_append(log_file) as fh:
+            hsched.write_log(fh, safe + "\n")
+    print("\n".join(_strip_control(line) for line in safe.splitlines()), flush=True)
+    return rc
+
+
 def _run_opencode_headless(
     cmd: list[str],
     cwd: str,
@@ -3704,6 +3779,9 @@ def _run_opencode(target_dir: Path, cfg_json: str, api_key: str, execution_mode:
         env["HARNESS_SCHEDULE_RUN_ID"] = str((schedule_meta or {}).get("id", "manual"))
     _set_terminal_title(f"Harness — {target_dir.name}")
 
+    cmd = [str(opencode_bin)]
+    if hs.IS_WINDOWS and opencode_bin.suffix.lower() in (".cmd", ".bat"):
+        cmd = ["cmd.exe", "/c", *cmd]
     if prompt is not None:
         if infinite_mode:
             trigger = (
@@ -3713,14 +3791,8 @@ def _run_opencode(target_dir: Path, cfg_json: str, api_key: str, execution_mode:
             )
         else:
             trigger = "Execute the scheduled task described in your instructions and provide a concise final report."
-        if hs.IS_WINDOWS and opencode_bin.suffix.lower() in (".cmd", ".bat"):
-            cmd = ["cmd.exe", "/c", str(opencode_bin), "run", "--standalone", trigger]
-        else:
-            cmd = [str(opencode_bin), "run", "--standalone", trigger]
-    elif hs.IS_WINDOWS and opencode_bin.suffix.lower() in (".cmd", ".bat"):
-        cmd = ["cmd.exe", "/c", str(opencode_bin), "--standalone"]
     else:
-        cmd = [str(opencode_bin), "--standalone"]
+        cmd.append("--standalone")
 
     label = EXECUTION_MODES[execution_mode]["label"]
     detail = f"{slots} usable local slot{'s' if slots != 1 else ''}" if slots else "cloud only"
@@ -3752,6 +3824,8 @@ def _run_opencode(target_dir: Path, cfg_json: str, api_key: str, execution_mode:
                 f"- **Started (UTC):** `{now_utc}`",
                 f"- **Project Directory:** `{target_dir}`",
             ]
+            if meta.get("agents"):
+                task_lines.append("Only use these selected stack agents: " + ", ".join(meta["agents"]))
             if infinite_mode:
                 task_lines.append(f"- **Cycle:** `#{max(1, cycle_number)}` (continuous until owner stops)")
             task_lines.extend([
@@ -3804,8 +3878,14 @@ def _run_opencode(target_dir: Path, cfg_json: str, api_key: str, execution_mode:
                 rdir = prepare_runtime_config_dir(WORKSPACE)
                 env["OPENCODE_CONFIG_DIR"] = str(rdir)
             try:
+                if (schedule_meta and schedule_meta.get("window_mode") == "open"
+                        and schedule_meta.get("run_when", "background") == "background"
+                        and sys.stdin.isatty() and sys.stdout.isatty()):
+                    session_id = "ses_" + secrets.token_hex(13)
+                    ui_cmd = cmd + ["--standalone", "--session", session_id, "--prompt", trigger]
+                    return _run_scheduled_ui(ui_cmd, run_cwd, env, session_id, timeout_seconds, log_file)
                 return _run_opencode_headless(
-                    cmd,
+                    [*cmd, "run", "--standalone", trigger],
                     run_cwd,
                     env,
                     timeout_seconds=timeout_seconds,
@@ -3938,7 +4018,7 @@ def init_target_dir_for_cli(cli_target_dir: str) -> Path:
     return cwd
 
 
-def probe_api_models(base_url: str, api_key: str) -> tuple[bool, list[str], str]:
+def probe_api_models(base_url: str, api_key: str, *, limit: Optional[int] = 25) -> tuple[bool, list[str], str]:
     """Test an OpenAI-compatible API endpoint via GET /models."""
     if not is_valid_http_url(base_url):
         return (False, [], "Invalid URL")
@@ -3973,7 +4053,7 @@ def probe_api_models(base_url: str, api_key: str) -> tuple[bool, list[str], str]
                     if mid not in models and not _has_control_chars(mid):
                         models.append(mid)
     models.sort()
-    return (True, models[:25], f"Connected ({len(models)} model(s) listed)")
+    return (True, models[:limit], f"Connected ({len(models)} model(s) listed)")
 
 
 def configure_api_wizard(existing_profile: Optional[dict] = None) -> Optional[dict]:
@@ -4411,6 +4491,36 @@ def _resolve_scheduled_api_profile(query: str) -> Optional[dict]:
     return get_active_api_profile()
 
 
+def scheduled_stack(spec: dict, schedule: dict) -> dict:
+    """Resolve schedule-specific role choices without changing the shared stack."""
+    choices = schedule.get("agents")
+    if not choices:
+        return spec
+    unknown = set(choices).difference(spec["active_agents"])
+    if unknown:
+        raise StackError("Agents unavailable in this stack: " + ", ".join(sorted(unknown)))
+    if spec["default_agent"] not in choices:
+        raise StackError(f"Keep the primary agent {spec['default_agent']} selected.")
+    active = tuple(a for a in spec["active_agents"] if a in choices)
+    routes = {}
+    profile = None
+    for name in active:
+        route = choices[name]["route"]
+        if route == "inherit":
+            if "agent_models" in spec:
+                route = spec["agent_models"][name]
+            elif schedule["mode"] == "cloud" or (schedule["mode"] == "api" and name in spec["api_agents"]):
+                profile = profile or _resolve_scheduled_api_profile(schedule.get("api_profile", ""))
+                if not profile:
+                    raise StackError(f"Select a saved API profile for {name}.")
+                route = "api:" + profile["id"]
+            else:
+                route = "local"
+        routes[name] = route
+    return {**spec, "active_agents": active, "agent_models": routes,
+            "api_agents": tuple(a for a in active if routes[a].startswith("api:"))}
+
+
 def _read_log_tail_redacted(path: Path, lines: int = 20) -> str:
     try:
         text = path.read_text(encoding="utf-8", errors="replace")
@@ -4546,7 +4656,8 @@ def _run_schedule(schedule_id: str, dry_run: bool, force: bool, in_window: bool,
 
     stack = schedule["stack"]
     try:
-        spec = get_all_stacks()[stack]
+        original_spec = get_all_stacks()[stack]
+        spec = scheduled_stack(original_spec, schedule)
     except (StackError, KeyError, ValueError) as exc:
         hs.notice(f"ERROR: Invalid stack '{stack}' for schedule '{schedule_id}': {exc}", file=sys.stderr)
         return 1
@@ -4590,14 +4701,15 @@ def _run_schedule(schedule_id: str, dry_run: bool, force: bool, in_window: bool,
             hs.field("API Profile", schedule["api_profile"])
         hs.field("Limits", f"timeout={schedule['timeout_minutes']}m, max_steps={schedule['max_steps']}")
         hs.field("Routes", ", ".join(f"{a}={r}" for a, r in route_info["routes"].items()))
+        for agent, choice in schedule.get("agents", {}).items():
+            if choice.get("model"):
+                hs.field(agent, choice["model"])
         if route_info["conflicts"]:
             hs.notice("WARNING: " + " ".join(route_info["conflicts"]), file=sys.stderr)
         opencode_bin = hs.find_opencode()
         exe_label = str(opencode_bin) if opencode_bin else "opencode"
-        hs.field(
-            "Command",
-            f'{exe_label} run --standalone "Execute the scheduled task described in your instructions..."',
-        )
+        command = "--standalone --session <new> --prompt" if window_mode == "open" and run_when == "background" else "run --standalone"
+        hs.field("Command", f'{exe_label} {command} "Execute the scheduled task described in your instructions..."')
         return 0
 
     if not approved:
@@ -4650,7 +4762,7 @@ def _run_schedule(schedule_id: str, dry_run: bool, force: bool, in_window: bool,
     if not hsched.is_once_due_today(timing):
         print(f"Skipping one-shot task '{schedule_id}': scheduled for {timing['date']}, not today.")
         return 0
-    if (run_when == "background" and window_mode in ("open", "minimized")
+    if (run_when == "background" and window_mode in hsched.VISIBLE_WINDOW_MODES
             and not in_window and not sys.stdout.isatty()):
         token = secrets.token_hex(16)
         hsched.record_run_start(schedule_id, os.getpid(), None, status="launching", launch_token=token)
@@ -4775,6 +4887,10 @@ def _run_schedule(schedule_id: str, dry_run: bool, force: bool, in_window: bool,
         if "agent_models" in spec:
             index = _profile_index(saved_profiles)
             profiles = {a: index[r[4:].casefold()] for a, r in route_info["routes"].items() if r.startswith("api:")}
+            for name, profile in profiles.items():
+                model = schedule.get("agents", {}).get(name, {}).get("model")
+                if model:
+                    profiles[name] = {**profile, "model": model}
             run_spec = {**spec, "agent_models": route_info["routes"], "api_agents": tuple(profiles)}
             local_model = None
             ctx_per_slot = None
@@ -4802,7 +4918,7 @@ def _run_schedule(schedule_id: str, dry_run: bool, force: bool, in_window: bool,
                 profile.get("model", ""), profile.get("base_url", ""), profile.get("name", ""),
             )
 
-        if get_all_stacks().get(stack) != spec:
+        if get_all_stacks().get(stack) != original_spec:
             raise RuntimeError(f"Stack '{stack}' changed or was deleted during launch.")
         if hsched.get_schedule(schedule_id) != schedule or (not force and not hsched.is_scheduler_enabled()):
             raise RuntimeError("Schedule changed or paused during launch.")
@@ -4932,7 +5048,9 @@ def _run_schedule(schedule_id: str, dry_run: bool, force: bool, in_window: bool,
                 if run_when == "session_only" and not force and not hsched.has_active_session():
                     _log_message("[STOPPED] Active Harness session ended; ending Infinite Mode.")
                     break
-                schedule = latest
+                if latest != schedule:
+                    _log_message("[STOPPED] Schedule changed. Restart to load the new settings.")
+                    break
 
                 _log_message(
                     f"=== Infinite Mode: Cycle #{cycle_num} finished (exit {cycle_rc}). "
@@ -7292,7 +7410,7 @@ def _add_schedule_wizard() -> None:
     window_mode = hsched.DEFAULT_WINDOW_MODE
     if run_when == "background":
         raw_win = _read_prompt(
-            f"Background window (hidden/minimized/open) [{hsched.DEFAULT_WINDOW_MODE}]: "
+            f"Background window (open=OpenCode UI/terminal/minimized/hidden) [{hsched.DEFAULT_WINDOW_MODE}]: "
         ).strip().lower()
         window_mode = raw_win or hsched.DEFAULT_WINDOW_MODE
     try:
@@ -7381,7 +7499,7 @@ def _edit_schedule_wizard(sid: str) -> None:
     cur_win = existing["window_mode"] if run_when == cur_run_when else hsched.DEFAULT_WINDOW_MODE
     window_mode = hsched.DEFAULT_WINDOW_MODE
     if run_when == "background":
-        raw_win = _read_prompt(f"Background window (hidden/minimized/open) [{cur_win}]: ").strip().lower()
+        raw_win = _read_prompt(f"Background window (open=OpenCode UI/terminal/minimized/hidden) [{cur_win}]: ").strip().lower()
         window_mode = raw_win or cur_win
     enabled = _confirm(
         f"Enabled? [{'Y/n' if existing['enabled'] else 'y/N'}]: ",
@@ -7405,6 +7523,8 @@ def _edit_schedule_wizard(sid: str) -> None:
             "timeout_minutes": int(raw_timeout) if raw_timeout else existing["timeout_minutes"],
             "max_steps": int(raw_steps) if raw_steps else existing["max_steps"],
         }
+        if stack != existing["stack"]:
+            updated.pop("agents", None)
         saved, result = hsched.save_and_sync(updated, harness_cli_path=WORKSPACE / "bin" / "harness_cli.py")
         print(f"Updated schedule '{saved['id']}'.")
         hsched._print_sync_result(result)
