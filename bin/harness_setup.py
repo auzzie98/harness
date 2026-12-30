@@ -88,6 +88,8 @@ def _save_harness_env_key(key: str, value: str) -> None:
     Holds the same cross-process lock as harness_cli.update_env_vars() so a concurrent
     Settings save cannot be overwritten by this read-modify-write (issue #30).
     """
+    if not isinstance(key, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
+        raise ValueError(f"Invalid environment variable name: {key!r}")
     if any(not isinstance(item, str) or re.search(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]", item)
            for item in (key, value)):
         raise ValueError("Environment keys and values must be single-line text without control characters")

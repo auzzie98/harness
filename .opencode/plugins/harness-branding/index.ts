@@ -25,12 +25,84 @@ function isProtectedName(value: unknown): boolean {
   return /^id_(rsa|ed25519|ecdsa|dsa)($|\.)/.test(name) || /\.(pem|key|p12|pfx|jks)$/.test(name)
 }
 
+// Canonical secret names a glob might be spelling indirectly (classes, "?", "*").
+const SECRET_PROBES = [
+  ".env", ".env.local", ".env.production", ".envrc", "credentials.json", ".netrc", ".npmrc", ".pypirc",
+  "service-account.json", "service_account.json", "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa",
+  "a.pem", "a.key", "a.p12", "a.pfx", "a.jks",
+]
+const SECRET_DIR_PROBES: [string, string][] = [[".aws", "credentials"], [".aws", "config"], [".docker", "config.json"]]
+// A glob that also matches ordinary files ("*", "*.json") is not aimed at secrets; results are filtered later.
+const BENIGN_PROBES = [
+  "package.json", "tsconfig.json", "config.json", "index.ts", "identity.ts", "main.py", "app.js", "README.md",
+  "notes.txt", "data.csv", "setup.py", "server.js", "styles.css", "config.yaml", "Makefile", ".gitignore", ".editorconfig", ".eslintrc", "id_rsa.pub",
+]
+const BRACE_LIMIT = 4096
+
+function globRegex(glob: string): RegExp | null {
+  const g = glob.replace(/\*+/g, "*")
+  if (g.split("*").length > 12) return null
+  const escape = (c: string) => c.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+  let out = ""
+  for (let i = 0; i < g.length; i++) {
+    const c = g[i]
+    const close = c === "[" ? g.indexOf("]", i + 2) : -1
+    if (c === "*") out += ".*"
+    else if (c === "?") out += "."
+    else if (close > 0) {
+      let body = g.slice(i + 1, close)
+      const negated = body[0] === "!" || body[0] === "^"
+      if (negated) body = body.slice(1)
+      out += `[${negated ? "^" : ""}${body.replace(/[\\[\]^]/g, "\\$&")}]`
+      i = close
+    } else if (c === "\\" && i + 1 < g.length) out += escape(g[++i])
+    else out += escape(c)
+  }
+  try {
+    return new RegExp(`^${out}$`, "i")
+  } catch {
+    return null
+  }
+}
+
+function probeGlob(glob: string): boolean {
+  const segments = glob.split("/").filter(Boolean)
+  const last = segments.pop()
+  if (!last) return false
+  const name = globRegex(last)
+  if (!name) return false
+  if (SECRET_PROBES.some((p) => name.test(p)) && !BENIGN_PROBES.some((p) => name.test(p))) return true
+  const last2 = segments.pop()
+  const parent = last2 ? globRegex(last2) : null
+  return !!parent && !parent.test("src") && SECRET_DIR_PROBES.some(([d, n]) => parent.test(d) && name.test(n))
+}
+
+// Every brace alternative, or null when there are too many to check (callers deny).
+function expandBraces(value: string): string[] | null {
+  const done: string[] = []
+  const queue = [value]
+  while (queue.length) {
+    const next = queue.pop() as string
+    const brace = next.match(/\{([^{}]*)\}/)
+    if (!brace) {
+      done.push(next)
+      continue
+    }
+    for (const alt of brace[1].split(",")) queue.push(next.replace(brace[0], () => alt))
+    if (queue.length + done.length > BRACE_LIMIT) return null
+  }
+  return done
+}
+
 // Does a glob (pattern / include / shell word) aim at secret files?
 function isProtectedGlob(value: unknown): boolean {
   if (typeof value !== "string" || !value.trim()) return false
-  const brace = value.match(/\{([^{}]*)\}/)
-  if (brace) return brace[1].split(",").slice(0, 32).some((alt) => isProtectedGlob(value.replace(brace[0], () => alt)))
-  return isProtectedName(value.replace(/[*?]/g, "")) || isProtectedName(value.replace(/[*?]+/g, "x"))
+  const alternatives = expandBraces(value.trim())
+  if (!alternatives) return true
+  return alternatives.some((alt) => {
+    const plain = alt.replace(/\[([^\]!^])\]/g, "$1")
+    return isProtectedName(plain.replace(/[*?]/g, "")) || isProtectedName(plain.replace(/[*?]+/g, "x")) || probeGlob(alt)
+  })
 }
 
 function expandPath(value: string, base: string): string {
@@ -67,13 +139,24 @@ function isProtectedPath(value: unknown, base: string): boolean {
 
 const KEY_BLOCK_IN_FILE = /-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----\r?\n(?:[A-Za-z-]+: .*\r?\n)*\r?\n?[A-Za-z0-9+\/=]{16,}/
 
+const SCAN_CHUNK = 1024 * 1024
+const SCAN_OVERLAP = 512
+const SCAN_LIMIT = 16 * SCAN_CHUNK
+
 function holdsPrivateKey(path: string): boolean {
   let fd: number | undefined
   try {
-    if (!statSync(path).isFile()) return false
+    const stat = statSync(path)
+    if (!stat.isFile()) return false
     fd = openSync(path, "r")
-    const buf = Buffer.alloc(1024 * 1024)
-    return KEY_BLOCK_IN_FILE.test(buf.toString("utf8", 0, readSync(fd, buf, 0, buf.length, 0)))
+    const buf = Buffer.alloc(Math.min(SCAN_CHUNK, stat.size + 1))
+    // Overlapping chunks so a header straddling a boundary is still seen.
+    for (let at = 0; at < SCAN_LIMIT; at += SCAN_CHUNK - SCAN_OVERLAP) {
+      const size = readSync(fd, buf, 0, buf.length, at)
+      if (KEY_BLOCK_IN_FILE.test(buf.toString("utf8", 0, size))) return true
+      if (size < buf.length) break
+    }
+    return false
   } catch {
     return false
   } finally {
@@ -97,15 +180,25 @@ function loadKeyLiterals(): string[] {
   return [...keys].filter((k) => k.length >= 6 && k !== "PASTE_YOUR_KEY_HERE")
 }
 
+const COUNTERS =
+  "max min input output prompt completion reasoning total num context ctx cache cached thought thinking budget used limit"
+    .split(" ").map((w) => `(?<!${w}[_-])`).join("")
 const SECRET_WORD =
-  "(?:api[_-]?key|secret[_-]?access[_-]?key|secret[_-]?key|private[_-]?key|access[_-]?key|client[_-]?secret|secret|password|passwd|credentials?" +
-  "|(?:access|refresh|auth|session)[_-]?token" +
-  "|(?<=[_-])(?<!max_)(?<!input_)(?<!output_)(?<!prompt_)(?<!completion_)(?<!reasoning_)(?<!total_)(?<!num_)(?:token|cred|pwd|pass))"
+  "(?:api[_-]?key|secret[_-]?access[_-]?key|secret[_-]?key|private[_-]?key|access[_-]?key|client[_-]?secret|secret|password|passwd|pwd|credentials?" +
+  "|(?:access|refresh|auth|session|service|bearer)[_-]?token" +
+  "|(?<=[_-])" + COUNTERS + "(?:token|cred|pass))"
+const BARE = "[^\\s\"'`,;(){}\\[\\]<>]"
 const ASSIGNMENT = new RegExp(
   "(?<![A-Za-z0-9_-])([A-Za-z0-9_-]{0,64}?" + SECRET_WORD + ")([\"']?[ \\t]*[:=][ \\t]*)" +
-    "(?:([\"'])([^\"'\\r\\n]{3,})\\3|([^\\s\"'`,;(){}\\[\\]<>]{3,})(?![(\\[{]))",
+    "(?:([\"'])([^\"'\\r\\n]+)\\3|(" + BARE + "+)(?!" + BARE + "|[(\\[{]))",
   "gi",
 )
+// Field names that always hold a secret, whatever the value looks like.
+const UNAMBIGUOUS =
+  /(?:api[_-]?key|secret[_-]?access[_-]?key|secret[_-]?key|private[_-]?key|(?:access|refresh|auth|session|service|bearer)[_-]?token|client[_-]?secret|password|passwd|pwd|[_-](?:secret|token|credential))$/i
+// Type annotations and references to other variables are code, not secrets.
+const CODE_VALUE =
+  /^(?:str|string|int|bool|boolean|bytes|number|any|never|object|optional|secretstr|required|[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+|(?:[A-Za-z]+_)*(?:key|token|secret|password|passwd))$/i
 
 const SECRET_PATTERNS: [RegExp, string][] = [
   [/-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----(?:[\s\S]{0,20000}?-----END [A-Z0-9 ]{0,40}PRIVATE KEY-----|(?:\s*(?:Line \d+: |\d+: )?[A-Za-z0-9+\/=]{16,})*)/g, "[REDACTED]"],
@@ -124,8 +217,14 @@ function redactSecrets(text: string, keys: string[]): string {
   return out.replace(ASSIGNMENT, (all, name, sep, quote, quoted, bare) => {
     const value: string = quoted ?? bare
     if (value.startsWith("$") || value.startsWith("[REDACTED") || /^(null|none|true|false|undefined)$/i.test(value)) return all
-    // Unquoted values are usually code; only ENV_STYLE names or digit-bearing literals count.
-    if (bare !== undefined && !/^[A-Z0-9_]+$/.test(name) && !(/\d/.test(bare) && !bare.includes("."))) return all
+    if (UNAMBIGUOUS.test(name)) {
+      if (!/[A-Za-z0-9]/.test(value)) return all
+      if (bare !== undefined && (value === name || CODE_VALUE.test(value) || (/pwd$/i.test(name) && /^[\/~]/.test(value)))) return all
+    } else {
+      if (value.length < 3) return all
+      // Unquoted values are usually code; only ENV_STYLE names or digit-bearing literals count.
+      if (bare !== undefined && !/^[A-Z0-9_]+$/.test(name) && !(/\d/.test(bare) && !bare.includes("."))) return all
+    }
     return quote ? `${name}${sep}${quote}[REDACTED]${quote}` : `${name}${sep}[REDACTED]`
   })
 }
@@ -143,26 +242,329 @@ function redactDeep(value: any, keys: string[], depth = 0): any {
 const HARNESS_TOOLS = ["harness-doc", "session-trace"]
 const ENV_DUMP = /(?:^|[;&|(\n`])\s*(?:printenv\b|(?:env(?:\s+-0|\s+--null)?|set|export(?:\s+-p)?|declare\s+-[px]+|compgen\s+-[ev])\s*(?=$|[;&|)>\n`]))|\/proc\/[^\s\/]+\/environ|\$\{?!?(?:CLOUD_CODER_API_KEY|HARNESS_CLOUD_)/
 
-function checkShellCommand(command: string, cwd: string): void {
+type Word = { value: string; raw: string; brace: boolean; dynamic: boolean }
+type Token = Word | { op: string }
+type ShellState = { cwd: string; prev: string; uncertain: boolean; extra: string[] }
+type ShellRun = { base: string; pathChanged: boolean; usesTool: boolean }
+
+// Just enough shell lexing: quotes, backslashes, operators and substitutions.
+function lexShell(src: string): { tokens: Token[]; substitutions: string[] } {
+  const tokens: Token[] = []
+  const substitutions: string[] = []
+  let word: Word | null = null
+  let inTick = false
+  const heredocs: string[] = []
+  let heredocNext = false
+  const current = (): Word => (word ??= { value: "", raw: "", brace: false, dynamic: false })
+  const add = (value: string, raw = value) => {
+    const w = current()
+    w.value += value
+    w.raw += raw
+  }
+  const flush = () => {
+    if (word && heredocNext) {
+      heredocs.push(word.value)
+      heredocNext = false
+    }
+    if (word) tokens.push(word)
+    word = null
+  }
+  // Command substitution inside double quotes still runs.
+  const substitution = (at: number) => {
+    if (src[at] === "`") {
+      const end = src.indexOf("`", at + 1)
+      substitutions.push(src.slice(at + 1, end < 0 ? src.length : end))
+    } else if (src[at] === "$" && src[at + 1] === "(") {
+      let depth = 1
+      let end = at + 2
+      for (; end < src.length; end++) {
+        if (src[end] === "(") depth++
+        else if (src[end] === ")" && --depth === 0) break
+      }
+      substitutions.push(src.slice(at + 2, end))
+    }
+  }
+  for (let i = 0; i < src.length; i++) {
+    const c = src[i]
+    if (c === "\\") {
+      const next = src[++i] ?? ""
+      if (next !== "\n") add(next, c + next)
+    } else if (c === "#" && !word) {
+      while (i + 1 < src.length && src[i + 1] !== "\n") i++
+    } else if (c === "$" && src[i + 1] === "'") {
+      continue
+    } else if (c === "'") {
+      const end = src.indexOf("'", i + 1)
+      // An unmatched quote must not swallow the commands after it.
+      if (end < 0) add(c)
+      else {
+        add(src.slice(i + 1, end))
+        i = end
+      }
+    } else if (c === '"') {
+      current()
+      for (i++; i < src.length && src[i] !== '"'; i++) {
+        if (src[i] === "\\") {
+          const next = src[++i] ?? ""
+          if (next !== "\n") add(next, "\\" + next)
+          continue
+        }
+        if (src[i] === "$" || src[i] === "`") {
+          current().dynamic = true
+          substitution(i)
+        }
+        add(src[i])
+      }
+    } else if (c === " " || c === "\t" || c === "\r") {
+      flush()
+    } else if (c === "`") {
+      flush()
+      tokens.push({ op: inTick ? ")" : "(" })
+      inTick = !inTick
+    } else if (c === "<" || c === ">" || (c === "&" && src[i + 1] === ">")) {
+      flush()
+      const heredoc = c === "<" && src[i + 1] === "<" && src[i + 2] !== "<"
+      while (/[<>&|]/.test(src[i + 1] ?? "")) i++
+      if (heredoc) {
+        if (src[i + 1] === "-") i++
+        heredocNext = true
+      }
+      tokens.push({ op: "redirect" })
+    } else if (";&|()\n".includes(c)) {
+      flush()
+      const double = (c === "&" || c === "|") && src[i + 1] === c
+      tokens.push({ op: double ? c + src[++i] : c })
+      // Heredoc bodies are checked on their own, so their quotes cannot hide later commands.
+      while (c === "\n" && heredocs.length) {
+        const delimiter = heredocs.shift()
+        const body: string[] = []
+        while (i + 1 < src.length) {
+          const end = src.indexOf("\n", i + 1)
+          const line = src.slice(i + 1, end < 0 ? src.length : end)
+          i = end < 0 ? src.length : end
+          if (line.trim() === delimiter) break
+          body.push(line)
+        }
+        substitutions.push(body.join("\n"))
+      }
+    } else {
+      add(c)
+      if (c === "{") current().brace = true
+      if (c === "$") current().dynamic = true
+    }
+  }
+  flush()
+  return { tokens, substitutions }
+}
+
+const SHELL_KEYWORDS = new Set(["{", "}", "!", "if", "then", "else", "elif", "do", "while", "until", "coproc"])
+// Wrappers that run their arguments, with the flags that consume a following argument.
+const WRAPPERS: Record<string, string[]> = {
+  env: ["-u", "-C", "-S", "--unset", "--chdir", "--split-string"],
+  exec: ["-a"],
+  timeout: ["-k", "-s", "--kill-after", "--signal"],
+  nice: ["-n", "--adjustment"],
+  stdbuf: ["-i", "-o", "-e", "--input", "--output", "--error"],
+  sudo: ["-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-U"],
+  xargs: ["-n", "-I", "-P", "-d", "-L", "-s", "-E", "-a"],
+  time: ["-o", "-f"],
+  setsid: [], nohup: [], command: [], builtin: [], source: [], ".": [],
+}
+const READERS = new Set(
+  "cat head tail less more grep egrep fgrep rg ag find tar zip gzip 7z cp mv rsync scp sftp base64 xxd od strings awk sed sort diff".split(" "),
+)
+
+const programName = (word: string) => basename(word.replace(/\\/g, "/")).replace(/\.(cmd|bat|exe)$/i, "")
+
+function checkProgram(program: string, state: ShellState, run: ShellRun): void {
+  const name = programName(program)
+  if (!HARNESS_TOOLS.includes(name)) return
+  run.usesTool = true
+  if (!/[\/\\]/.test(program)) return
+  const install = process.env.HARNESS_INSTALL_DIR
+  const own = install ? realish(join(install, "bin", name)) : ""
+  const unknownCwd = state.uncertain && !isAbsolute(program) && !program.startsWith("~")
+  if (unknownCwd || realish(expandPath(program, state.cwd)).replace(/\.(cmd|bat|exe)$/i, "") !== own) {
+    throw new Error(`Only the Harness install's ${name} may run; call it as plain '${name}'.`)
+  }
+}
+
+// Peel assignments, wrappers and interpreters until the program that actually runs.
+function checkInvocation(words: Word[], state: ShellState, run: ShellRun, depth: number): void {
+  let here = state
+  let i = 0
+  const value = () => words[i]?.value ?? ""
+  const assignment = () => {
+    if (/^PATH\+?=/i.test(value())) run.pathChanged = true
+    return /^[A-Za-z_]\w*\+?=/.test(value())
+  }
+  while (i < words.length) {
+    if (SHELL_KEYWORDS.has(value()) || assignment()) {
+      i++
+      continue
+    }
+    const name = programName(value())
+    if (["export", "declare", "typeset", "readonly"].includes(name)) {
+      if (words.some((w) => /^PATH\+?=/.test(w.value))) run.pathChanged = true
+      return
+    }
+    if (name === "eval") {
+      analyzeShell(words.slice(i + 1).map((w) => w.value).join(" "), { ...here }, run, depth + 1)
+      return
+    }
+    if (/^(?:py|python[\d.]*)$/.test(name)) {
+      for (i++; i < words.length && value().startsWith("-"); i++) {
+        if (value() === "-W" || value() === "-X") i++
+        else if (value() === "-m") return
+        else if (/^-[bBdEhiIOPqRsSuvx]*c/.test(value())) {
+          const attached = value().slice(value().indexOf("c") + 1)
+          const code = (attached || (words[i + 1]?.value ?? "")).replace(/\\/g, "")
+          const refs = code.match(/[^\s'"`(),\[\]{}=;]*(?:harness-doc|session-trace)(?:\.(?:cmd|bat|exe))?(?![\w.-])/g)
+          for (const ref of refs ?? []) checkProgram(ref, here, run)
+          return
+        }
+      }
+      break
+    }
+    if (/^(?:sh|bash|zsh|dash|ksh)$/.test(name)) {
+      let inline = false
+      for (i++; i < words.length && /^[-+]./.test(value()); i++) {
+        if (/^-[A-Za-z]*c/.test(value())) inline = true
+        if (/^[-+][A-Za-z]*[oO]$/.test(value())) i++
+      }
+      if (inline) {
+        if (i < words.length) analyzeShell(value(), { ...here }, run, depth + 1)
+        return
+      }
+      break
+    }
+    if (!Object.hasOwn(WRAPPERS, name)) break
+    for (i++; i < words.length; i++) {
+      if (name === "env" && assignment()) continue
+      const flag = value()
+      if (flag === "--") {
+        i++
+        break
+      }
+      if (!flag.startsWith("-")) break
+      const [key, ...rest] = flag.split("=")
+      const takesNext = WRAPPERS[name].includes(flag)
+      const argument = takesNext ? (words[i + 1]?.value ?? "") : rest.join("=") || flag.slice(2)
+      if (name === "env" && (key === "--chdir" || flag.startsWith("-C"))) {
+        here = { ...here, cwd: expandPath(argument, here.cwd) }
+      }
+      if (name === "env" && (key === "--split-string" || flag.startsWith("-S"))) {
+        analyzeShell(argument, { ...here }, run, depth + 1)
+      }
+      if (takesNext) i++
+    }
+    if (name === "timeout") i++
+  }
+  if (i < words.length) checkProgram(value(), here, run)
+}
+
+// Simulate "cd" so later words resolve from the right directory.
+function changeDirectory(args: Word[], state: ShellState): void {
+  const target = args.find((w) => w.value === "-" || !w.value.startsWith("-"))
+  let next: string | undefined
+  if (!target) next = homedir()
+  else if (target.value === "-") next = state.prev
+  else if (!target.dynamic && !/[*?\[]/.test(target.value)) {
+    const abs = expandPath(target.value, state.cwd)
+    try {
+      if (statSync(abs).isDirectory()) next = realish(abs)
+    } catch {}
+  }
+  if (next === undefined) {
+    state.uncertain = true
+    if (target) state.extra = [...state.extra, expandPath(target.value, state.cwd)]
+    return
+  }
+  if (next.split(/[\/\\]/).includes(".aws")) throw new Error(DENIED)
+  state.prev = state.cwd
+  state.cwd = next
+  if (!target || /^[\/~]/.test(target.value)) state.uncertain = false
+}
+
+function isSecretWord(word: Word, cwds: string[], program: string): boolean {
+  for (const text of new Set([word.value, word.raw])) {
+    for (const part of text.split("=")) {
+      if (!part || part.startsWith("-")) continue
+      const segments = part.replace(/\\/g, "/").toLowerCase().split("/").filter(Boolean)
+      if (segments.includes(".aws")) return true
+      if (READERS.has(program) && /^\.(docker|ssh)$/.test(segments[segments.length - 1] ?? "")) return true
+      const isGlob = !/\s/.test(part) && (/[*?\[]/.test(part) || (word.brace && /\{[^{}]*,[^{}]*\}/.test(part)))
+      for (const cwd of cwds) {
+        let exists = false
+        try {
+          lstatSync(expandPath(part, cwd))
+          exists = true
+        } catch {}
+        const hit = exists
+          ? isProtectedPath(part, cwd)
+          : isGlob
+            ? /[A-Za-z]/.test(part) && isProtectedGlob(part)
+            : isProtectedName(part) && !/^[^\/]*\.(pem|key|p12|pfx|jks)$/i.test(part)
+        if (hit) return true
+      }
+    }
+  }
+  return false
+}
+
+function analyzeShell(command: string, state: ShellState, run: ShellRun, depth: number): void {
+  if (depth > 8) throw new Error("Shell command nesting is too deep for the Harness security policy to check.")
   if (ENV_DUMP.test(command)) {
     throw new Error("Dumping environment variables or provider keys is denied by Harness security policy.")
   }
-  const install = process.env.HARNESS_INSTALL_DIR
+  const { tokens, substitutions } = lexShell(command)
+  for (const inner of substitutions) analyzeShell(inner, { ...state }, run, depth + 1)
+
+  const subshells: ShellState[] = []
+  let words: Word[] = []
+  let redirects: Word[] = []
+  let redirecting = false
+  const finish = (end: string) => {
+    let start = 0
+    while (start < words.length && (SHELL_KEYWORDS.has(words[start].value) || /^[A-Za-z_]\w*\+?=/.test(words[start].value))) start++
+    while (words[start]?.value === "builtin" || words[start]?.value === "command") start++
+    const program = programName(words[start]?.value ?? "")
+    const cwds = [...new Set([state.cwd, run.base, ...state.extra])]
+    for (const word of [...words, ...redirects]) {
+      if (isSecretWord(word, cwds, program)) throw new Error(DENIED)
+    }
+    checkInvocation(words, state, run, depth)
+    words.forEach((w, k) => {
+      if (/^-(?:exec|execdir|ok|okdir)$/.test(w.value)) checkInvocation(words.slice(k + 1), state, run, depth)
+    })
+    // A "cd" in a pipeline or background job does not move this shell.
+    if (end !== "|" && end !== "&") {
+      if (program === "cd" || program === "pushd") changeDirectory(words.slice(start + 1), state)
+      else if (program === "popd") state.cwd = state.prev
+    }
+    words = []
+    redirects = []
+    redirecting = false
+  }
+  for (const token of tokens) {
+    if (!("op" in token)) {
+      ;(redirecting ? redirects : words).push(token)
+      redirecting = false
+    } else if (token.op === "redirect") {
+      redirecting = true
+    } else {
+      finish(token.op)
+      if (token.op === "(") subshells.push({ ...state })
+      else if (token.op === ")") Object.assign(state, subshells.pop() ?? {})
+    }
+  }
+  finish("")
+}
+
+// First pass: every bare token, including ones inside quoted code.
+function checkTokens(command: string, cwd: string): void {
   for (const segment of command.split(/[;&|\n()`<>]+/)) {
     const words = segment.trim().split(/\s+/).map((w) => w.replace(/["']/g, "")).filter(Boolean)
-    // The program being run: skip assignments, wrappers, interpreters and their flags.
-    const program = words.find(
-      (w) => !/^(?:[A-Za-z_]\w*=.*|-.*|env|exec|command|nohup|time|sudo|source|\.|bash|sh|zsh|py|python[\d.]*|(?:\/usr)?\/bin\/(?:env|bash|sh|python[\d.]*))$/.test(w),
-    )
-    if (program) {
-      const name = basename(program.replace(/\\/g, "/")).replace(/\.(cmd|bat|exe)$/i, "")
-      if (HARNESS_TOOLS.includes(name) && /[\/\\]/.test(program)) {
-        const own = install ? realish(join(install, "bin", name)) : ""
-        if (realish(expandPath(program, cwd)).replace(/\.(cmd|bat|exe)$/i, "") !== own) {
-          throw new Error(`Only the Harness install's ${name} may run; call it as plain '${name}'.`)
-        }
-      }
-    }
     for (const word of words.flatMap((w) => w.split("=")).filter((w) => w && !w.startsWith("-"))) {
       let exists = false
       try {
@@ -177,6 +579,15 @@ function checkShellCommand(command: string, cwd: string): void {
           : isProtectedName(word) && !/^[^\/]*\.(pem|key|p12|pfx|jks)$/i.test(word)
       if (hit) throw new Error(DENIED)
     }
+  }
+}
+
+function checkShellCommand(command: string, cwd: string): void {
+  const run: ShellRun = { base: cwd, pathChanged: false, usesTool: false }
+  analyzeShell(command, { cwd, prev: cwd, uncertain: false, extra: [] }, run, 0)
+  checkTokens(command, cwd)
+  if (run.pathChanged && run.usesTool) {
+    throw new Error("Changing PATH while calling a Harness tool is denied by Harness security policy.")
   }
 }
 

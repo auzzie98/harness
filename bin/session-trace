@@ -39,14 +39,27 @@ _END_PRIV_KEY_RE = re.compile(r"-----END [A-Z0-9 ]{0,40}PRIVATE KEY-----")
 
 # Names may carry a prefix (FOO_API_KEY, DB_PASSWORD). Short words need a "_"/"-" before the
 # suffix, and token counters (max_token, input_token, ...) are not secrets.
+_COUNTERS = (
+    "max min input output prompt completion reasoning total num context ctx cache cached "
+    "thought thinking budget used limit"
+).split()
 _SECRET_NAMES = (
     r"[A-Za-z0-9_-]{0,64}?(?:api[_-]?key|secret[_-]?access[_-]?key|secret[_-]?key|private[_-]?key|access[_-]?key|"
     r"access[_-]?token|refresh[_-]?token|auth[_-]?token|session[_-]?token|client[_-]?secret|credential|secret|"
     r"password|passwd)"
-    r"|(?:[A-Za-z0-9_-]{0,64}?[_-])?(?<!max_)(?<!input_)(?<!output_)(?<!prompt_)(?<!completion_)"
-    r"(?<!reasoning_)(?<!total_)(?<!num_)(?:token|cred|pwd|pass)"
+    r"|(?:[A-Za-z0-9_-]{0,64}?[_-])?" + "".join(rf"(?<!{word}[_-])" for word in _COUNTERS) +
+    r"(?:token|cred|pwd|pass)"
     r"|key"
 )
+
+
+def _redact_value(match):
+    """Keep "pass: true" style test results; redact every other value."""
+    if match.group(1).lower() == "pass" and match.group(match.lastindex).lower() in ("true", "false", "null", "none", "nil"):
+        return match.group(0)
+    quote = match.group(3) if match.lastindex == 4 else ""
+    return f"{match.group(1)}{match.group(2)}{quote}[REDACTED]{quote}"
+
 
 REDACT_PATTERNS = [
     # URL userinfo (user:pass@ or token@)
@@ -69,7 +82,7 @@ REDACT_PATTERNS = [
             r"(?i)(?<![A-Za-z0-9_-])(" + _SECRET_NAMES + r")"
             r"(['\"]?\s*[=:]\s*)(['\"])([^'\"\r\n]+)\3"
         ),
-        r"\1\2\3[REDACTED]\3",
+        _redact_value,
     ),
     # Unquoted key-value credentials (supports short values)
     (
@@ -77,7 +90,7 @@ REDACT_PATTERNS = [
             r"(?i)(?<![A-Za-z0-9_-])(" + _SECRET_NAMES + r")"
             r"(['\"]?\s*[=:]\s*)(?!['\"]|\[REDACTED)([^\s'\"`,;\]\}\r\n]+)"
         ),
-        r"\1\2[REDACTED]",
+        _redact_value,
     ),
     # Space-separated short token/secret values (e.g. "token tiny", "token abc123def"),
     # while leaving common English phrases like "token limit" or "token usage" untouched.

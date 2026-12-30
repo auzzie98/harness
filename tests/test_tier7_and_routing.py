@@ -308,3 +308,16 @@ class RoutingTests(unittest.TestCase):
             self.assertFalse(window.btn_launch.isEnabled())
             window.deleteLater()
             app.processEvents()
+
+
+class TestEnvKeyNames(unittest.TestCase):  # #35
+    def test_invalid_names_are_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env_file = Path(tmp) / "cloud-coder.env"
+            with mock.patch.object(hs, "HARNESS_ENV_FILE", env_file):
+                for key in ("FOO=BAR", "FOO;id", "FOO BAR", "", "1FOO", "FOO\n", None):
+                    with self.subTest(key=key), self.assertRaises(ValueError):
+                        hs._save_harness_env_key(key, "val")
+                self.assertFalse(env_file.exists())
+                hs._save_harness_env_key("FOO_1", "val")
+                self.assertIn("FOO_1=", env_file.read_text())

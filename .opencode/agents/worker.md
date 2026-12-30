@@ -49,6 +49,33 @@ permissions:
     resource: "*.jks"
     effect: deny
   - action: read
+    resource: "*credentials*.json"
+    effect: deny
+  - action: read
+    resource: "*.aws/*"
+    effect: deny
+  - action: read
+    resource: "*.aws/config*"
+    effect: deny
+  - action: read
+    resource: "*.docker/config.json*"
+    effect: deny
+  - action: read
+    resource: "*.netrc"
+    effect: deny
+  - action: read
+    resource: "*.npmrc"
+    effect: deny
+  - action: read
+    resource: "*.pypirc"
+    effect: deny
+  - action: read
+    resource: "*service-account*.json"
+    effect: deny
+  - action: read
+    resource: "*service_account*.json"
+    effect: deny
+  - action: read
     resource: "*id_*.pub"
     effect: allow
   - action: read
@@ -100,6 +127,33 @@ permissions:
     resource: "*.jks"
     effect: deny
   - action: glob
+    resource: "*credentials*.json"
+    effect: deny
+  - action: glob
+    resource: "*.aws/*"
+    effect: deny
+  - action: glob
+    resource: "*.aws/config*"
+    effect: deny
+  - action: glob
+    resource: "*.docker/config.json*"
+    effect: deny
+  - action: glob
+    resource: "*.netrc"
+    effect: deny
+  - action: glob
+    resource: "*.npmrc"
+    effect: deny
+  - action: glob
+    resource: "*.pypirc"
+    effect: deny
+  - action: glob
+    resource: "*service-account*.json"
+    effect: deny
+  - action: glob
+    resource: "*service_account*.json"
+    effect: deny
+  - action: glob
     resource: "*id_*.pub"
     effect: allow
   - action: glob
@@ -151,6 +205,33 @@ permissions:
     resource: "*.jks"
     effect: deny
   - action: grep
+    resource: "*credentials*.json"
+    effect: deny
+  - action: grep
+    resource: "*.aws/*"
+    effect: deny
+  - action: grep
+    resource: "*.aws/config*"
+    effect: deny
+  - action: grep
+    resource: "*.docker/config.json*"
+    effect: deny
+  - action: grep
+    resource: "*.netrc"
+    effect: deny
+  - action: grep
+    resource: "*.npmrc"
+    effect: deny
+  - action: grep
+    resource: "*.pypirc"
+    effect: deny
+  - action: grep
+    resource: "*service-account*.json"
+    effect: deny
+  - action: grep
+    resource: "*service_account*.json"
+    effect: deny
+  - action: grep
     resource: "*id_*.pub"
     effect: allow
   - action: grep
@@ -200,6 +281,33 @@ permissions:
     effect: deny
   - action: edit
     resource: "*.jks"
+    effect: deny
+  - action: edit
+    resource: "*credentials*.json"
+    effect: deny
+  - action: edit
+    resource: "*.aws/*"
+    effect: deny
+  - action: edit
+    resource: "*.aws/config*"
+    effect: deny
+  - action: edit
+    resource: "*.docker/config.json*"
+    effect: deny
+  - action: edit
+    resource: "*.netrc"
+    effect: deny
+  - action: edit
+    resource: "*.npmrc"
+    effect: deny
+  - action: edit
+    resource: "*.pypirc"
+    effect: deny
+  - action: edit
+    resource: "*service-account*.json"
+    effect: deny
+  - action: edit
+    resource: "*service_account*.json"
     effect: deny
   - action: shell
     resource: "*"

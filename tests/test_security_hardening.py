@@ -146,7 +146,10 @@ class TestScopedTools(TempHome):
             rules = [(r["action"], r["resource"], r["effect"]) for r in cli.read_rules(lines)["rules"]]
             for tool in ("read", "glob", "grep"):
                 if (tool, "*", "allow") in rules:
-                    for res in ("*.envrc", "*credentials.json", "*.aws/credentials*", "*id_rsa*", "*.pem"):
+                    for res in ("*.envrc", "*credentials.json", "*.aws/credentials*", "*id_rsa*", "*.pem",
+                                "*credentials*.json", "*.aws/*", "*.aws/config*", "*.docker/config.json*",
+                                "*.netrc", "*.npmrc", "*.pypirc", "*service-account*.json",
+                                "*service_account*.json"):
                         self.assertIn((tool, res, "deny"), rules, path.name)
             self.assertFalse([p for p in cli._permission_blockers(path) if "without later" in p], path.name)
             cli.lint_markdown(path, path.read_text())
@@ -217,7 +220,9 @@ class TestSessionTraceRedaction(unittest.TestCase):  # #37
                 out = trace.redact(raw)
                 self.assertNotIn(secret, out, raw)
                 self.assertEqual(trace.redact(out), out, raw)
-            for harmless in ("max_tokens: 100", "max_token: 100", "input_token=5", "tokenizer=abc", "bypass: true"):
+            for harmless in ("max_tokens: 100", "max_token: 100", "input_token=5", "tokenizer=abc", "bypass: true",
+                             "max-token: 100", "context_token: 4096", "cache_token: 128", "cache-token: 128",
+                             "pass: true", "pass: false", '"pass": "true"', "pass=None"):
                 self.assertEqual(trace.redact(harmless), harmless)
             self.assertEqual(trace.project_name("/home/alice"), "~")
 
@@ -313,6 +318,9 @@ class TestPlugin(unittest.TestCase):  # #32, #34, #37
         (cls.project / "dangling" / ".env.example").symlink_to("nowhere")
         (cls.project / "real").mkdir()
         (cls.project / "real" / ".env.example").write_text("K=")
+        (cls.project / "realdir").mkdir()
+        (cls.project / "realdir" / ".env").write_text("K=v")
+        (cls.project / "realdir" / "secret_link").symlink_to(".env")
         cls.secrets = ("link.txt", "sub/.env.example", "dangling/.env.example", ".env", ".envrc",
                        "credentials.json", ".aws/credentials", "id_rsa")
         cls.allowed = ("real/.env.example", "id_rsa.pub", "plain.txt")
@@ -394,6 +402,90 @@ class TestPlugin(unittest.TestCase):  # #32, #34, #37
         results = self.run_hooks([self.before("shell", command=c) for c in blocked + fine])
         for command, result in zip(blocked + fine, results):
             self.assertEqual("error" in result, command in blocked, f"{command}: {result}")
+
+    def assert_shell(self, blocked, fine=()):
+        results = self.run_hooks([self.before("shell", command=c) for c in (*blocked, *fine)])
+        for command, result in zip((*blocked, *fine), results):
+            with self.subTest(command=command):
+                self.assertEqual("error" in result, command in blocked, result)
+
+    def test_shell_tracks_cd(self) -> None:  # #34
+        self.assert_shell(
+            ["cd .aws && cat credentials", "cd sub && cat .env.example", "cd realdir && cat secret_link",
+             "cd realdir; cat secret_link", "(cd realdir && cat secret_link)", "pushd realdir\ncat secret_link",
+             "builtin cd realdir && cat secret_link", "cd 'realdir' && cat secret_link",
+             "cd real\\dir && cat secret_link", "cd sub && cd ../realdir && cat secret_link",
+             "cd realdir && cd - && cd - && cat secret_link", "cd ~/.aws && cat credentials",
+             "cd .aws", 'cd "$D" && cat .env', "env -C realdir cat x; cd realdir && head secret_link"],
+            ["cd real && cat .env.example", "(cd realdir) && ls", "cd src/aws.example.com && ls",
+             "cd nowhere && ls", "echo aws; ls my.aws.notes"])
+
+    def test_glob_classes_braces_and_escapes(self) -> None:  # #34
+        many = "{" + ",".join(f"a{i}" for i in range(33)) + ",.env}"
+        blocked = [".[e]nv", ".en[v]", "[.]env", ".env[r]c", "id_rs[a]", "*.pe[m]", "credentials[.]json", many,
+                   "**/.en[a-z]", ".[ef]nv", "*.e?v", ".aws/*", "**/.docker/con*.json"]
+        fine = ["*", "**/*.ts", "*.json", "*.[ch]", "[a-z]*", "**/config.json", "*/config", "*.{js,ts}",
+                "*.env.example", "id_rsa.pub", "[Mm]akefile"]
+        for tool, key in (("glob", "pattern"), ("grep", "include")):
+            results = self.run_hooks([self.before(tool, **{key: g}) for g in blocked + fine])
+            for glob, result in zip(blocked + fine, results):
+                with self.subTest(tool=tool, glob=glob):
+                    self.assertEqual("error" in result, glob in blocked, result)
+        self.assert_shell(
+            ["cat .e\\nv", "cat .en[v]", 'cat ".e\\nv"', "cat .[e]nv", "grep -r '' .aws", "tar cf - .aws",
+             "tar cf - .aws/", "tar czf x.tgz .docker", "cat .docker/config.json", "cat .e{n,}v",
+             "cat *.e?v", "ssh host 'cat .env'", "python3 -c \"open('.env').read()\""],
+            ["ls .docker", "echo aws-cli", "cat plain.tx[t]", "grep -E '[0-9]+' plain.txt", "[ -f plain.txt ]",
+             "ls *.json", "curl -d '{\"a\":1,\"b\":2}' http://localhost"])
+
+    def test_tool_path_guard_wrappers(self) -> None:  # #32
+        self.assert_shell(
+            ["PATH=./bin harness-doc x", "PATH=./bin:$PATH session-trace list", "env PATH=./bin harness-doc x",
+             "export PATH=./bin:$PATH; harness-doc x", "env -u FOO ./bin/harness-doc x",
+             "env -C /tmp ./bin/harness-doc x", "exec -a fake ./bin/harness-doc x",
+             "python3 -W ignore ./bin/session-trace list", "python3 -X dev ./bin/session-trace list",
+             "bash -o errexit ./bin/harness-doc x", "timeout 5 ./bin/harness-doc x",
+             "timeout -k 1 -s KILL 5 ./bin/harness-doc x", "nice ./bin/harness-doc x", "nice -n 5 bin/harness-doc",
+             "stdbuf -o0 ./bin/harness-doc x", "stdbuf -o L ./bin/harness-doc x", "setsid ./bin/harness-doc x",
+             "nohup ./bin/harness-doc x", "time ./bin/harness-doc x", "command ./bin/harness-doc x",
+             "xargs ./bin/harness-doc", "xargs -n 1 -I {} ./bin/harness-doc {}", "eval bin/harness-doc",
+             "sh -c 'bin/h\\arness-doc x'", "bash -lc 'cd /tmp; true' && bash -c './bin/harness-doc'",
+             "./bin/h\\arness-doc x", "echo \"$(./bin/harness-doc)\"", "find . -exec ./bin/harness-doc {} \\;",
+             "python3 -c \"import subprocess; subprocess.run(['bin/session-trace'])\"",
+             "cd bin && ./harness-doc x", "cd bin; bash harness-doc; ./session-trace", 'cd "$D" && ./harness-doc'],
+            ["timeout 5 harness-doc preview a b", "env -u FOO session-trace list", "PATH=./bin make",
+             f"cd /tmp && {BIN_DIR}/harness-doc preview a b", f"nice -n 5 {BIN_DIR}/session-trace list",
+             "cd bin && cat session-trace", "python3 -c 'print(1)'", "xargs -n 1 echo"])
+
+    def test_shell_lexer_cannot_be_desynchronized(self) -> None:  # #32, #34
+        self.assert_shell(
+            ["# don't\n./bin/harness-doc x", "echo don't\n./bin/harness-doc x",
+             "cat <<EOF\ndon't\nEOF\n./bin/harness-doc x", "bash <<'EOF'\n./bin/harness-doc\nEOF",
+             "bash -eo pipefail ./bin/harness-doc", "cat $'.env'", "cd realdir 2>/dev/null && cat secret_link"],
+            ["# cd .aws isn't run\nls", "cat <<EOF\nit's fine\nEOF\nls", "ls s*", "python3 -Wdeprecation -V"])
+
+    def test_lowercase_and_short_secret_values_are_redacted(self) -> None:  # #37
+        cases = ["api_key=onlylowercaseval", "db_password=onlylowercasepw", "service_token=onlylowercasetok",
+                 "FOO_API_KEY=z1", "client_secret: abcdefgh",
+                 "password=supersecretpassword", 'password="qz"', "pwd=hunterx"]
+        results = self.run_hooks([["execute.after", {"tool": "mcp__github__get_file", "input": {},
+                                                     "result": {"content": c}}] for c in cases])
+        for case, result in zip(cases, results):
+            with self.subTest(case=case):
+                self.assertIn("[REDACTED]", result["ctx"]["result"]["content"])
+        code = ("client(api_key=api_key)\npassword: str\naccess_token: string;\nPWD=/home/x\nmax-token: 100\n"
+                "context_token: 4096\npassword = self.password\npassword = get_password()\napi_key: Optional[str]\n"
+                'password = ""')
+        result = self.run_hooks([["execute.after", {"tool": "read", "input": {}, "result": {"content": code}}]])
+        self.assertEqual(result[0]["ctx"]["result"]["content"], code)
+
+    def test_private_key_past_first_mebibyte(self) -> None:  # #34
+        mib = 1024 * 1024
+        for name, offset in (("straddle.log", mib - 20), ("late.log", 3 * mib)):
+            (self.project / name).write_text("x" * (offset - 1) + "\n" + self.pem)
+        (self.project / "big.log").write_text("x" * (3 * mib))
+        results = self.run_hooks([self.before("read", path=n) for n in ("straddle.log", "late.log", "big.log")])
+        self.assertEqual(["error" in r for r in results], [True, True, False])
 
     def test_shell_environment_is_scrubbed(self) -> None:
         env = {"CLOUD_CODER_API_KEY": "a", "HARNESS_CLOUD_3_API_KEY": "b", "OPENCODE_CONFIG": "c",
