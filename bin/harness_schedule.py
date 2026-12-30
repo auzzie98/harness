@@ -1201,6 +1201,10 @@ def upsert_schedule(entry: dict, *, allowed_stacks: Optional[set[str]] = None) -
         return clean
 
 
+def _needs_os_timer(schedule: dict) -> bool:
+    return schedule["enabled"] and schedule.get("approved", True) and schedule["schedule"]["kind"] != "infinite"
+
+
 def save_and_sync(entry: dict, *, harness_cli_path: Optional[Path] = None,
                   allowed_stacks: Optional[set[str]] = None) -> tuple[dict, dict]:
     """Serialize validation, save and sync. Roll back a failed creation before releasing the lock."""
@@ -1212,8 +1216,9 @@ def save_and_sync(entry: dict, *, harness_cli_path: Optional[Path] = None,
             if saved["schedule"]["kind"] == "once":
                 saved = get_schedule(saved["id"])
             if (result["backend"] != "none" and result.get("scheduler_enabled", True)
-                    and saved["enabled"] and saved["approved"] and saved["id"] not in result["synced"]):
-                raise RuntimeError("Schedule sync failed: " + "; ".join(result.get("warnings") or []))
+                    and _needs_os_timer(saved) and saved["id"] not in result["synced"]):
+                reason = "; ".join(result.get("warnings") or []) or f"No timer registered for '{saved['id']}'."
+                raise RuntimeError(f"Schedule sync failed: {reason}")
         except Exception:
             if "revision" not in entry:
                 delete_schedule(saved["id"])
@@ -2155,10 +2160,7 @@ def sync_os_scheduler(
             master_on = is_scheduler_enabled() if master_from_store is None else master_from_store
         else:
             master_on = _boolean(scheduler_enabled, "scheduler_enabled")
-        runnable = [
-            s for s in all_scheds
-            if s["enabled"] and s.get("approved", True) and s["schedule"].get("kind") != "infinite"
-        ]
+        runnable = [s for s in all_scheds if _needs_os_timer(s)]
         saved_enabled = len(runnable)
         if chosen == "none":
             return {

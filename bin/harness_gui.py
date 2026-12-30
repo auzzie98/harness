@@ -5891,8 +5891,11 @@ class HarnessMainWindow(QMainWindow):
         self._sched_snapshot = None
         self._reload_schedules(select_id=saved["id"], preserve_dirty=False)
         warnings = sync_res.get("warnings") or []
-        label = hsched.backend_label(sync_res["backend"])
-        msg = f"Saved '{saved['name']}' and synced to {label}."
+        if saved["schedule"]["kind"] == "infinite":
+            msg = f"Saved '{saved['name']}'. Click Run Now to start Infinite Mode."
+        else:
+            label = hsched.backend_label(sync_res["backend"])
+            msg = f"Saved '{saved['name']}' and synced to {label}."
         if warnings:
             QMessageBox.warning(self, "Saved with OS Sync Warnings", msg + "\n\n" + "\n".join(warnings))
         else:
