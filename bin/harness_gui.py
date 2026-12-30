@@ -3652,8 +3652,7 @@ class HarnessMainWindow(QMainWindow):
             if is_solo
             else "Focused runs one AI role at a time for maximum memory; Parallel runs multiple roles simultaneously when your hardware has room."
         )
-        cloud = (not self._launch_routes()["uses_local"] if "agent_models" in spec else
-                 run_mode == "cloud" or (run_mode == "api" and not spec["supports_hybrid"]))
+        cloud = not self._launch_routes()["uses_local"]
         slots = 0 if cloud else hc.requested_slots(sid, execution)
         label = hc.EXECUTION_MODES[execution]["label"]
         detail = f"{slots} local slot{'s' if slots != 1 else ''}"
