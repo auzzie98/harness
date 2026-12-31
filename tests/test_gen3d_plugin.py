@@ -138,6 +138,45 @@ class TestGen3dManifestAndCatalog(unittest.TestCase):
             ckpt.write_bytes(b"tampered-bytes-diff-length!")
             self.assertFalse(hs.is_plugin_model_installed(model, models_dir))
 
+    def test_gated_model_http_401_403_gives_actionable_message(self) -> None:
+        model = {
+            "id": "spar3d",
+            "pool": "3d-gen",
+            "hf_repo": "stabilityai/stable-point-aware-3d",
+            "hf_revision": "main",
+            "hf_files": ["model.safetensors"],
+            "gated": True,
+        }
+        for code in (401, 403):
+            err = urllib.error.HTTPError(
+                "https://huggingface.co/api/models/stabilityai/stable-point-aware-3d",
+                code,
+                "Unauthorized" if code == 401 else "Forbidden",
+                {},
+                None,
+            )
+            with mock.patch.object(hs, "_hf_open", side_effect=err):
+                with self.assertRaises(ValueError) as ctx:
+                    hs.inspect_hf_plugin_model(model, token="")
+            msg = str(ctx.exception)
+            self.assertIn(f"HTTP {code}", msg)
+            self.assertIn("stabilityai/stable-point-aware-3d", msg)
+            self.assertIn("HF_TOKEN", msg)
+
+            messages: list[str] = []
+            with tempfile.TemporaryDirectory() as tmp:
+                err2 = urllib.error.HTTPError(
+                    "https://huggingface.co/api/models/stabilityai/stable-point-aware-3d",
+                    code,
+                    "Unauthorized" if code == 401 else "Forbidden",
+                    {},
+                    None,
+                )
+                with mock.patch.object(hs, "_hf_open", side_effect=err2):
+                    ok = hs.download_plugin_model(model, Path(tmp), confirmed=True, status_cb=messages.append)
+            self.assertFalse(ok)
+            self.assertTrue(any("HF_TOKEN" in m and "stabilityai/stable-point-aware-3d" in m for m in messages))
+
 
 class TestPluginSettingsSecretsAndLifecycle(unittest.TestCase):
     def setUp(self) -> None:

@@ -3715,6 +3715,30 @@ class HarnessMainWindow(QMainWindow):
         self.launch_mode.currentIndexChanged.connect(self._on_launch_mode_changed)
         form.addRow("Run Mode:", self.launch_mode)
 
+        self.launch_plugin_model_label = QLabel("3D Generation Model:")
+        self.launch_plugin_model_row = QWidget()
+        pm_layout = QHBoxLayout(self.launch_plugin_model_row)
+        pm_layout.setContentsMargins(0, 0, 0, 0)
+        pm_layout.setSpacing(6)
+        self.launch_plugin_model = QComboBox()
+        self.launch_plugin_model.setToolTip(
+            "Select which AI model the plugin's generator tool uses. "
+            "Agent LLM rows below still choose the language model driving each role."
+        )
+        self.launch_plugin_model.activated.connect(self._on_launch_plugin_model_selected)
+        self.btn_launch_plugin_models = QPushButton("Download…")
+        self.btn_launch_plugin_models.clicked.connect(self._open_active_plugin_model_catalog)
+        self.btn_launch_plugin_configure = QPushButton("Configure…")
+        self.btn_launch_plugin_configure.clicked.connect(self._configure_active_plugin_model_plugin)
+        pm_layout.addWidget(self.launch_plugin_model, 1)
+        pm_layout.addWidget(self.btn_launch_plugin_models)
+        pm_layout.addWidget(self.btn_launch_plugin_configure)
+        form.addRow(self.launch_plugin_model_label, self.launch_plugin_model_row)
+        self.launch_plugin_model_label.hide()
+        self.launch_plugin_model_row.hide()
+        self._active_launch_pool: Optional[dict] = None
+        self._refreshing_launch_plugin_models = False
+
         layout.addWidget(cfg_box)
 
         self.custom_stack_box = self._build_custom_stack_builder()
@@ -3855,6 +3879,13 @@ class HarnessMainWindow(QMainWindow):
         self.cs_routing_note.setWordWrap(True)
         self.cs_routing_note.setObjectName("mutedSmall")
         vbox.addWidget(self.cs_routing_note)
+
+        self.cs_plugin_model_note = QLabel("")
+        self.cs_plugin_model_note.setWordWrap(True)
+        self.cs_plugin_model_note.setObjectName("banner")
+        self.cs_plugin_model_note.setTextFormat(Qt.PlainText)
+        self.cs_plugin_model_note.hide()
+        vbox.addWidget(self.cs_plugin_model_note)
 
         rows_frame = QFrame()
         rows_frame.setFrameShape(QFrame.StyledPanel)
@@ -4104,6 +4135,213 @@ class HarnessMainWindow(QMainWindow):
                 "Remove agent from stack" if can_remove else "A stack must have at least 1 agent."
             )
         self._cs_refresh_add_combo()
+        if hasattr(self, "launch_plugin_model"):
+            self._refresh_launch_plugin_models()
+
+    def _active_stack_model_pools(self) -> list[dict]:
+        pools = _plugin_model_pools()
+        if not pools:
+            return []
+        sid = self.launch_stack.currentData() or "team"
+        stack_plugin_id = ""
+        if sid != CUSTOM_STACK_SENTINEL:
+            spec = hc.get_all_stacks().get(sid) or {}
+            stack_plugin_id = str(spec.get("plugin_id") or "")
+        active_slugs = [str(r.get("agent") or "") for r in self._cs_rows]
+        matched = []
+        for pool in pools:
+            pid = str(pool.get("plugin_id") or "")
+            if not pid:
+                continue
+            prefix = f"plg-{pid}-"
+            if (stack_plugin_id and pid == stack_plugin_id) or any(s.startswith(prefix) for s in active_slugs):
+                matched.append(pool)
+        return matched
+
+    def _refresh_launch_plugin_models(self) -> None:
+        if self._refreshing_launch_plugin_models or not hasattr(self, "launch_plugin_model"):
+            return
+        self._refreshing_launch_plugin_models = True
+        try:
+            pools = self._active_stack_model_pools()
+            if not pools:
+                self._active_launch_pool = None
+                self.launch_plugin_model_label.hide()
+                self.launch_plugin_model_row.hide()
+                self.cs_plugin_model_note.hide()
+                return
+            pool = pools[0]
+            self._active_launch_pool = pool
+            pid = str(pool["plugin_id"])
+            pool_label = str(pool.get("label") or pid)
+            self.launch_plugin_model_label.setText(f"{pool_label} Model:")
+
+            plugin_meta = {}
+            try:
+                plugin_meta = next((p for p in hp.list_plugins() if p["id"] == pid), {})
+            except Exception:
+                plugin_meta = {}
+            setting_specs = [s for s in plugin_meta.get("settings") or [] if isinstance(s, dict) and s.get("key")]
+            setting_values = {}
+            try:
+                setting_values = hp.get_plugin_settings(pid)
+            except Exception:
+                setting_values = dict(plugin_meta.get("setting_values") or {})
+            secrets_configured = set(plugin_meta.get("secrets_configured") or [])
+
+            default_key = ""
+            keys = [str(s["key"]) for s in setting_specs if str(s.get("key", "")).endswith("DEFAULT_MODEL")]
+            if keys:
+                default_key = "GEN3D_DEFAULT_MODEL" if "GEN3D_DEFAULT_MODEL" in keys else keys[0]
+            current_model_id = str(setting_values.get(default_key) or "") if default_key else ""
+            backend_mode = str(setting_values.get("GEN3D_BACKEND") or "auto")
+            has_byo_setting = any(
+                s.get("key") == "GEN3D_BACKEND" and "byo" in [_setting_option(o)[0] for o in s.get("options") or []]
+                for s in setting_specs
+            )
+            byo_provider = str(setting_values.get("GEN3D_BYO_PROVIDER") or "tripo")
+            provider_keys = {
+                "tripo": "TRIPO_API_KEY",
+                "meshy": "MESHY_API_KEY",
+                "fal": "FAL_KEY",
+                "replicate": "REPLICATE_API_TOKEN",
+                "custom": "GEN3D_CUSTOM_API_KEY",
+            }
+            byo_ready = bool(provider_keys.get(byo_provider) in secrets_configured)
+
+            models = list(pool.get("models") or [])
+            installed_models = [m for m in models if _is_plugin_model_installed(m, self.models_dir)]
+            available_models = [m for m in models if not _is_plugin_model_installed(m, self.models_dir)]
+
+            combo = self.launch_plugin_model
+            combo.blockSignals(True)
+            combo.clear()
+            selected_idx = -1
+            for m in installed_models:
+                task = str(m.get("task") or "")
+                suffix = f" [Installed — {task}]" if task else " [Installed]"
+                combo.addItem(f"{m.get('label') or m['id']}{suffix}", ("model", pid, default_key, m["id"]))
+                if backend_mode != "byo" and m["id"] == current_model_id:
+                    selected_idx = combo.count() - 1
+            if not installed_models:
+                combo.addItem("No local models installed — click Download…", ("empty", pid, "", ""))
+            if has_byo_setting:
+                byo_state = "configured" if byo_ready else "set key in Configure…"
+                combo.addItem(f"BYO Cloud API ({byo_provider}) — {byo_state}", ("byo", pid, "GEN3D_BACKEND", "byo"))
+                if backend_mode == "byo":
+                    selected_idx = combo.count() - 1
+            if available_models:
+                for m in available_models:
+                    idx = combo.count()
+                    combo.addItem(
+                        f"{m.get('label') or m['id']} (not installed)",
+                        ("uninstalled", pid, default_key, m["id"]),
+                    )
+                    item = combo.model().item(idx)
+                    if item is not None:
+                        item.setEnabled(False)
+            if selected_idx < 0 and installed_models:
+                selected_idx = 0
+            elif selected_idx < 0:
+                selected_idx = 0
+            combo.setCurrentIndex(selected_idx)
+            combo.blockSignals(False)
+
+            can_configure = bool(pool.get("plugin_installed") and (setting_specs or plugin_meta.get("secrets")))
+            self.btn_launch_plugin_configure.setEnabled(can_configure)
+            self.launch_plugin_model_label.show()
+            self.launch_plugin_model_row.show()
+
+            # Compact Stack Builder banner explaining tool model vs LLM brain roles
+            if backend_mode == "byo":
+                chosen_label = f"BYO Cloud API ({byo_provider}, {'key set' if byo_ready else 'key missing'})"
+            else:
+                cur_m = next((m for m in models if m.get("id") == current_model_id), None)
+                if cur_m:
+                    inst_tag = "Installed" if _is_plugin_model_installed(cur_m, self.models_dir) else "Not installed"
+                    chosen_label = f"{cur_m.get('label') or cur_m['id']} [{inst_tag}]"
+                elif installed_models:
+                    chosen_label = f"{installed_models[0].get('label') or installed_models[0]['id']} [Installed]"
+                else:
+                    chosen_label = "None installed yet (click Download… or pick BYO API)"
+            details = [f"Backend: {backend_mode}"]
+            if "GEN3D_GPU_HANDOFF" in setting_values:
+                details.append(f"GPU Handoff: {'ON' if setting_values['GEN3D_GPU_HANDOFF'] else 'OFF'}")
+            owner_hint = "plg-gen3d-generator" if pid == "gen3d" else f"plg-{pid}-*"
+            self.cs_plugin_model_note.setText(
+                f"{pool_label} Tool Model (used by {owner_hint}): {chosen_label} · {' · '.join(details)}. "
+                "Agent rows below choose the LLM brain driving each role."
+            )
+            self.cs_plugin_model_note.show()
+        finally:
+            self._refreshing_launch_plugin_models = False
+
+    def _on_launch_plugin_model_selected(self, index: int) -> None:
+        data = self.launch_plugin_model.itemData(index)
+        if not isinstance(data, tuple) or len(data) != 4:
+            return
+        kind, pid, key, value = data
+        if kind == "empty":
+            self._open_active_plugin_model_catalog()
+            return
+        if kind == "model" and key:
+            try:
+                updates: dict[str, object] = {key: value}
+                cur = hp.get_plugin_settings(pid)
+                if cur.get("GEN3D_BACKEND") == "byo":
+                    updates["GEN3D_BACKEND"] = "auto"
+                hp.set_plugin_settings(pid, updates)
+                self.status.showMessage(f"Selected {pid} model: {value}", 4000)
+            except Exception as exc:
+                QMessageBox.warning(self, "Save Failed", str(exc) or type(exc).__name__)
+            self._refresh_launch_plugin_models()
+        elif kind == "byo":
+            try:
+                hp.set_plugin_settings(pid, {"GEN3D_BACKEND": "byo"})
+                plugin_meta = next((p for p in hp.list_plugins() if p["id"] == pid), {})
+                vals = hp.get_plugin_settings(pid)
+                provider = str(vals.get("GEN3D_BYO_PROVIDER") or "tripo")
+                provider_keys = {
+                    "tripo": "TRIPO_API_KEY",
+                    "meshy": "MESHY_API_KEY",
+                    "fal": "FAL_KEY",
+                    "replicate": "REPLICATE_API_TOKEN",
+                    "custom": "GEN3D_CUSTOM_API_KEY",
+                }
+                if provider_keys.get(provider) not in set(plugin_meta.get("secrets_configured") or []):
+                    self._configure_active_plugin_model_plugin()
+                else:
+                    self.status.showMessage(f"Switched {pid} backend to BYO Cloud API ({provider}).", 4000)
+            except Exception as exc:
+                QMessageBox.warning(self, "Save Failed", str(exc) or type(exc).__name__)
+            self._refresh_launch_plugin_models()
+
+    def _open_active_plugin_model_catalog(self) -> None:
+        pool = self._active_launch_pool
+        if not pool:
+            return
+        self._open_model_catalog(initial_pool=str(pool.get("pool") or "llm"))
+
+    def _configure_active_plugin_model_plugin(self) -> None:
+        pool = self._active_launch_pool
+        if not pool:
+            return
+        pid = str(pool.get("plugin_id") or "")
+        try:
+            plugin = next((p for p in hp.list_plugins() if p["id"] == pid), None)
+        except Exception:
+            plugin = None
+        if not plugin or not plugin.get("installed"):
+            QMessageBox.information(
+                self, "Plugin Not Installed",
+                f"Install and enable '{pool.get('plugin_name') or pid}' in Settings → Plugins first.",
+            )
+            return
+        dlg = PluginSettingsDialog(self, plugin)
+        if dlg.exec() == QDialog.Accepted or dlg.changed:
+            self._refresh_plugins()
+            self._refresh_launch_plugin_models()
+        dlg.deleteLater()
 
     def _cs_default_route_for_new_agent(self) -> str:
         """Inherit the active Run Mode or stack's API route for newly added agents."""
@@ -4496,6 +4734,7 @@ class HarnessMainWindow(QMainWindow):
         if slots > 1:
             detail += " requested, subject to memory"
         self.launch_stack_info.setText(f"{roles_text}  ({label}, {detail})")
+        self._refresh_launch_plugin_models()
         self._update_launch_preview()
 
     def _populate_stack_combos(self, launch_id: str, default_id: str) -> None:
@@ -5651,6 +5890,7 @@ class HarnessMainWindow(QMainWindow):
         if dlg.changed:
             self.reload_all()
             self._refresh_plugins()
+            self._refresh_launch_plugin_models()
         dlg.deleteLater()
 
     def _open_model_dialog(self, dialog_class: type[_ModelDialog]) -> None:
@@ -7880,6 +8120,7 @@ class HarnessMainWindow(QMainWindow):
             self.cs_add_combo.setCurrentIndex(index)
         self._refresh_plugins()
         self._refresh_models_pool_combo()
+        self._refresh_launch_plugin_models()
 
     def _build_general_settings_subtab(self) -> QWidget:
         content = QWidget()
@@ -8791,6 +9032,7 @@ class HarnessMainWindow(QMainWindow):
             combo.blockSignals(False)
 
         self._refresh_models_pool_combo()
+        self._refresh_launch_plugin_models()
 
         # Hardware
         hw_prof = hw.load_hardware_profile()

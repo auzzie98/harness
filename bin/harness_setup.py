@@ -4029,6 +4029,14 @@ def is_plugin_model_installed(model: dict, models_dir: Path) -> bool:
         return False
 
 
+def _gated_hf_error(repo: str, code: int) -> str:
+    return (
+        f"Access denied (HTTP {code}) for {repo}. This is a gated Hugging Face model: "
+        f"accept the license at https://huggingface.co/{repo} and launch Harness with "
+        "HF_TOKEN set (https://huggingface.co/settings/tokens)."
+    )
+
+
 def inspect_hf_plugin_model(model: dict, token: str = "") -> dict:
     repo, rev = model.get("hf_repo"), model.get("hf_revision", "main")
     names = model.get("hf_files")
@@ -4037,8 +4045,13 @@ def inspect_hf_plugin_model(model: dict, token: str = "") -> dict:
         raise ValueError("Invalid plugin model source")
     source = urllib.parse.quote(repo)
     url = f"https://huggingface.co/api/models/{source}/revision/{rev}?blobs=true"
-    with _hf_open(url, token or _hf_token(), {"Accept": "application/json"}, 30) as resp:
-        data = json.loads(resp.read(32 * 1024**2))
+    try:
+        with _hf_open(url, token or _hf_token(), {"Accept": "application/json"}, 30) as resp:
+            data = json.loads(resp.read(32 * 1024**2))
+    except urllib.error.HTTPError as exc:
+        if exc.code in (401, 403):
+            raise ValueError(_gated_hf_error(repo, exc.code)) from None
+        raise
     if not isinstance(data, dict) or not isinstance(data.get("siblings"), list):
         raise ValueError("Invalid Hugging Face model metadata")
     siblings = {f["rfilename"]: f for f in data["siblings"]
@@ -4190,6 +4203,12 @@ def download_plugin_model(model: dict, models_dir: Path, *, confirmed: bool = Fa
         progress("done")
         report(f"Installed {model['id']} in {manifest.parent}")
         return True
+    except urllib.error.HTTPError as exc:
+        if exc.code in (401, 403):
+            report(f"ERROR: {_gated_hf_error(str(model.get('hf_repo') or ''), exc.code)}")
+        else:
+            report(f"ERROR: {exc}")
+        return False
     except (ValueError, OSError, http.client.HTTPException) as exc:
         report(f"ERROR: {exc}")
         return False
