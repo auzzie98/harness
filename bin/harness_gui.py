@@ -4209,9 +4209,10 @@ class HarnessMainWindow(QMainWindow):
             }
             byo_ready = bool(provider_keys.get(byo_provider) in secrets_configured)
 
+            models_dir = hc.get_models_dir(getattr(self, "cfg", None) or hc.load_env_vars())
             models = list(pool.get("models") or [])
-            installed_models = [m for m in models if _is_plugin_model_installed(m, self.models_dir)]
-            available_models = [m for m in models if not _is_plugin_model_installed(m, self.models_dir)]
+            installed_models = [m for m in models if _is_pool_model_installed(m, models_dir)]
+            available_models = [m for m in models if not _is_pool_model_installed(m, models_dir)]
 
             combo = self.launch_plugin_model
             combo.blockSignals(True)
@@ -4247,7 +4248,7 @@ class HarnessMainWindow(QMainWindow):
             combo.setCurrentIndex(selected_idx)
             combo.blockSignals(False)
 
-            can_configure = bool(pool.get("plugin_installed") and (setting_specs or plugin_meta.get("secrets")))
+            can_configure = bool(pool.get("plugin_installed") and (setting_specs or _plugin_secret_specs(plugin_meta)))
             self.btn_launch_plugin_configure.setEnabled(can_configure)
             self.launch_plugin_model_label.show()
             self.launch_plugin_model_row.show()
@@ -4258,7 +4259,7 @@ class HarnessMainWindow(QMainWindow):
             else:
                 cur_m = next((m for m in models if m.get("id") == current_model_id), None)
                 if cur_m:
-                    inst_tag = "Installed" if _is_plugin_model_installed(cur_m, self.models_dir) else "Not installed"
+                    inst_tag = "Installed" if _is_pool_model_installed(cur_m, models_dir) else "Not installed"
                     chosen_label = f"{cur_m.get('label') or cur_m['id']} [{inst_tag}]"
                 elif installed_models:
                     chosen_label = f"{installed_models[0].get('label') or installed_models[0]['id']} [Installed]"

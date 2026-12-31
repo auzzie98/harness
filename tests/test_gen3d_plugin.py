@@ -568,10 +568,29 @@ class TestGuiSmoke(unittest.TestCase):
                 sdlg = hg.PluginSettingsDialog(parent, plugin)
                 self.assertTrue(sdlg.warning_label.isHidden())
                 # Uncheck GPU handoff -> amber warning visible
-                sdlg._setting_widgets["GEN3D_GPU_HANDOFF"].setChecked(False)
+                sdlg.widgets["GEN3D_GPU_HANDOFF"].setChecked(False)
                 self.assertFalse(sdlg.warning_label.isHidden())
                 self.assertIn("OOM", sdlg.warning_label.text())
                 sdlg.deleteLater()
+
+                # Smoke-test HarnessMainWindow startup and stack switching
+                win = hg.HarnessMainWindow()
+                try:
+                    for sid, expected_hidden in (
+                        ("gen3d", False),
+                        ("gen3d-game-team", False),
+                        ("team", False),  # Chief includes enabled plugin specialists
+                        ("solo", True),
+                    ):
+                        idx = win.launch_stack.findData(sid)
+                        self.assertGreaterEqual(idx, 0, f"stack {sid!r} missing")
+                        win.launch_stack.setCurrentIndex(idx)
+                        app.processEvents()
+                        self.assertEqual(win.launch_plugin_model_row.isHidden(), expected_hidden, sid)
+                        self.assertEqual(win.cs_plugin_model_note.isHidden(), expected_hidden, sid)
+                finally:
+                    win.close()
+                    win.deleteLater()
                 parent.deleteLater()
                 app.processEvents()
 
