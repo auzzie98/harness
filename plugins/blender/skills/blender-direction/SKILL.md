@@ -33,6 +33,7 @@ Rules between stages:
 - **Never overlap edits:** only one specialist writes to the same `.blend` or `.py` file at a time (respect the session dispatch limit).
 - **Keep lanes clean:** if `plg-blender-lookdev` spots bad silhouette, topology, or missing UVs, route that fix back to `plg-blender-artist` instead of letting lookdev rebuild the mesh.
 - **Re-use CC0 templates:** remind specialists of `${ASSETS_DIR}/templates/` (`studio_backdrop.py`, `pbr_materials.py`, `turntable_camera.py`).
+- **Optional live watch mode:** if the user asks to watch Blender live, tell `plg-blender-artist` to call `plg-blender_open_in_blender` with `live: true` and run builds/tweaks via `plg-blender_execute_blender_code` (`script_path` or `code`). Preview renders and exports stay headless automatically.
 
 ## 3. Common failure modes to catch early
 

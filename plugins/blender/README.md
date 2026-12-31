@@ -23,4 +23,13 @@ Blender scripts and the `plg-blender_execute_blender_code` tool run Python with 
 
 Open Harness in your project folder, select **Blender 3D** (or **Blender 3D Team**), Tab to **Blender Prompter** to turn a rough idea into a complete Blender prompt, or ask `plg-blender-artist` directly: “Model a ceramic mug on a studio backdrop, render a preview, and export it as GLB.”
 
+## Live watch mode (optional)
+
+Headless background mode is the default. To watch Blender build and shade your scene in real time:
+
+- **In chat:** ask the agent to open Blender in live watch mode (`plg-blender_open_in_blender` with `live: true`).
+- **At launch:** start Harness with `BLENDER_LIVE_WATCH=1` to auto-open a live Blender window on the first scene edit.
+
+While active, `create_blend_file`, `execute_blender_code` (`code` or `script_path`), `get_scene_info`, and `validate_scene` run live in the visible window (with auto-reload for external `.blend` saves), while `render_preview` and `export_model` stay headless so rendering never freezes the UI. Close the window or call `plg-blender_stop_blender` to return to headless mode.
+
 The plugin is [MIT licensed](LICENSE). The bundled templates are [CC0](assets/LICENSES.md).

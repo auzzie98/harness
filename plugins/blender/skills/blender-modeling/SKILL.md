@@ -119,6 +119,15 @@ Use the session's argument schemas and the intended project folder.
 4. Export with `plg-blender_export_model`.
 5. Open the scene for the user with `plg-blender_open_in_blender`, and close the instance you started with `plg-blender_stop_blender`.
 
+## Live watch mode (optional)
+
+Headless execution is the default. When the user wants to watch the scene update live in Blender:
+
+- Call `plg-blender_open_in_blender` with `live: true` (optional `blend_path`, `shading: "MATERIAL" | "SOLID" | "RENDERED" | "WIREFRAME"`, `watch_file: true`).
+- Run edits through `plg-blender_execute_blender_code` using `code` or `script_path` (`.py`) — changes execute on Blender's main UI thread and redraw the viewport immediately.
+- External headless saves to the watched `.blend` file auto-reload while `watch_file` is enabled; `plg-blender_render_preview` and `plg-blender_export_model` remain headless so renders never freeze the window.
+- Pass `headless: true` on a call to bypass the live window, or call `plg-blender_stop_blender` to close it and return to headless mode. Users can also start Harness with `BLENDER_LIVE_WATCH=1` to auto-open a live window on the first scene edit.
+
 If MCP cannot start, check reported Node and BLENDER_PATH errors. Continue with allowed file edits and shell checks. Never expand permissions or substitute unapproved commands.
 
 ## Verification
