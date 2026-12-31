@@ -5,7 +5,7 @@ description: Build, inspect, validate, and export Blender 3D models and scenes u
 
 # Blender 3D modeling
 
-Start by listing existing `.blend` files and scripts and inspecting the scene before changing anything. Preserve naming, units, and working objects. Keep the first version small enough to finish and verify. Save the build as a `.py` script next to the `.blend` so the result can be regenerated.
+Start by listing existing `.blend` files and scripts and inspecting the scene before changing anything. Preserve naming, units, and working objects. Build iteratively — start with a compact working script (~150–300 lines), run Blender early to verify silhouette, scale, and materials, then layer detail rather than writing a giant monolithic script before the first test run. Save the build as a `.py` script next to the `.blend` so the result can be regenerated.
 
 ## Conventions
 
@@ -61,6 +61,7 @@ Use modifiers (Mirror, Array, Bevel, Solidify, Subdivision Surface, Boolean) for
 ## Blender 4.x / 5.x gotchas
 
 - **Principled BSDF sockets were renamed.** Use `'Specular IOR Level'`, `'Coat Weight'`, `'Subsurface Weight'`, `'Transmission Weight'`, `'Sheen Weight'`, and `'Emission Color'`. Never use the 3.x names `'Specular'`, `'Clearcoat'`, `'Subsurface'`, `'Transmission'`, `'Sheen'`, or `'Emission'`.
+- **Mix color nodes (`ShaderNodeMixRGB`):** legacy `ShaderNodeMixRGB` is deprecated/broken in Blender 5.x (links to `Principled BSDF` can fail silently, leaving meshes flat grey). Always use `ShaderNodeMix` with `mix.data_type = "RGBA"` (`mix.inputs[0]` Factor, `mix.inputs[6]` A, `mix.inputs[7]` B, `mix.outputs[2]` Result), or link `ShaderNodeTexImage.outputs["Color"]` directly to `bsdf.inputs["Base Color"]`.
 - **EEVEE identifier:** `'BLENDER_EEVEE'` in 5.0+, `'BLENDER_EEVEE_NEXT'` in 4.2–4.5, `'BLENDER_EEVEE'` in 4.0–4.1. Check `bpy.app.version`, or use `'CYCLES'` on CPU for reliable headless previews.
 - **Auto smooth:** `mesh.use_auto_smooth` was removed in 4.1. Use `bpy.ops.object.shade_smooth()` or the Smooth by Angle modifier.
 - **OBJ export:** `bpy.ops.export_scene.obj` was removed in 4.0. Use `bpy.ops.wm.obj_export`.
@@ -130,7 +131,7 @@ blender -b --factory-startup --python-exit-code 1 --python <build_script.py>
 blender -b <scene.blend> --python-exit-code 1 --python <check_script.py>
 ```
 
-Blender exits with status 0 after a Python error unless `--python-exit-code` precedes `--python`, so read the output for tracebacks too. Confirm object names, dimensions, polygon counts, material assignments, and that exported files exist. Use direct observation and file review only. Do not create test suites, test harnesses, or benchmarks.
+Blender exits with status 0 after a Python error unless `--python-exit-code` precedes `--python`, so read the output for tracebacks too. Confirm object names, dimensions, polygon counts, material assignments, and that exported files exist. Keep the project folder clean: prefer `plg-blender_get_scene_info`, `plg-blender_validate_scene`, and `plg-blender_execute_blender_code` over creating throwaway `_probe*.py` or `qa_*.py` files; remove any temporary check scripts or debug renders before handoff. Use direct observation and file review only. Do not create test suites, test harnesses, or benchmarks.
 
 ## Handoff
 

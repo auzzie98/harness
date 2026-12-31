@@ -49,6 +49,7 @@ Keep base colors within about 0.02–0.9 and metallic at 0 or 1. Color textures 
 ## Blender 4.x / 5.x gotchas
 
 - **Principled BSDF sockets were renamed.** Use `'Specular IOR Level'`, `'Coat Weight'`, `'Subsurface Weight'`, `'Transmission Weight'`, `'Sheen Weight'`, and `'Emission Color'`. Never use the 3.x names `'Specular'`, `'Clearcoat'`, `'Subsurface'`, `'Transmission'`, `'Sheen'`, or `'Emission'`. Check `if name in bsdf.inputs` before assigning.
+- **Mix color nodes (`ShaderNodeMixRGB`):** legacy `ShaderNodeMixRGB` is deprecated/broken in Blender 5.x (links to `Principled BSDF` can fail silently, leaving meshes flat grey). Always use `ShaderNodeMix` with `mix.data_type = "RGBA"` (`mix.inputs[0]` Factor, `mix.inputs[6]` A, `mix.inputs[7]` B, `mix.outputs[2]` Result), or link `ShaderNodeTexImage.outputs["Color"]` directly to `bsdf.inputs["Base Color"]`, and verify `bsdf.inputs["Base Color"].is_linked` when using textures.
 - **EEVEE identifier:** `'BLENDER_EEVEE'` in 5.0+, `'BLENDER_EEVEE_NEXT'` in 4.2–4.5, `'BLENDER_EEVEE'` in 4.0–4.1. EEVEE also needs a working GPU, so use `'CYCLES'` on CPU for reliable headless previews.
 - **Auto smooth:** `mesh.use_auto_smooth` was removed in 4.1. Use `bpy.ops.object.shade_smooth()` or the Smooth by Angle modifier.
 - **Export operators:** `bpy.ops.export_scene.obj` (removed in 4.0) is now `bpy.ops.wm.obj_export`; `bpy.ops.export_mesh.stl` (removed in 4.2) is now `bpy.ops.wm.stl_export`.
@@ -87,5 +88,7 @@ Run `plg-blender_validate_scene`, then confirm by inspection:
 - Every visible mesh has a material and no missing image textures.
 - Scale is applied, normals face outward, and objects sit on the floor without intersecting.
 - No blown highlights, crushed shadows, or heavy noise in the render.
+
+Avoid blind pixel-probing spirals (do not create repeated `_probe*.py` or `qa_*.py` scripts). If a render looks wrong or cannot be viewed directly, check `bsdf.inputs["Base Color"].is_linked`, node links, camera bounds, and `plg-blender_validate_scene` directly, fix the root cause, re-render, and clean up any temporary files.
 
 Never generate test suites, harnesses, or benchmarks. Blender is already installed at `${BLENDER_PATH}`; never tell the user to install it. To open a scene: `"${BLENDER_PATH}" <scene.blend>`, or use `plg-blender_open_in_blender` during the session.
