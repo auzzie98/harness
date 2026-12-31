@@ -428,6 +428,10 @@ class TestAgentDeleteRevertAndFactoryReset(unittest.TestCase):
                     mock.patch.object(hs, "CUSTOM_MODELS_FILE", cmod_f), \
                     mock.patch.object(hsched, "SCHEDULES_FILE", sched_f), \
                     mock.patch.object(hsched, "SCHEDULE_STATE_FILE", sstate_f), \
+                    mock.patch.object(cli.hp, "STORE_DIR", cfg_dir / "harness-plugins"), \
+                    mock.patch.object(cli.hp, "REGISTRY_FILE", cfg_dir / "harness-plugins.json"), \
+                    mock.patch.object(cli.hp, "SECRETS_FILE", cfg_dir / "harness-plugin-secrets.json"), \
+                    mock.patch.object(cli.hp, "BACKUP_DIR", cfg_dir / "harness-plugin-backups"), \
                     mock.patch.object(hsched, "sync_os_scheduler", return_value={"ok": True}) as mock_sync:
                 summary = cli.factory_reset(workspace=ws)
 

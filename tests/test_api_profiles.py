@@ -614,6 +614,7 @@ class TestCustomStacksAndAgentFiles(unittest.TestCase):
             mock.patch.object(cli, "ENV_FILE", self.tmp / "cloud-coder.env"),
             mock.patch.object(cli, "CUSTOM_STACKS_FILE", self.stacks_file),
             mock.patch.object(cli, "WORKSPACE", self.workspace),
+            mock.patch.object(cli.hp, "REGISTRY_FILE", self.tmp / "harness-plugins.json"),
         ]
         for p in self.patches:
             p.start()
