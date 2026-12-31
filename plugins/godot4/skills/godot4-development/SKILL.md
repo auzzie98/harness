@@ -53,17 +53,29 @@ Use exact case for `res://` paths. In text scenes, declare external scripts and 
 
 Use Project Settings → Input Map for persistent actions. Reuse existing bindings. For a fresh desktop prototype the built-in `ui_left`, `ui_right`, `ui_up`, and `ui_down` support arrow keys. For a game with menus, define separate gameplay actions so UI navigation cannot move the player.
 
-To add a default binding at runtime, call this helper from Main's `_ready()`, for example `bind_key(&"restart", KEY_R)` or `bind_key(&"jump", KEY_SPACE)`. Runtime bindings last for the session. Preserve player remaps.
+**Never hand-write JSON dicts (such as `{"type": "Key", "physical_keycode": 65}`) under `[input]` in `project.godot`** — Godot 4 ignores plain dicts there and requires serialized `Object(InputEventKey,...)` syntax. Instead, always register custom actions at runtime in Main's `_ready()` using `InputMap.add_action()` / `InputMap.action_add_event()`.
+
+To add default bindings at runtime, call these helpers from Main's `_ready()`, for example `bind_key(&"move_left", KEY_A)`, `bind_key(&"move_left", KEY_LEFT)`, `bind_mouse(&"shoot", MOUSE_BUTTON_LEFT)`, or `bind_key(&"restart", KEY_R)`. Runtime bindings last for the session and preserve player remaps.
 
 ```gdscript
 func bind_key(action: StringName, key: Key) -> void:
     if not InputMap.has_action(action):
         InputMap.add_action(action)
-    if InputMap.action_get_events(action).is_empty():
-        var event := InputEventKey.new()
-        event.physical_keycode = key
+    var event := InputEventKey.new()
+    event.physical_keycode = key
+    if not InputMap.action_has_event(action, event):
+        InputMap.action_add_event(action, event)
+
+func bind_mouse(action: StringName, button: MouseButton) -> void:
+    if not InputMap.has_action(action):
+        InputMap.add_action(action)
+    var event := InputEventMouseButton.new()
+    event.button_index = button
+    if not InputMap.action_has_event(action, event):
         InputMap.action_add_event(action, event)
 ```
+
+**Collision layers & masks are bitmasks, not layer numbers:** setting `collision_layer = 3` enables Layers 1 AND 2 (`0b11`), NOT Layer 3 (`4`). Always clear to `0` and use `set_collision_layer_value(layer_num, true)` and `set_collision_mask_value(layer_num, true)` so physics and hitbox layers never collide with the wrong actors.
 
 Use `Input.is_action_just_pressed()` for one-shot actions. Read continuous movement in `_physics_process()`. Both character classes use velocity in units per second. Godot applies the physics timestep inside `move_and_slide()`. Multiply acceleration by delta when integrating velocity.
 
