@@ -28,7 +28,7 @@ BACKEND_REQUIREMENTS = {
         ),
     },
     "hunyuan3d": {
-        "packages": ["torch", "PIL", "trimesh", "hy3dgen"],
+        "packages": ["torch", "PIL", "trimesh", "pymeshlab", "hy3dgen"],
         "install_hint": (
             "Open Settings → Plugins → 3D Model Generator → Configure… → Install / Repair Local Runtime, "
             "or run: harness plugins setup-runtime gen3d --profile hunyuan3d "
@@ -36,12 +36,12 @@ BACKEND_REQUIREMENTS = {
         ),
     },
     "trellis": {
-        "packages": ["torch", "PIL", "trimesh", "trellis"],
+        "packages": ["torch", "PIL", "trimesh", "open3d", "utils3d", "trellis"],
         "install_hint": (
             "Open Settings → Plugins → 3D Model Generator → Configure… → Install / Repair Local Runtime, "
             "or run: harness plugins setup-runtime gen3d --profile trellis "
-            "(note: full TRELLIS CUDA extensions require nvcc; for immediate local setup try --profile hunyuan3d, "
-            "or switch GEN3D_BACKEND=byo / set GEN3D_LOCAL_WORKER_URL)."
+            "(note: full TRELLIS CUDA texture baking requires nvcc; without nvcc, mesh-only GLB export is used). "
+            "Alternatively try --profile hunyuan3d, GEN3D_BACKEND=byo, or GEN3D_LOCAL_WORKER_URL."
         ),
     },
     "triposg": {
@@ -180,10 +180,22 @@ def run_backend(args):
         return out_path, {"device": device, "backend": backend}
 
     if backend == "trellis":
+        if not os.environ.get("ATTN_BACKEND"):
+            if importlib.util.find_spec("flash_attn") is not None:
+                os.environ["ATTN_BACKEND"] = "flash_attn"
+            elif importlib.util.find_spec("xformers") is not None:
+                os.environ["ATTN_BACKEND"] = "xformers"
+                os.environ.setdefault("SPARSE_ATTN_BACKEND", "xformers")
+            else:
+                os.environ["ATTN_BACKEND"] = "sdpa"
+        has_bake = (
+            importlib.util.find_spec("nvdiffrast") is not None
+            and importlib.util.find_spec("diff_gaussian_rasterization") is not None
+        )
+        run_formats = ["gaussian", "mesh"] if has_bake else ["mesh"]
         emit({"type": "progress", "progress": 0.35, "message": "Loading TRELLIS pipeline..."})
         if args.task == "text-to-3d":
             from trellis.pipelines import TrellisTextTo3DPipeline
-            from trellis.utils import postprocessing_utils
 
             ckpts_dir = model_dir / "ckpts"
             if not (ckpts_dir / "slat_dec_mesh_swin8_B_64l8m256c_fp16.safetensors").is_file():
@@ -198,24 +210,40 @@ def run_backend(args):
             pipe = TrellisTextTo3DPipeline.from_pretrained(str(model_dir))
             pipe.to(device)
             emit({"type": "progress", "progress": 0.65, "message": "Generating 3D asset from text..."})
-            outputs = pipe.run(args.input, seed=args.seed if args.seed is not None else 1)
+            outputs = pipe.run(args.input, seed=args.seed if args.seed is not None else 1, formats=run_formats)
         else:
             from trellis.pipelines import TrellisImageTo3DPipeline
-            from trellis.utils import postprocessing_utils
 
             pipe = TrellisImageTo3DPipeline.from_pretrained(str(model_dir))
             pipe.to(device)
             emit({"type": "progress", "progress": 0.65, "message": "Generating 3D asset from image..."})
-            outputs = pipe.run(image, seed=args.seed if args.seed is not None else 1)
+            outputs = pipe.run(image, seed=args.seed if args.seed is not None else 1, formats=run_formats)
 
-        glb = postprocessing_utils.to_glb(
-            outputs["gaussian"][0],
-            outputs["mesh"][0],
-            simplify=0.95,
-            texture_size=args.texture_size or 1024,
-        )
-        out_path = export_mesh(glb, args.output, args.format)
-        return out_path, {"device": device, "backend": backend}
+        if has_bake:
+            from trellis.utils import postprocessing_utils
+
+            glb = postprocessing_utils.to_glb(
+                outputs["gaussian"][0],
+                outputs["mesh"][0],
+                simplify=0.95,
+                texture_size=args.texture_size or 1024,
+            )
+            out_path = export_mesh(glb, args.output, args.format)
+            return out_path, {"device": device, "backend": backend, "textured": True}
+
+        import trimesh
+
+        m = outputs["mesh"][0]
+        verts = m.vertices.detach().cpu().numpy()
+        faces = m.faces.detach().cpu().numpy()
+        mesh = trimesh.Trimesh(vertices=verts, faces=faces, process=False)
+        out_path = export_mesh(mesh, args.output, args.format)
+        return out_path, {
+            "device": device,
+            "backend": backend,
+            "textured": False,
+            "note": "Exported untextured geometry mesh (nvdiffrast not installed; shade/texture in Blender).",
+        }
 
     if backend in ("triposg", "sf3d", "spar3d"):
         fail(

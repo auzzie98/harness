@@ -52,26 +52,42 @@ PROFILES = {
     "hunyuan3d": {
         "repo_url": "https://github.com/Tencent/Hunyuan3D-2.git",
         "repo_dir": "Hunyuan3D-2",
-        "extra_packages": ["pygltflib"],
+        "extra_packages": ["pygltflib", "pymeshlab", "xatlas", "tqdm"],
         "pth_name": "harness_gen3d_hunyuan3d.pth",
         "check_module": "hy3dgen",
+        "probe_import": "hy3dgen.shapegen",
         "needs_nvcc": False,
     },
     "triposr": {
         "repo_url": "https://github.com/VAST-AI-Research/TripoSR.git",
         "repo_dir": "TripoSR",
-        "extra_packages": ["imageio"],
+        "extra_packages": ["imageio", "tqdm"],
         "pth_name": "harness_gen3d_triposr.pth",
         "check_module": "tsr",
+        "probe_import": "tsr.system",
         "needs_nvcc": False,
     },
     "trellis": {
         "repo_url": "https://github.com/microsoft/TRELLIS.git",
         "repo_dir": "TRELLIS",
-        "extra_packages": ["easydict", "plyfile", "imageio"],
+        "extra_packages": [
+            "easydict",
+            "plyfile",
+            "imageio",
+            "imageio-ffmpeg",
+            "tqdm",
+            "open3d",
+            "xatlas",
+            "pyvista",
+            "pymeshfix",
+            "igraph",
+            "git+https://github.com/EasternJournalist/utils3d.git@9a4eb15e4021b67b12c460c7057d642626897ec8",
+        ],
+        "cuda_index_packages": ["xformers"],
         "optional_packages": ["spconv-cu124"],
         "pth_name": "harness_gen3d_trellis.pth",
         "check_module": "trellis",
+        "probe_import": "trellis.pipelines",
         "needs_nvcc": True,
     },
 }
@@ -172,9 +188,9 @@ def clone_or_update_repo(url: str, dest: Path, *, dry_run: bool = False) -> None
     run_cmd([git, "clone", "--depth", "1", url, str(dest)], dry_run=dry_run)
 
 
-def probe_runtime(py_exe: Path, check_module: str) -> dict:
+def probe_runtime(py_exe: Path, check_module: str, probe_import: str = "") -> dict:
     probe_code = (
-        "import importlib.util, json; "
+        "import importlib, importlib.util, json, os; "
         "out = {}; "
         "out['torch'] = importlib.util.find_spec('torch') is not None; "
         "out['PIL'] = importlib.util.find_spec('PIL') is not None; "
@@ -189,13 +205,25 @@ def probe_runtime(py_exe: Path, check_module: str) -> dict:
         " pass\n"
         "out['torch_version'] = torch_ver; "
         "out['cuda_available'] = cuda; "
+        "imp_ok = False; imp_err = ''; "
+        f"target = {probe_import!r}\n"
+        "if target:\n"
+        " if not os.environ.get('ATTN_BACKEND') and importlib.util.find_spec('xformers') is not None:\n"
+        "  os.environ['ATTN_BACKEND'] = 'xformers'\n"
+        "  os.environ.setdefault('SPARSE_ATTN_BACKEND', 'xformers')\n"
+        " try:\n"
+        "  importlib.import_module(target)\n"
+        "  imp_ok = True\n"
+        " except Exception as exc:\n"
+        "  imp_err = f'{type(exc).__name__}: {exc}'\n"
+        "out['import_ok'] = imp_ok; out['import_error'] = imp_err; "
         "print(json.dumps(out))"
     )
     proc = subprocess.run(
         [str(py_exe), "-c", probe_code],
         capture_output=True,
         text=True,
-        timeout=30,
+        timeout=60,
         stdin=subprocess.DEVNULL,
     )
     if proc.returncode != 0:
@@ -266,6 +294,11 @@ def install_runtime(runtime_dir: Path, profile_id: str, device: str, dry_run: bo
 
     pip_install(["torch", "torchvision"], ["--index-url", torch_index])
     pip_install(CORE_PACKAGES + list(spec.get("extra_packages") or []))
+    if use_cuda:
+        for cuda_pkg in spec.get("cuda_index_packages") or []:
+            rc = pip_install([cuda_pkg], ["--index-url", torch_index], allow_fail=True)
+            if rc != 0:
+                warnings.append(f"Optional CUDA package '{cuda_pkg}' failed to install from {torch_index}; falling back.")
     for opt_pkg in spec.get("optional_packages") or []:
         rc = pip_install([opt_pkg], allow_fail=True)
         if rc != 0:
@@ -297,7 +330,7 @@ def install_runtime(runtime_dir: Path, profile_id: str, device: str, dry_run: bo
     say(f"Registered {repo_dest} in {pth_file}")
 
     # 4. Probe venv and persist metadata
-    probe = probe_runtime(py_exe, spec["check_module"])
+    probe = probe_runtime(py_exe, spec["check_module"], spec.get("probe_import", ""))
     say(f"Probe: {json.dumps(probe)}")
     info = {
         "ok": True,
@@ -313,10 +346,14 @@ def install_runtime(runtime_dir: Path, profile_id: str, device: str, dry_run: bo
         "torch_version": probe.get("torch_version", ""),
         "cuda_available": bool(probe.get("cuda_available")),
         "packages": {k: bool(probe.get(k)) for k in ("torch", "PIL", "trimesh", spec["check_module"])},
+        "import_ok": bool(probe.get("import_ok")),
+        "import_error": str(probe.get("import_error") or ""),
         "warnings": warnings,
     }
     if not probe.get(spec["check_module"]):
         warnings.append(f"Module '{spec['check_module']}' did not resolve in probe; check repository layout.")
+    elif spec.get("probe_import") and not probe.get("import_ok"):
+        warnings.append(f"Import check failed for '{spec['probe_import']}': {probe.get('import_error')}")
     if use_cuda and not probe.get("cuda_available"):
         warnings.append("PyTorch installed, but torch.cuda.is_available() returned False.")
 
