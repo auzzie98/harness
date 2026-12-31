@@ -1,0 +1,125 @@
+{
+  "schema": 1,
+  "id": "blender",
+  "name": "Blender 3D",
+  "version": "1.0.0",
+  "description": "Build, shade, light, render, validate, and export Blender 3D assets and scenes with bpy/bmesh, CC0 Python templates, and Blender MCP.",
+  "author": "Harness",
+  "license": "MIT",
+  "platforms": ["linux", "windows", "darwin"],
+  "requires": [
+    { "kind": "binary", "name": "node", "min_version": "18" },
+    { "kind": "blender", "env_var": "BLENDER_PATH", "fallback_version": "4.5.0" }
+  ],
+  "secrets": [],
+  "mcp": [
+    {
+      "id": "blender",
+      "runner": "node",
+      "package": "mcp/server.mjs",
+      "args": [],
+      "env": { "BLENDER_PATH": "${runtime:BLENDER_PATH}" },
+      "tools": [
+        "get_blender_version",
+        "list_blend_files",
+        "get_scene_info",
+        "create_blend_file",
+        "execute_blender_code",
+        "render_preview",
+        "export_model",
+        "validate_scene",
+        "open_in_blender",
+        "stop_blender"
+      ]
+    }
+  ],
+  "skills": [
+    {
+      "id": "modeling",
+      "path": "skills/blender-modeling/SKILL.md",
+      "description": "Build, inspect, validate, and export Blender 3D models and scenes using bpy/bmesh, approved Blender MCP tools, and headless execution."
+    },
+    {
+      "id": "lookdev",
+      "path": "skills/blender-lookdev/SKILL.md",
+      "description": "Shade, light, frame, render, and quality-check Blender 3D scenes with Principled BSDF materials, studio lighting, and Cycles/EEVEE previews."
+    },
+    {
+      "id": "prompting",
+      "path": "skills/blender-prompting/SKILL.md",
+      "description": "Turn rough 3D model, environment, product-render, or game-asset ideas into strong, copy-pasteable Blender prompts with dimensions, topology, materials, lighting, and verification."
+    }
+  ],
+  "agents": [
+    {
+      "id": "artist",
+      "name": "plg-blender-artist",
+      "description": "Blender 3D technical artist and developer: builds procedural 3D models and scenes with bpy/bmesh, applies PBR materials and lighting, renders previews, exports GLB/FBX/OBJ/USD, launches Blender (plg-blender_open_in_blender), and verifies scenes headlessly.",
+      "mode": "primary",
+      "prompt": "agents/blender-artist.md",
+      "temperature": 0.4,
+      "max_tokens": 8192,
+      "capabilities": ["read", "edit", "shell"],
+      "edit_globs": ["*.py", "*.json", "*.md", "*.txt", "*.cfg", "*.toml", "*.yaml", "*.yml", "*.mtl", "*.obj", "*.svg"],
+      "shell_commands": [
+        "blender *",
+        "blender --version",
+        "blender -b --factory-startup --python *",
+        "blender -b * --python *"
+      ],
+      "mcp": ["blender"],
+      "skills": ["modeling", "lookdev"]
+    },
+    {
+      "id": "lookdev",
+      "name": "plg-blender-lookdev",
+      "description": "Blender 3D look-development, lighting, camera, rendering, and scene-QA specialist: crafts Principled BSDF materials, 3-point/studio lighting, camera framing, Cycles/EEVEE preview renders (plg-blender_render_preview), and scene validation (plg-blender_validate_scene).",
+      "mode": "subagent",
+      "prompt": "agents/blender-lookdev.md",
+      "temperature": 0.3,
+      "max_tokens": 6144,
+      "capabilities": ["read", "edit", "shell"],
+      "edit_globs": ["*.py", "*.json", "*.md", "*.txt", "*.cfg"],
+      "shell_commands": [
+        "blender *",
+        "blender --version",
+        "blender -b * --python *"
+      ],
+      "mcp": ["blender"],
+      "skills": ["lookdev"]
+    },
+    {
+      "id": "prompter",
+      "name": "Blender Prompter",
+      "description": "Blender 3D prompt architect: turns rough 3D model, environment, product-render, or game-asset ideas into crisp, copy-pasteable Blender prompts with accurate dimensions, topology, PBR materials, lighting, and verification steps.",
+      "mode": "primary",
+      "prompt": "agents/blender-prompter.md",
+      "temperature": 0.3,
+      "max_tokens": 4096,
+      "capabilities": ["read"],
+      "edit_globs": [],
+      "shell_commands": [],
+      "mcp": [],
+      "skills": ["prompting"]
+    }
+  ],
+  "stacks": [
+    {
+      "id": "blender",
+      "label": "Blender 3D",
+      "short_desc": "Blender Artist + Blender Prompter with MCP, headless rendering & export",
+      "default_agent": "artist",
+      "active_agents": ["artist", "prompter", "session-trace"],
+      "local_slots": 1
+    },
+    {
+      "id": "blender-team",
+      "label": "Blender 3D Team",
+      "short_desc": "Chief + Blender Artist + Lookdev Specialist + Reviewer + Blender Prompter",
+      "default_agent": "chief-of-staff",
+      "active_agents": ["chief-of-staff", "artist", "lookdev", "reviewer", "prompter", "session-trace"],
+      "local_slots": 2
+    }
+  ],
+  "assets_dir": "assets"
+}

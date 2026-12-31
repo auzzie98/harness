@@ -9,6 +9,15 @@
       "repo": "auzzie98/harness-plugin-godot4",
       "ref": "main",
       "local_fallback": "plugins/godot4"
+    },
+    {
+      "id": "blender",
+      "name": "Blender 3D",
+      "description": "Blender 3D modeling, materials, lighting, rendering, and export agents, skills, and MCP tools.",
+      "platforms": ["linux", "windows", "darwin"],
+      "repo": "auzzie98/harness-plugin-blender",
+      "ref": "main",
+      "local_fallback": "plugins/blender"
     }
   ]
 }

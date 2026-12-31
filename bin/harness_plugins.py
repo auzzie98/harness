@@ -67,10 +67,13 @@ PLATFORMS = ("linux", "windows", "darwin")
 
 SOURCE_HOSTS = ("github.com", "codeload.github.com", "api.github.com")
 ASSET_HOSTS = ("github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com")
+BLENDER_ASSET_HOSTS = ("ftp.nluug.nl", "mirrors.ocf.berkeley.edu", "download.blender.org")
 MAX_ARCHIVE_BYTES = 100 * 1024**2
 MAX_TREE_BYTES = 200 * 1024**2
 MAX_FILES = 5000
 MAX_GODOT_BYTES = 400 * 1024**2
+MAX_BLENDER_BYTES = 700 * 1024**2
+MAX_BLENDER_EXTRACTED_BYTES = 1800 * 1024**2
 MCP_TIMEOUT = 15.0
 NPM_TIMEOUT = 600.0
 
@@ -295,6 +298,12 @@ def validate_manifest(raw: object) -> dict:
                 raise PluginError(f"Invalid Godot fallback_version: {version!r}")
             out["requires"].append({"kind": "godot4", "fallback_version": version,
                                     "env_var": _env_key(req.get("env_var") or "GODOT_PATH", "requires")})
+        elif req.get("kind") == "blender":
+            version = str(req.get("fallback_version") or "4.5.0")
+            if not re.fullmatch(r"[45]\.\d+(\.\d+)?", version):
+                raise PluginError(f"Invalid Blender fallback_version: {version!r}")
+            out["requires"].append({"kind": "blender", "fallback_version": version,
+                                    "env_var": _env_key(req.get("env_var") or "BLENDER_PATH", "requires")})
         else:
             raise PluginError(f"Unknown requirement kind: {req.get('kind')!r}")
 
@@ -720,8 +729,8 @@ class _HostRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 def _check_url(url: str, hosts: tuple[str, ...]) -> None:
     parsed = urllib.parse.urlsplit(url)
-    if parsed.scheme != "https" or parsed.hostname not in hosts or parsed.username:
-        raise PluginError(f"Refusing download from a non-GitHub URL: {parsed.scheme}://{parsed.hostname}")
+    if parsed.scheme != "https" or parsed.hostname not in hosts or parsed.username is not None:
+        raise PluginError(f"Refusing download from an untrusted host: {parsed.scheme}://{parsed.hostname}")
 
 
 def _download(url: str, dest: Path, hosts: tuple[str, ...], cap: int, cancel=None,
@@ -946,6 +955,115 @@ def _download_godot(version: str, root: Path, cancel=None, progress: Optional[Ca
     return str(target)
 
 
+def _blender_major(path: str) -> int:
+    return int(_binary_version(path).split(".")[0] or 0)
+
+
+def _find_blender(env_var: str) -> Optional[str]:
+    candidates = [os.environ.get(env_var), _which("blender")]
+    if hs.IS_LINUX:
+        candidates.extend(["/snap/bin/blender", "/usr/bin/blender", "/usr/local/bin/blender"])
+    elif hs.IS_MACOS:
+        candidates.append("/Applications/Blender.app/Contents/MacOS/Blender")
+    elif hs.IS_WINDOWS:
+        base = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Blender Foundation"
+        if base.is_dir():
+            candidates.extend(str(p) for p in sorted(base.glob("Blender */blender.exe"), reverse=True))
+    for candidate in dict.fromkeys(candidates):
+        if candidate and Path(candidate).is_file() and _blender_major(candidate) >= 4:
+            return str(Path(candidate).absolute())
+    return None
+
+
+def _extract_blender_archive(archive: Path, dest: Path, is_zip: bool, cancel=None) -> None:
+    total = 0
+    prefix = None
+    links = []
+    try:
+        with zipfile.ZipFile(archive) if is_zip else tarfile.open(archive, "r|xz") as bundle:
+            for count, member in enumerate(bundle.infolist() if is_zip else bundle, 1):
+                _check_cancel(cancel)
+                name = member.orig_filename if is_zip else member.name
+                parts = PurePosixPath(name).parts
+                if not parts or name.startswith("/") or ".." in parts or "\\" in name or ":" in name:
+                    raise PluginError(f"Unsafe Blender archive path: {name!r}")
+                prefix = prefix or parts[0]
+                directory = member.is_dir() if is_zip else member.isdir()
+                if prefix != parts[0] or (len(parts) == 1 and not directory):
+                    raise PluginError("Expected a single Blender archive directory.")
+                total += member.file_size if is_zip else member.size
+                if count > 25000 or total > MAX_BLENDER_EXTRACTED_BYTES:
+                    raise PluginError("Blender archive exceeds the size or file-count limit.")
+                if len(parts) == 1:
+                    continue
+                target = _inside(dest, "/".join(parts[1:]))
+                if directory:
+                    target.mkdir(parents=True, exist_ok=True)
+                    continue
+                target.parent.mkdir(parents=True, exist_ok=True)
+                mode = member.external_attr >> 16 if is_zip else member.mode
+                if not is_zip and member.issym():
+                    links.append((target, member.linkname))
+                    continue
+                if (is_zip and mode & 0o170000 == 0o120000) or (not is_zip and not member.isreg()):
+                    raise PluginError(f"Unsupported Blender archive entry: {name!r}")
+                source = bundle.open(member) if is_zip else bundle.extractfile(member)
+                with source, open(target, "xb") as output:
+                    shutil.copyfileobj(source, output)
+                if not hs.IS_WINDOWS and (not is_zip or mode & 0o777):
+                    target.chmod(mode & 0o777)
+        # Install library links last so archive writes never traverse them.
+        for target, link in links:
+            resolved = (target.parent / link).resolve()
+            if Path(link).is_absolute() or "\\" in link or ":" in link or not resolved.is_relative_to(dest.resolve()):
+                raise PluginError(f"Unsafe Blender archive link: {link!r}")
+            target.symlink_to(os.path.relpath(resolved, target.parent))
+    except (tarfile.TarError, zipfile.BadZipFile, EOFError, OSError) as exc:
+        raise PluginError(f"Cannot extract Blender archive: {exc}") from None
+
+
+def _download_blender(version: str, root: Path, cancel=None, progress=None, log=None) -> str:
+    if not (hs.IS_LINUX or hs.IS_WINDOWS) or platform.machine().lower() not in ("x86_64", "amd64"):
+        raise PluginError("Blender 4+ was not found. Install it and set BLENDER_PATH.")
+    suffix = "windows-x64.zip" if hs.IS_WINDOWS else "linux-x64.tar.xz"
+    filename = f"blender-{version}-{suffix}"
+    major_minor = ".".join(version.split(".")[:2])
+    mirrors = (f"https://ftp.nluug.nl/pub/graphics/blender/release/Blender{major_minor}",
+               f"https://mirrors.ocf.berkeley.edu/blender/release/Blender{major_minor}")
+    dest = root / ".runtime" / "blender"
+    with tempfile.TemporaryDirectory(prefix="harness-blender.") as tmp:
+        archive = Path(tmp) / filename
+        for base in mirrors:
+            _say(log, f"Downloading Blender {version} from {base}")
+            try:
+                _download(f"{base}/{filename}", archive, BLENDER_ASSET_HOSTS, MAX_BLENDER_BYTES,
+                          cancel, progress, "Downloading Blender")
+                break
+            except PluginFetchError:
+                if base == mirrors[-1]:
+                    raise
+        sums = Path(tmp) / "sums.txt"
+        try:
+            _download(f"{base}/blender-{version}.sha256", sums, BLENDER_ASSET_HOSTS, 1024**2, cancel)
+        except PluginFetchError:
+            _say(log, "WARNING: Blender checksum list unavailable; relying on HTTPS only.")
+        else:
+            digest = hashlib.sha256()
+            with archive.open("rb") as fh:
+                while chunk := fh.read(1024**2):
+                    _check_cancel(cancel)
+                    digest.update(chunk)
+            if f"{digest.hexdigest()}  {filename}" not in sums.read_text(encoding="utf-8").splitlines():
+                raise PluginError("Blender download failed checksum verification.")
+        _extract_blender_archive(archive, dest, hs.IS_WINDOWS, cancel)
+    binary = dest / ("blender.exe" if hs.IS_WINDOWS else "blender")
+    if not binary.is_file():
+        raise PluginError("Blender binary missing from archive.")
+    if not hs.IS_WINDOWS:
+        os.chmod(binary, 0o755)
+    return str(binary)
+
+
 def _write_wrapper(root: Path, name: str, target: str) -> None:
     bin_dir = root / ".runtime" / "bin"
     if hs.IS_WINDOWS:
@@ -962,6 +1080,20 @@ def _provision(entry: dict, previous_root: Optional[Path], cancel=None, progress
         _check_cancel(cancel)
         if req["kind"] == "binary":
             _check_binary(req)
+            continue
+        if req["kind"] == "blender":
+            found = _find_blender(req["env_var"])
+            if not found and previous_root:
+                old = previous_root / ".runtime" / "blender"
+                binary = old / ("blender.exe" if hs.IS_WINDOWS else "blender")
+                if binary.is_file() and _blender_major(str(binary)) >= 4:
+                    dest = root / ".runtime" / "blender"
+                    shutil.copytree(old, dest, symlinks=True)
+                    found = str(dest / binary.name)
+            found = found or _download_blender(req["fallback_version"], root, cancel, progress, log)
+            _write_wrapper(root, "blender", found)
+            entry["runtime_env"][req["env_var"]] = found
+            _say(log, f"Using Blender: {found}")
             continue
         found = _find_godot(req["env_var"])
         if not found:
@@ -1466,10 +1598,14 @@ def doctor(plugin_id: str, workspace: Optional[Path] = None, log: Optional[Calla
             try:
                 if req["kind"] == "binary":
                     _check_binary(req)
-                else:
+                elif req["kind"] == "godot4":
                     path = (entry.get("runtime_env") or {}).get(req["env_var"], "")
                     if not path or _binary_version(path).split(".")[0] != "4":
                         raise PluginError("Godot 4 is missing; run update to provision it.")
+                elif req["kind"] == "blender":
+                    path = (entry.get("runtime_env") or {}).get(req["env_var"], "")
+                    if not path or not Path(path).is_file() or _blender_major(path) < 4:
+                        raise PluginError("Blender 4+ is missing; run update to provision it.")
             except PluginError as exc:
                 problems.append(str(exc))
         secrets = _load_secrets().get(plugin_id) or {}
