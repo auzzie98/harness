@@ -11,6 +11,17 @@
   "requires": [
     { "kind": "binary", "name": "node", "min_version": "18" }
   ],
+  "runtime_installer": {
+    "script": "scripts/setup_local_runtime.py",
+    "label": "Local 3D Python Runtime",
+    "description": "Creates an isolated venv (PyTorch + CUDA/CPU + trimesh + pillow + model repo) inside the gen3d plugin runtime folder without modifying Harness core.",
+    "setting_key": "GEN3D_LOCAL_PYTHON",
+    "profiles": [
+      { "id": "hunyuan3d", "label": "Hunyuan3D-2 (Recommended — no CUDA toolkit / nvcc needed)" },
+      { "id": "triposr", "label": "TripoSR (Lightweight / fastest — no CUDA toolkit / nvcc needed)" },
+      { "id": "trellis", "label": "TRELLIS (Advanced — CUDA toolkit / nvcc needed for full extensions)" }
+    ]
+  },
   "secrets": [
     {
       "key": "TRIPO_API_KEY",
@@ -307,7 +318,9 @@
       "runner": "node",
       "package": "mcp/server.mjs",
       "args": [],
-      "env": {},
+      "env": {
+        "GEN3D_RUNTIME_DIR": "${RUNTIME_DIR}"
+      },
       "tools": [
         "get_3d_capabilities",
         "list_3d_models",

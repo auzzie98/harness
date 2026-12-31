@@ -69,6 +69,23 @@ class TestGen3dManifestAndCatalog(unittest.TestCase):
             ["plg-godot4-dev", "plg-blender-artist", "plg-blender-lookdev"],
         )
         self.assertEqual({s["id"] for s in manifest["stacks"]}, {"gen3d", "gen3d-game-team"})
+        inst = manifest["runtime_installer"]
+        self.assertIsNotNone(inst)
+        self.assertEqual(inst["script"], "scripts/setup_local_runtime.py")
+        self.assertEqual(inst["setting_key"], "GEN3D_LOCAL_PYTHON")
+        self.assertEqual([p["id"] for p in inst["profiles"]], ["hunyuan3d", "triposr", "trellis"])
+
+    def test_runtime_installer_manifest_rejects_bad_paths_and_keys(self) -> None:
+        base = json.loads(GEN3D_MANIFEST.read_text(encoding="utf-8"))
+        bad_path = json.loads(json.dumps(base))
+        bad_path["runtime_installer"]["script"] = "../evil.py"
+        with self.assertRaises(hp.PluginError):
+            hp.validate_manifest(bad_path)
+
+        bad_key = json.loads(json.dumps(base))
+        bad_key["runtime_installer"]["setting_key"] = "NONEXISTENT_KEY"
+        with self.assertRaises(hp.PluginError):
+            hp.validate_manifest(bad_key)
 
     def test_sibling_manifests_remain_compatible(self) -> None:
         for name in ("blender", "godot4"):
@@ -305,6 +322,36 @@ class TestPluginSettingsSecretsAndLifecycle(unittest.TestCase):
         self.assertIn("plg-blender-artist", granted_sub)
         self.assertNotIn("plg-blender-lookdev", granted_sub)
 
+    def test_run_plugin_runtime_installer_dry_run_and_setting_save(self) -> None:
+        hp.install(str(GEN3D_DIR), self.ws, local=True)
+        logs: list[str] = []
+        res = hp.run_plugin_runtime_installer(
+            "gen3d",
+            profile="hunyuan3d",
+            workspace=self.ws,
+            log=logs.append,
+            dry_run=True,
+        )
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["dry_run"])
+        self.assertEqual(res["profile"], "hunyuan3d")
+        self.assertTrue(any("[dry-run]" in line for line in logs))
+        # Dry run must NOT persist GEN3D_LOCAL_PYTHON
+        self.assertEqual(hp.get_plugin_settings("gen3d")["GEN3D_LOCAL_PYTHON"], "")
+
+        # Non-dry-run mock script automatically persists GEN3D_LOCAL_PYTHON
+        fake_script = hp.STORE_DIR / "gen3d" / "scripts" / "setup_local_runtime.py"
+        fake_py = str(self.root / "fake-venv" / "bin" / "python")
+        fake_script.write_text(
+            "import json\n"
+            f"print('<<<HARNESS_RUNTIME_JSON>>>' + json.dumps({{'ok': True, 'python_path': {fake_py!r}, 'cuda_available': True}}) + '<<<END_HARNESS_RUNTIME_JSON>>>')\n",
+            encoding="utf-8",
+        )
+        res2 = hp.run_plugin_runtime_installer("gen3d", profile="triposr", workspace=self.ws)
+        self.assertTrue(res2["ok"])
+        self.assertEqual(res2["saved_setting"], "GEN3D_LOCAL_PYTHON")
+        self.assertEqual(hp.get_plugin_settings("gen3d")["GEN3D_LOCAL_PYTHON"], fake_py)
+
 
 class TestGpuHandoffController(unittest.TestCase):
     def _req(self, url: str, method: str, token: str | None = None, body: dict | None = None) -> tuple[int, dict]:
@@ -530,6 +577,33 @@ class TestGen3dMcpServer(unittest.TestCase):
             self.assertFalse(live["ok"])
             self.assertTrue(any("VRAM" in w for w in live.get("warnings", [])))
 
+    def test_mcp_auto_discovers_managed_venv_python(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            runtime_dir = Path(tmp) / "runtime"
+            rel = Path("venv/Scripts/python.exe") if os.name == "nt" else Path("venv/bin/python")
+            fake_py = runtime_dir / rel
+            fake_py.parent.mkdir(parents=True)
+            fake_py.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+            reqs = [
+                {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "1.0"}}},
+                {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "get_3d_capabilities", "arguments": {}}},
+            ]
+            replies = {
+                r["id"]: r
+                for r in self._mcp_session(
+                    reqs,
+                    {
+                        "GEN3D_RUNTIME_DIR": str(runtime_dir),
+                        "GEN3D_LOCAL_PYTHON": "",
+                    },
+                )
+                if "id" in r
+            }
+            caps = json.loads(replies[2]["result"]["content"][0]["text"])
+            self.assertTrue(caps["local"]["managed_venv_installed"])
+            self.assertTrue(caps["local"]["python_managed"])
+            self.assertEqual(caps["local"]["python_command"], str(fake_py))
+
 
 class TestGuiSmoke(unittest.TestCase):
     def test_gui_dialogs_pool_switching_and_warnings(self) -> None:
@@ -567,6 +641,9 @@ class TestGuiSmoke(unittest.TestCase):
                 plugin = next(p for p in hp.list_plugins(ws) if p["id"] == "gen3d")
                 sdlg = hg.PluginSettingsDialog(parent, plugin)
                 self.assertTrue(sdlg.warning_label.isHidden())
+                self.assertIsNotNone(sdlg.runtime_profile_combo)
+                self.assertEqual(sdlg.runtime_profile_combo.count(), 3)
+                self.assertIsNotNone(sdlg.btn_runtime_install)
                 # Uncheck GPU handoff -> amber warning visible
                 sdlg.widgets["GEN3D_GPU_HANDOFF"].setChecked(False)
                 self.assertFalse(sdlg.warning_label.isHidden())

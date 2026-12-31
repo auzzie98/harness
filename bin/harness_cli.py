@@ -6227,6 +6227,8 @@ PLUGINS_USAGE = """Usage: harness plugins <command>
   doctor <id>                           Check requirements and MCP servers
   configure <id> [--set KEY=VAL ...] [--secret KEY=VAL ...] [--reset] [--yes]
                                         Reset settings or edit values (empty secret removes it)
+  setup-runtime <id> [--profile <name>] [--dry-run]
+                                        Install or repair a plugin's isolated local runtime
   uninstall <id> [--force]              Remove a plugin (edited files are backed up)"""
 
 
@@ -6384,10 +6386,36 @@ def _configure_plugin(pid: str, settings: dict, secrets: dict, *, reset=False, y
     return 0
 
 
+def _setup_plugin_runtime(pid: str, profile: str = "", *, dry_run: bool = False) -> int:
+    try:
+        result = hp.run_plugin_runtime_installer(
+            pid,
+            profile,
+            workspace=WORKSPACE,
+            log=lambda line: print(_strip_control(line)),
+            dry_run=dry_run,
+        )
+    except (OSError, hp.PluginError) as exc:
+        hs.notice(f"ERROR: {_strip_control(str(exc))}", file=sys.stderr)
+        return 1
+    if dry_run:
+        print(f"Dry run complete for '{pid}' (profile: {result.get('profile') or 'default'}).")
+    else:
+        print(f"Local runtime ready for '{pid}': {result.get('python_path', '')}")
+        if result.get("cuda_available") is not None:
+            print(f"  CUDA available: {'yes' if result['cuda_available'] else 'no'}")
+        if result.get("saved_setting"):
+            print(f"  Saved setting:  {result['saved_setting']}")
+        for warn in result.get("warnings") or []:
+            hs.notice(f"WARNING: {_strip_control(str(warn))}")
+    return 0
+
+
 def _configure_plugin_menu(plugin: dict) -> None:
     pid = plugin["id"]
     settings = plugin["settings"]
     items = settings + plugin["secrets"]
+    inst = plugin.get("runtime_installer")
     hs.section("Configure plugin")
     for idx, spec in enumerate(items, 1):
         key = spec["key"]
@@ -6398,10 +6426,26 @@ def _configure_plugin_menu(plugin: dict) -> None:
         else:
             state = "configured" if key in plugin["secrets_configured"] else "unset"
             hs.option(idx, f"{spec['prompt']} ({key}, {state})")
+    if inst:
+        _menu_key("i", f"Install / repair local runtime ({inst.get('label') or pid})")
     if settings:
         _menu_key("r", "Reset settings to defaults")
     _menu_key("b", "Back")
     raw = _read_prompt("Choose: ").strip().lower()
+    if raw == "i" and inst:
+        profiles = inst.get("profiles") or []
+        chosen = ""
+        if profiles:
+            print("\nRuntime profiles:")
+            for p_idx, prof in enumerate(profiles, 1):
+                hs.option(p_idx, f"{prof['id']} — {prof['label']}")
+            p_raw = _read_prompt("Choose profile [1]: ").strip() or "1"
+            p_sel = _parse_menu_choice(p_raw, 1, len(profiles))
+            if p_sel is None:
+                return
+            chosen = profiles[p_sel - 1]["id"]
+        _setup_plugin_runtime(pid, chosen)
+        return
     if raw == "r" and settings:
         _configure_plugin(pid, {}, {}, reset=True)
         return
@@ -6544,6 +6588,20 @@ def _handle_plugins_command(rest: list[str], assume_yes: bool = False) -> int:
             return 0
         args = ["list"]
     sub = args[0].strip().lower()
+    if sub == "setup-runtime":
+        command = [a for a in rest if a != "--dry-run"]
+        profile = ""
+        try:
+            if len(command) < 2 or command[0].lower() != sub or command[1].startswith("-"):
+                raise hp.PluginError("Expected setup-runtime <id> [--profile <name>] [--dry-run].")
+            if len(command) == 4 and command[2] == "--profile" and not command[3].startswith("-"):
+                profile = command[3]
+            elif len(command) != 2:
+                raise hp.PluginError("Expected setup-runtime <id> [--profile <name>] [--dry-run].")
+            return _setup_plugin_runtime(command[1], profile, dry_run="--dry-run" in flags)
+        except (OSError, ValueError) as exc:
+            hs.notice(f"ERROR: {_strip_control(str(exc))}", file=sys.stderr)
+            return 1
     if sub == "configure":
         command = [a for a in rest if a not in ("--yes", "-y", "--reset")]
         settings, secrets = {}, {}

@@ -334,11 +334,44 @@ def _model_specs(raw: dict) -> list[dict]:
     return specs
 
 
+def _runtime_installer_spec(raw: dict, settings: list[dict]) -> Optional[dict]:
+    inst = raw.get("runtime_installer")
+    if inst is None:
+        return None
+    if not isinstance(inst, dict):
+        raise PluginError("runtime_installer must be an object.")
+    script = str(inst.get("script") or "").strip()
+    if not script or not script.endswith(".py"):
+        raise PluginError("runtime_installer.script must be a relative .py path.")
+    _inside(Path("/plugin"), script)
+    profiles = []
+    for prof in _objects(inst.get("profiles"), "runtime_installer.profiles"):
+        profiles.append({
+            "id": _slug(prof.get("id"), "runtime_installer profile id"),
+            "label": _text(prof.get("label"), "runtime_installer profile label", required=True, limit=140),
+        })
+    if len({p["id"] for p in profiles}) != len(profiles):
+        raise PluginError("Duplicate runtime_installer profile id.")
+    setting_key = ""
+    if inst.get("setting_key"):
+        setting_key = _env_key(inst.get("setting_key"), "runtime_installer.setting_key")
+        if setting_key not in {s["key"] for s in settings}:
+            raise PluginError(f"runtime_installer.setting_key '{setting_key}' is not declared in settings.")
+    return {
+        "script": script,
+        "label": _text(inst.get("label"), "runtime_installer label", required=True, limit=120),
+        "description": _text(inst.get("description"), "runtime_installer description"),
+        "profiles": profiles,
+        "setting_key": setting_key,
+    }
+
+
 def validate_manifest(raw: object) -> dict:
     """Validate and normalize a schema-1 manifest; raise PluginError if unusable."""
     if not isinstance(raw, dict) or raw.get("schema") != 1:
         raise PluginError(f"{MANIFEST_NAME} must be an object with \"schema\": 1.")
     pid = _slug(raw.get("id"), "Plugin id")
+    settings = _setting_specs(raw)
     out = {
         "schema": 1, "id": pid,
         "name": _text(raw.get("name"), "name", required=True, limit=80),
@@ -349,7 +382,8 @@ def validate_manifest(raw: object) -> dict:
         "platforms": _strings(raw.get("platforms"), "platforms") or list(PLATFORMS),
         "assets_dir": str(raw.get("assets_dir") or ""),
         "gpu_handoff": _boolean(raw, "gpu_handoff"),
-        "settings": _setting_specs(raw), "models": _model_specs(raw),
+        "settings": settings, "models": _model_specs(raw),
+        "runtime_installer": _runtime_installer_spec(raw, settings),
     }
     if not set(out["platforms"]) <= set(PLATFORMS):
         raise PluginError(f"platforms must be drawn from {', '.join(PLATFORMS)}.")
@@ -1574,10 +1608,20 @@ def list_plugins(workspace: Optional[Path] = None) -> list[dict]:
         cat, entry = catalog.get(pid), installed.get(pid)
         manifest = entry["manifest"] if entry else _fallback_manifest(cat, ws)
         secrets = _load_secrets().get(pid) or {}
+        inst = manifest.get("runtime_installer")
+        inst_info = None
+        if isinstance(inst, dict):
+            inst_info = dict(inst)
+            if entry:
+                try:
+                    inst_info["script_path"] = str(_inside(STORE_DIR / pid, inst["script"]))
+                except PluginError:
+                    inst_info["script_path"] = ""
         details = {
             "settings": manifest.get("settings") or [], "setting_values": get_plugin_settings(pid, manifest),
             "secrets_configured": sorted(s["key"] for s in manifest.get("secrets", []) if secrets.get(s["key"])),
             "models_count": len(manifest.get("models") or []), "gpu_handoff": bool(manifest.get("gpu_handoff")),
+            "runtime_installer": inst_info,
         }
         if not entry:
             out.append({
@@ -1618,6 +1662,128 @@ def list_plugins(workspace: Optional[Path] = None) -> list[dict]:
 
 def get_plugin(plugin_id: str, workspace: Optional[Path] = None) -> Optional[dict]:
     return next((p for p in list_plugins(workspace) if p["id"] == plugin_id), None)
+
+
+_RUNTIME_BEGIN = "<<<HARNESS_RUNTIME_JSON>>>"
+_RUNTIME_END = "<<<END_HARNESS_RUNTIME_JSON>>>"
+
+
+def run_plugin_runtime_installer(
+    pid: str,
+    profile: str = "",
+    *,
+    workspace: Optional[Path] = None,
+    log: Optional[Callable[[str], None]] = None,
+    cancel=None,
+    dry_run: bool = False,
+) -> dict:
+    """Run an installed plugin's declared runtime_installer script and save its setting_key."""
+    _ = _workspace(workspace)
+    entry = _require_entry(load_registry(), pid)
+    manifest = entry["manifest"]
+    inst = manifest.get("runtime_installer")
+    if not isinstance(inst, dict):
+        raise PluginError(f"Plugin '{pid}' does not declare a runtime_installer.")
+    root = STORE_DIR / pid
+    script_path = _inside(root, inst["script"])
+    if not script_path.is_file():
+        raise PluginError(f"Runtime installer script not found: {script_path}")
+
+    profiles = inst.get("profiles") or []
+    selected = (profile or "").strip()
+    if profiles:
+        valid_ids = {p["id"] for p in profiles}
+        if not selected:
+            selected = profiles[0]["id"]
+        elif selected not in valid_ids:
+            raise PluginError(
+                f"Unknown runtime profile '{selected}' for '{pid}'. "
+                f"Valid profiles: {', '.join(sorted(valid_ids))}."
+            )
+
+    runtime_dir = root / ".runtime"
+    cmd = [sys.executable, str(script_path), "--runtime-dir", str(runtime_dir)]
+    if selected:
+        cmd.extend(["--profile", selected])
+    if dry_run:
+        cmd.append("--dry-run")
+
+    env = _tool_env()
+    env["PYTHONUNBUFFERED"] = "1"
+    proc = subprocess.Popen(
+        _argv(cmd),
+        cwd=str(root),
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        bufsize=1,
+        start_new_session=not hs.IS_WINDOWS,
+    )
+    lines: list[str] = []
+    q: queue.Queue = queue.Queue()
+
+    def _reader() -> None:
+        try:
+            for line in proc.stdout:
+                q.put(line)
+        finally:
+            q.put(None)
+
+    threading.Thread(target=_reader, daemon=True).start()
+    try:
+        eof = False
+        while not eof:
+            _check_cancel(cancel)
+            try:
+                line = q.get(timeout=0.2)
+            except queue.Empty:
+                continue
+            if line is None:
+                eof = True
+                break
+            text = line.rstrip("\r\n")
+            lines.append(text)
+            if _RUNTIME_BEGIN not in text:
+                _say(log, text)
+        code = proc.wait(timeout=10)
+    except Exception:
+        _kill(proc)
+        raise
+    finally:
+        if proc.poll() is None:
+            _kill(proc)
+        if proc.stdout is not None:
+            with contextlib.suppress(OSError):
+                proc.stdout.close()
+
+    joined = "\n".join(lines)
+    start = joined.rfind(_RUNTIME_BEGIN)
+    end = joined.find(_RUNTIME_END, start) if start >= 0 else -1
+    result: Optional[dict] = None
+    if start >= 0 and end > start:
+        try:
+            parsed = json.loads(joined[start + len(_RUNTIME_BEGIN):end])
+            if isinstance(parsed, dict):
+                result = parsed
+        except ValueError:
+            result = None
+    if result is None:
+        if code != 0:
+            raise PluginError(f"Runtime installer exited with code {code}.")
+        raise PluginError("Runtime installer did not return structured result JSON.")
+    if not result.get("ok") or code != 0:
+        raise PluginError(str(result.get("error") or f"Runtime installer failed (exit {code})."))
+
+    setting_key = inst.get("setting_key") or ""
+    python_path = result.get("python_path")
+    if not dry_run and setting_key and isinstance(python_path, str) and python_path.strip():
+        set_plugin_settings(pid, {setting_key: python_path.strip()})
+        result["saved_setting"] = setting_key
+    return result
 
 
 def resolve_source_preview(source: str, workspace: Optional[Path] = None) -> dict:

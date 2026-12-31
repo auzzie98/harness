@@ -2156,6 +2156,32 @@ def _plugin_secret_specs(plugin: dict) -> list[dict]:
     return [s for s in specs or plugin.get("secrets") or [] if isinstance(s, dict) and s.get("key")]
 
 
+class _PluginRuntimeInstallThread(QThread):
+    log_line = Signal(str)
+    finished_result = Signal(bool, dict, str)
+
+    def __init__(self, pid: str, profile: str = "") -> None:
+        super().__init__()
+        self.pid = pid
+        self.profile = profile
+        self.cancel_event = threading.Event()
+
+    def cancel(self) -> None:
+        self.cancel_event.set()
+
+    def run(self) -> None:
+        try:
+            result = hp.run_plugin_runtime_installer(
+                self.pid,
+                self.profile,
+                log=self.log_line.emit,
+                cancel=self.cancel_event,
+            )
+            self.finished_result.emit(True, result, "")
+        except Exception as exc:
+            self.finished_result.emit(False, {}, str(exc) or type(exc).__name__)
+
+
 class PluginSettingsDialog(QDialog):
     def __init__(self, parent: QWidget, plugin: dict) -> None:
         super().__init__(parent)
@@ -2167,6 +2193,13 @@ class PluginSettingsDialog(QDialog):
         self.widgets: dict = {}
         self.initial: dict = {}
         self.secret_rows: dict = {}
+        self._runtime_thread: Optional[_PluginRuntimeInstallThread] = None
+        self.runtime_installer = plugin.get("runtime_installer") if isinstance(plugin.get("runtime_installer"), dict) else None
+        self.runtime_profile_combo: Optional[QComboBox] = None
+        self.btn_runtime_install: Optional[QPushButton] = None
+        self.btn_runtime_cancel: Optional[QPushButton] = None
+        self.runtime_log: Optional[QPlainTextEdit] = None
+        self.runtime_status: Optional[QLabel] = None
         try:
             values = hp.get_plugin_settings(self.pid)
         except Exception:
@@ -2233,6 +2266,43 @@ class PluginSettingsDialog(QDialog):
                 form.addRow(name, row)
                 self.secret_rows[key] = (edit, clear)
             body_layout.addWidget(box)
+
+        if self.runtime_installer:
+            box = QGroupBox(str(self.runtime_installer.get("label") or "Local Runtime"))
+            rl = QVBoxLayout(box)
+            if self.runtime_installer.get("description"):
+                desc = _plain_label("mutedSmall")
+                desc.setText(str(self.runtime_installer["description"]))
+                rl.addWidget(desc)
+            row = QHBoxLayout()
+            profiles = self.runtime_installer.get("profiles") or []
+            if profiles:
+                self.runtime_profile_combo = QComboBox()
+                for prof in profiles:
+                    self.runtime_profile_combo.addItem(str(prof.get("label") or prof["id"]), str(prof["id"]))
+                row.addWidget(self.runtime_profile_combo, 1)
+            self.btn_runtime_install = QPushButton("Install / Repair Local Runtime")
+            self.btn_runtime_install.setObjectName("primary")
+            self.btn_runtime_install.clicked.connect(self._start_runtime_install)
+            self.btn_runtime_cancel = QPushButton("Cancel")
+            self.btn_runtime_cancel.setEnabled(False)
+            self.btn_runtime_cancel.hide()
+            self.btn_runtime_cancel.clicked.connect(self._cancel_runtime_install)
+            row.addWidget(self.btn_runtime_install)
+            row.addWidget(self.btn_runtime_cancel)
+            rl.addLayout(row)
+            self.runtime_status = _plain_label("mutedSmall")
+            self.runtime_status.hide()
+            rl.addWidget(self.runtime_status)
+            self.runtime_log = QPlainTextEdit()
+            self.runtime_log.setReadOnly(True)
+            self.runtime_log.setMaximumBlockCount(2000)
+            self.runtime_log.setMinimumHeight(130)
+            self.runtime_log.setStyleSheet("font-family: monospace; font-size: 11px;")
+            self.runtime_log.hide()
+            rl.addWidget(self.runtime_log)
+            body_layout.addWidget(box)
+
         body_layout.addStretch(1)
         scroll.setWidget(body)
         layout.addWidget(scroll, 1)
@@ -2324,6 +2394,77 @@ class PluginSettingsDialog(QDialog):
             QMessageBox.warning(self, "Save Failed", str(exc) or type(exc).__name__)
             return
         self.accept()
+
+    def _start_runtime_install(self) -> None:
+        if self._runtime_thread is not None or not self.runtime_installer:
+            return
+        profile = self.runtime_profile_combo.currentData() if self.runtime_profile_combo else ""
+        if self.runtime_log is not None:
+            self.runtime_log.clear()
+            self.runtime_log.show()
+        if self.runtime_status is not None:
+            self.runtime_status.setText("Installing isolated local runtime...")
+            self.runtime_status.show()
+        if self.btn_runtime_install is not None:
+            self.btn_runtime_install.setEnabled(False)
+        if self.runtime_profile_combo is not None:
+            self.runtime_profile_combo.setEnabled(False)
+        if self.btn_runtime_cancel is not None:
+            self.btn_runtime_cancel.setEnabled(True)
+            self.btn_runtime_cancel.show()
+        thread = _PluginRuntimeInstallThread(self.pid, str(profile or ""))
+        thread.log_line.connect(self._append_runtime_log)
+        thread.finished_result.connect(self._runtime_install_finished)
+        self._runtime_thread = thread
+        _start_thread(thread)
+
+    def _append_runtime_log(self, line: str) -> None:
+        if self.runtime_log is not None:
+            self.runtime_log.appendPlainText(line)
+
+    def _cancel_runtime_install(self) -> None:
+        if self._runtime_thread is not None:
+            self._runtime_thread.cancel()
+        if self.btn_runtime_cancel is not None:
+            self.btn_runtime_cancel.setEnabled(False)
+        if self.runtime_status is not None:
+            self.runtime_status.setText("Cancelling runtime installation...")
+
+    def _runtime_install_finished(self, ok: bool, result: dict, error: str) -> None:
+        thread = self._runtime_thread
+        self._runtime_thread = None
+        if thread is not None:
+            thread.deleteLater()
+        if self.btn_runtime_install is not None:
+            self.btn_runtime_install.setEnabled(True)
+        if self.runtime_profile_combo is not None:
+            self.runtime_profile_combo.setEnabled(True)
+        if self.btn_runtime_cancel is not None:
+            self.btn_runtime_cancel.setEnabled(False)
+            self.btn_runtime_cancel.hide()
+        if not ok:
+            if self.runtime_status is not None:
+                self.runtime_status.setText(f"Failed: {error}")
+            return
+        self.changed = True
+        saved_key = str(result.get("saved_setting") or "")
+        py_path = str(result.get("python_path") or "")
+        if saved_key and py_path and saved_key in self.widgets and isinstance(self.widgets[saved_key], QLineEdit):
+            self.widgets[saved_key].setText(py_path)
+            self.initial[saved_key] = py_path
+        cuda_text = "yes" if result.get("cuda_available") else "no"
+        summary = f"Ready — {py_path} (CUDA available: {cuda_text})"
+        warnings = result.get("warnings") or []
+        if warnings:
+            summary += "\n" + "\n".join(str(w) for w in warnings)
+        if self.runtime_status is not None:
+            self.runtime_status.setText(summary)
+
+    def done(self, result: int) -> None:
+        if self._runtime_thread is not None:
+            self._runtime_thread.cancel()
+            self._runtime_thread.wait(3000)
+        super().done(result)
 
     def _reset(self) -> None:
         if not self._confirm("Reset Defaults", "Reset this plugin's settings to their defaults?\n"

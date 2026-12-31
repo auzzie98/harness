@@ -22,49 +22,49 @@ BACKEND_REQUIREMENTS = {
     "triposr": {
         "packages": ["torch", "PIL", "trimesh", "tsr"],
         "install_hint": (
-            "Install PyTorch (CUDA) + trimesh + pillow, then install TripoSR from "
-            "https://github.com/VAST-AI-Research/TripoSR (providing `tsr`), "
-            "or switch GEN3D_BACKEND=byo / set GEN3D_LOCAL_WORKER_URL."
+            "Open Settings → Plugins → 3D Model Generator → Configure… → Install / Repair Local Runtime, "
+            "or run: harness plugins setup-runtime gen3d --profile triposr "
+            "(alternatively switch GEN3D_BACKEND=byo or set GEN3D_LOCAL_WORKER_URL)."
         ),
     },
     "hunyuan3d": {
         "packages": ["torch", "PIL", "trimesh", "hy3dgen"],
         "install_hint": (
-            "Install PyTorch (CUDA) + trimesh + pillow, then install Hunyuan3D-2 from "
-            "https://github.com/Tencent/Hunyuan3D-2 (providing `hy3dgen`), "
-            "or switch GEN3D_BACKEND=byo / set GEN3D_LOCAL_WORKER_URL."
+            "Open Settings → Plugins → 3D Model Generator → Configure… → Install / Repair Local Runtime, "
+            "or run: harness plugins setup-runtime gen3d --profile hunyuan3d "
+            "(alternatively switch GEN3D_BACKEND=byo or set GEN3D_LOCAL_WORKER_URL)."
         ),
     },
     "trellis": {
         "packages": ["torch", "PIL", "trimesh", "trellis"],
         "install_hint": (
-            "Install PyTorch (CUDA) + trimesh + pillow, then install TRELLIS from "
-            "https://github.com/microsoft/TRELLIS (providing `trellis`), "
-            "or switch GEN3D_BACKEND=byo / set GEN3D_LOCAL_WORKER_URL."
+            "Open Settings → Plugins → 3D Model Generator → Configure… → Install / Repair Local Runtime, "
+            "or run: harness plugins setup-runtime gen3d --profile trellis "
+            "(note: full TRELLIS CUDA extensions require nvcc; for immediate local setup try --profile hunyuan3d, "
+            "or switch GEN3D_BACKEND=byo / set GEN3D_LOCAL_WORKER_URL)."
         ),
     },
     "triposg": {
         "packages": ["torch", "PIL", "trimesh", "diffusers", "triposg"],
         "install_hint": (
-            "Install PyTorch (CUDA) + diffusers + trimesh + pillow, then install TripoSG from "
-            "https://github.com/VAST-AI-Research/TripoSG (providing `triposg`), "
-            "or switch GEN3D_BACKEND=byo / set GEN3D_LOCAL_WORKER_URL."
+            "Install PyTorch (CUDA) + diffusers + trimesh + pillow + TripoSG in GEN3D_LOCAL_PYTHON "
+            "(https://github.com/VAST-AI-Research/TripoSG), or switch GEN3D_BACKEND=byo / set GEN3D_LOCAL_WORKER_URL."
         ),
     },
     "sf3d": {
         "packages": ["torch", "PIL", "trimesh", "sf3d"],
         "install_hint": (
-            "Install PyTorch (CUDA) + trimesh + pillow, accept gated license on Hugging Face, "
-            "and install stable-fast-3d from https://github.com/Stability-AI/stable-fast-3d "
-            "(providing `sf3d`), or switch GEN3D_BACKEND=byo / set GEN3D_LOCAL_WORKER_URL."
+            "Install PyTorch (CUDA) + trimesh + pillow + stable-fast-3d in GEN3D_LOCAL_PYTHON "
+            "(https://github.com/Stability-AI/stable-fast-3d, gated HF license), "
+            "or switch GEN3D_BACKEND=byo / set GEN3D_LOCAL_WORKER_URL."
         ),
     },
     "spar3d": {
         "packages": ["torch", "PIL", "trimesh", "spar3d"],
         "install_hint": (
-            "Install PyTorch (CUDA) + trimesh + pillow, accept gated license on Hugging Face, "
-            "and install stable-point-aware-3d from https://github.com/Stability-AI/stable-point-aware-3d "
-            "(providing `spar3d`), or switch GEN3D_BACKEND=byo / set GEN3D_LOCAL_WORKER_URL."
+            "Install PyTorch (CUDA) + trimesh + pillow + stable-point-aware-3d in GEN3D_LOCAL_PYTHON "
+            "(https://github.com/Stability-AI/stable-point-aware-3d, gated HF license), "
+            "or switch GEN3D_BACKEND=byo / set GEN3D_LOCAL_WORKER_URL."
         ),
     },
 }
@@ -156,13 +156,24 @@ def run_backend(args):
     if backend == "hunyuan3d":
         from hy3dgen.shapegen import Hunyuan3DDiTFlowMatchingPipeline
 
-        emit({"type": "progress", "progress": 0.35, "message": "Loading Hunyuan3D pipeline..."})
+        emit({"type": "progress", "progress": 0.3, "message": "Loading Hunyuan3D pipeline..."})
+        if image is not None and image.mode == "RGBA":
+            extrema = image.getextrema()
+            if len(extrema) >= 4 and extrema[3][0] == 255:
+                try:
+                    from rembg import remove as rembg_remove
+                    emit({"type": "progress", "progress": 0.32, "message": "Removing background (rembg)..."})
+                    image = rembg_remove(image)
+                except Exception:
+                    pass
         subfolder = (
             "hunyuan3d-dit-v2-mini-turbo"
             if "mini" in args.model_id
             else "hunyuan3d-dit-v2-0-turbo"
         )
         pipe = Hunyuan3DDiTFlowMatchingPipeline.from_pretrained(str(model_dir), subfolder=subfolder)
+        if hasattr(pipe, "to"):
+            pipe.to(device)
         emit({"type": "progress", "progress": 0.65, "message": "Generating 3D shape..."})
         mesh = pipe(image=image, num_inference_steps=5)[0]
         out_path = export_mesh(mesh, args.output, args.format)
@@ -174,6 +185,16 @@ def run_backend(args):
             from trellis.pipelines import TrellisTextTo3DPipeline
             from trellis.utils import postprocessing_utils
 
+            ckpts_dir = model_dir / "ckpts"
+            if not (ckpts_dir / "slat_dec_mesh_swin8_B_64l8m256c_fp16.safetensors").is_file():
+                emit({
+                    "type": "progress",
+                    "progress": 0.38,
+                    "message": (
+                        "Note: TRELLIS-text-large uses shared decoder weights from TRELLIS-image-large; "
+                        "if loading fails, download 'trellis-image-large' as well."
+                    ),
+                })
             pipe = TrellisTextTo3DPipeline.from_pretrained(str(model_dir))
             pipe.to(device)
             emit({"type": "progress", "progress": 0.65, "message": "Generating 3D asset from text..."})

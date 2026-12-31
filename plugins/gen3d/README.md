@@ -11,7 +11,19 @@ Includes headless Blender post-processing to normalize scale, place the mesh bas
 
 - **Node.js 18+** (zero external npm dependencies; pure ESM).
 - Optional: **Blender** for `postprocess_game_asset` and gated `open_blender_live_view`.
-- Optional: **Python + PyTorch/CUDA** virtualenv (or external local HTTP worker) for local open-weight generation.
+- Optional: **Python + PyTorch/CUDA** isolated runtime installed right inside the plugin (`~/.config/opencode/harness-plugins/gen3d/.runtime/venv`) — no changes to Harness core.
+
+### One-Click Isolated Local Runtime Installer
+
+- **GUI:** **Settings → Plugins → 3D Model Generator → Configure… → Local 3D Python Runtime** → pick a profile → **Install / Repair Local Runtime**
+- **CLI:**
+  ```sh
+  harness plugins setup-runtime gen3d --profile hunyuan3d   # recommended, no nvcc needed
+  harness plugins setup-runtime gen3d --profile triposr     # fastest / lightest, no nvcc needed
+  harness plugins setup-runtime gen3d --profile trellis     # full extensions require CUDA toolkit (nvcc)
+  ```
+
+The installer automatically saves `GEN3D_LOCAL_PYTHON`, and the MCP server also auto-discovers `<GEN3D_RUNTIME_DIR>/venv/bin/python` when `GEN3D_LOCAL_PYTHON` is unset. You can also point `GEN3D_LOCAL_WORKER_URL` at an external local HTTP worker.
 
 ## Backends & Settings
 

@@ -47,20 +47,31 @@ export async function checkModelInstalled(model) {
   return { installed: missing.length === 0, model_dir: modelDir, missing_files: missing };
 }
 
+function getManagedVenvPython() {
+  const runtimeDir = (process.env.GEN3D_RUNTIME_DIR || '').trim();
+  if (!runtimeDir) return null;
+  const rel = process.platform === 'win32' ? path.join('venv', 'Scripts', 'python.exe') : path.join('venv', 'bin', 'python');
+  return path.join(path.resolve(runtimeDir), rel);
+}
+
 function findPython() {
   const configured = (process.env.GEN3D_LOCAL_PYTHON || '').trim();
   if (configured) {
     const ok = existsSync(configured);
-    return { command: configured, configured: true, available: ok };
+    return { command: configured, configured: true, managed: false, available: ok };
+  }
+  const managed = getManagedVenvPython();
+  if (managed && existsSync(managed)) {
+    return { command: managed, configured: false, managed: true, available: true };
   }
   const candidates = process.platform === 'win32' ? ['python', 'python3'] : ['python3', 'python'];
   for (const candidate of candidates) {
     const probe = spawnSync(candidate, ['--version'], { stdio: 'ignore', windowsHide: true, timeout: 4000 });
     if (probe.status === 0) {
-      return { command: candidate, configured: false, available: true };
+      return { command: candidate, configured: false, managed: false, available: true };
     }
   }
-  return { command: null, configured: false, available: false };
+  return { command: null, configured: false, managed: false, available: false };
 }
 
 export function getLocalAvailability() {
@@ -76,14 +87,19 @@ export function getLocalAvailability() {
     }
   }
   const python = findPython();
+  const managedVenvPath = getManagedVenvPython();
   const modelsRoot = getModelsRoot();
   return {
     worker_url_present: Boolean(rawWorker),
     worker_url_valid: workerValid,
     worker_url_error: workerError,
     python_configured: python.configured,
+    python_managed: python.managed,
     python_available: python.available,
     python_command: python.command,
+    managed_venv_path: managedVenvPath,
+    managed_venv_installed: Boolean(managedVenvPath && existsSync(managedVenvPath)),
+    setup_command: 'harness plugins setup-runtime gen3d --profile hunyuan3d',
     models_root: modelsRoot,
     worker_script_present: existsSync(LOCAL_WORKER_SCRIPT),
     ready_via_worker: workerValid,
