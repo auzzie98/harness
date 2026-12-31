@@ -84,6 +84,7 @@ PROFILES = {
             "git+https://github.com/EasternJournalist/utils3d.git@9a4eb15e4021b67b12c460c7057d642626897ec8",
         ],
         "cuda_index_packages": ["xformers"],
+        "find_links_packages": [("kaolin", "https://nvidia-kaolin.s3.us-east-2.amazonaws.com/torch-2.6.0_cu124.html")],
         "optional_packages": ["spconv-cu124"],
         "pth_name": "harness_gen3d_trellis.pth",
         "check_module": "trellis",
@@ -181,11 +182,13 @@ def clone_or_update_repo(url: str, dest: Path, *, dry_run: bool = False) -> None
     if not git:
         raise RuntimeError("git is required to clone model inference repositories.")
     if (dest / ".git").is_dir():
-        say(f"Repository already present: {dest} (skipping clone)")
+        say(f"Repository already present: {dest} (ensuring submodules)")
+        run_cmd([git, "-C", str(dest), "submodule", "update", "--init", "--recursive", "--depth", "1"],
+                dry_run=dry_run, allow_fail=True)
         return
     if not dry_run:
         dest.parent.mkdir(parents=True, exist_ok=True)
-    run_cmd([git, "clone", "--depth", "1", url, str(dest)], dry_run=dry_run)
+    run_cmd([git, "clone", "--depth", "1", "--recurse-submodules", url, str(dest)], dry_run=dry_run)
 
 
 def probe_runtime(py_exe: Path, check_module: str, probe_import: str = "") -> dict:
@@ -299,6 +302,10 @@ def install_runtime(runtime_dir: Path, profile_id: str, device: str, dry_run: bo
             rc = pip_install([cuda_pkg], ["--index-url", torch_index], allow_fail=True)
             if rc != 0:
                 warnings.append(f"Optional CUDA package '{cuda_pkg}' failed to install from {torch_index}; falling back.")
+        for fl_pkg, fl_url in spec.get("find_links_packages") or []:
+            rc = pip_install([fl_pkg], ["-f", fl_url], allow_fail=True)
+            if rc != 0:
+                warnings.append(f"Optional package '{fl_pkg}' failed to install from {fl_url}; skipping.")
     for opt_pkg in spec.get("optional_packages") or []:
         rc = pip_install([opt_pkg], allow_fail=True)
         if rc != 0:
