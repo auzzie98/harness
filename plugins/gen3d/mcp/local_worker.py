@@ -19,6 +19,10 @@ import sys
 from pathlib import Path
 
 BACKEND_REQUIREMENTS = {
+    "sdxl-turbo": {
+        "packages": ["torch", "PIL", "diffusers", "transformers", "accelerate", "safetensors"],
+        "install_hint": "Install or repair the 3D Model Generator local runtime for SDXL Turbo.",
+    },
     "triposr": {
         "packages": ["torch", "PIL", "trimesh", "tsr"],
         "install_hint": (
@@ -40,7 +44,7 @@ BACKEND_REQUIREMENTS = {
         "install_hint": (
             "Open Settings → Plugins → 3D Model Generator → Configure… → Install / Repair Local Runtime, "
             "or run: harness plugins setup-runtime gen3d --profile trellis "
-            "(note: full TRELLIS CUDA texture baking requires nvcc; without nvcc, mesh-only GLB export is used). "
+            "(note: full TRELLIS CUDA texture baking requires nvcc; without nvcc, Gaussian vertex colors are attempted). "
             "Alternatively try --profile hunyuan3d, GEN3D_BACKEND=byo, or GEN3D_LOCAL_WORKER_URL."
         ),
     },
@@ -110,6 +114,73 @@ def export_mesh(mesh, output_path, fmt):
     return str(out)
 
 
+def _normalize_upright_yup(mesh):
+    low, high = mesh.bounds
+    mesh.apply_translation([-(low[0] + high[0]) / 2, -low[1], -(low[2] + high[2]) / 2])
+
+
+def _gaussian_vertex_colors(gs, verts):
+    import numpy as np
+    from scipy.spatial import cKDTree
+
+    xyz = gs.get_xyz.detach().cpu().numpy()
+    dc = gs.get_features.detach().cpu().numpy()
+    if dc.ndim == 3:
+        dc = dc[:, 0, :] if dc.shape[-1] == 3 else dc[:, :, 0]
+    if not len(xyz) or dc.shape != (len(xyz), 3) or not np.isfinite(dc).all():
+        raise ValueError("Invalid Gaussian color coefficients")
+    C0 = 0.28209479177387814
+    rgb = np.clip(dc * C0 + 0.5, 0.0, 1.0)
+    k = min(4, len(xyz))
+    dists, indices = cKDTree(xyz).query(verts, k=k)
+    # A single neighbor yields 1D arrays.
+    weights = 1.0 / np.maximum(dists.reshape(-1, k), 1e-6)
+    weights /= weights.sum(axis=1, keepdims=True)
+    colors = (rgb[indices.reshape(-1, k)] * weights[..., None]).sum(axis=1)
+    rgba = np.full((len(verts), 4), 255, dtype=np.uint8)
+    rgba[:, :3] = np.rint(colors * 255)
+    return rgba
+
+
+def _generate_concept_image(prompt, concept_model_dir, out_png, device, seed=None, negative_prompt=""):
+    import gc
+    import torch
+    from diffusers import AutoPipelineForText2Image
+
+    checkpoint = Path(concept_model_dir) / "sd_xl_turbo_1.0_fp16.safetensors"
+    if not checkpoint.is_file():
+        fail(f"Missing {checkpoint}. Download sdxl-turbo from the 3D Generation model pool.", exit_code=3)
+    emit({"type": "progress", "progress": 0.2, "message": "Generating SDXL Turbo concept image..."})
+    pipeline_class = AutoPipelineForText2Image
+    if not hasattr(pipeline_class, "from_single_file"):
+        from diffusers import StableDiffusionXLPipeline
+        pipeline_class = StableDiffusionXLPipeline
+
+    pipe = pipeline_class.from_single_file(
+        str(checkpoint), torch_dtype=torch.float16 if device == "cuda" else torch.float32,
+        use_safetensors=True,
+    )
+    try:
+        pipe.to(device)
+        if hasattr(pipe, "enable_attention_slicing"):
+            pipe.enable_attention_slicing()
+        generator = torch.Generator(device=device).manual_seed(seed) if seed is not None else None
+        image = pipe(
+            prompt=f"{prompt}, single centered object, 3/4 view, studio product photography, "
+                   "plain solid light grey background, soft even lighting, sharp details",
+            negative_prompt=negative_prompt, generator=generator,
+            num_inference_steps=4, guidance_scale=0.0, height=512, width=512,
+        ).images[0]
+        Path(out_png).parent.mkdir(parents=True, exist_ok=True)
+        image.save(out_png, format="PNG")
+        return str(out_png)
+    finally:
+        del pipe
+        gc.collect()
+        if device == "cuda":
+            torch.cuda.empty_cache()
+
+
 def run_backend(args):
     import torch
     from PIL import Image
@@ -122,6 +193,13 @@ def run_backend(args):
         if device == "cuda":
             torch.cuda.manual_seed_all(args.seed)
 
+    if args.task == "text-to-image":
+        out_png = _generate_concept_image(
+            args.input, args.concept_model_dir or args.model_dir, args.concept_output or args.output,
+            device, args.seed, args.negative_prompt,
+        )
+        return out_png, {"device": device, "backend": "sdxl-turbo"}
+
     model_dir = Path(args.model_dir) if args.model_dir else None
     if not model_dir or not model_dir.is_dir():
         fail(
@@ -130,16 +208,36 @@ def run_backend(args):
             exit_code=3,
         )
 
-    if args.task == "image-to-3d":
-        img_path = Path(args.input)
+    image_model = args.backend in ("hunyuan3d", "triposr") or (
+        args.backend == "trellis" and "image" in args.model_id
+    )
+    concept_path = None
+    if args.task == "text-to-3d" and image_model:
+        if not args.concept_model_dir:
+            fail("Image model requires --concept-model-dir or an image-to-3d input.", exit_code=3)
+        concept_path = _generate_concept_image(
+            args.input, args.concept_model_dir, args.concept_output or Path(args.output).with_suffix(".concept.png"),
+            device, args.seed, args.negative_prompt,
+        )
+
+    if args.task == "image-to-3d" or concept_path:
+        img_path = Path(concept_path or args.input)
         if not img_path.is_file():
             fail(f"Input image not found: {img_path}", exit_code=3)
         image = Image.open(img_path).convert("RGBA")
     else:
         image = None
 
+    out_path, meta = _generate_mesh(args, model_dir, device, image)
+    if concept_path:
+        meta.update(concept_image_path=concept_path, two_stage=True)
+    return out_path, meta
+
+
+def _generate_mesh(args, model_dir, device, image):
     backend = args.backend
     if backend == "triposr":
+        import torch
         from tsr.system import TSR
 
         emit({"type": "progress", "progress": 0.35, "message": "Loading TripoSR weights..."})
@@ -147,9 +245,10 @@ def run_backend(args):
         model.to(device)
         emit({"type": "progress", "progress": 0.65, "message": "Reconstructing 3D mesh..."})
         with torch.no_grad():
-            scene_codes = model([image], device=device)
+            scene_codes = model([image.convert("RGB")], device=device)
         meshes = model.extract_mesh(scene_codes, has_vertex_color=True)
         mesh = meshes[0]
+        _normalize_upright_yup(mesh)
         out_path = export_mesh(mesh, args.output, args.format)
         return out_path, {"device": device, "backend": backend}
 
@@ -176,6 +275,7 @@ def run_backend(args):
             pipe.to(device)
         emit({"type": "progress", "progress": 0.65, "message": "Generating 3D shape..."})
         mesh = pipe(image=image, num_inference_steps=5)[0]
+        _normalize_upright_yup(mesh)
         out_path = export_mesh(mesh, args.output, args.format)
         return out_path, {"device": device, "backend": backend}
 
@@ -192,9 +292,9 @@ def run_backend(args):
             importlib.util.find_spec("nvdiffrast") is not None
             and importlib.util.find_spec("diff_gaussian_rasterization") is not None
         )
-        run_formats = ["gaussian", "mesh"] if has_bake else ["mesh"]
+        run_formats = ["gaussian", "mesh"]
         emit({"type": "progress", "progress": 0.35, "message": "Loading TRELLIS pipeline..."})
-        if args.task == "text-to-3d":
+        if image is None:
             from trellis.pipelines import TrellisTextTo3DPipeline
 
             ckpts_dir = model_dir / "ckpts"
@@ -229,20 +329,33 @@ def run_backend(args):
                 texture_size=args.texture_size or 1024,
             )
             out_path = export_mesh(glb, args.output, args.format)
-            return out_path, {"device": device, "backend": backend, "textured": True}
+            return out_path, {
+                "device": device, "backend": backend, "textured": True, "color_mode": "nvdiffrast_baked_pbr",
+            }
 
+        import numpy as np
         import trimesh
 
         m = outputs["mesh"][0]
-        verts = m.vertices.detach().cpu().numpy()
-        faces = m.faces.detach().cpu().numpy()
-        mesh = trimesh.Trimesh(vertices=verts, faces=faces, process=False)
+        verts = np.asarray(m.vertices.detach().cpu().numpy(), dtype=np.float32).reshape(-1, 3)
+        faces = np.asarray(m.faces.detach().cpu().numpy(), dtype=np.int64).reshape(-1, 3)
+        try:
+            rgba = _gaussian_vertex_colors(outputs["gaussian"][0], verts)
+        except Exception as exc:
+            rgba = None
+            emit({"type": "progress", "progress": 0.9, "message": f"Exporting geometry without colors: {exc}"})
+
+        # Transfer colors in model space before rotating Z-up to glTF Y-up.
+        verts = verts[:, [0, 2, 1]]
+        verts[:, 2] *= -1
+        mesh = trimesh.Trimesh(vertices=verts, faces=faces, vertex_colors=rgba, process=False)
+        _normalize_upright_yup(mesh)
         out_path = export_mesh(mesh, args.output, args.format)
         return out_path, {
             "device": device,
             "backend": backend,
-            "textured": False,
-            "note": "Exported untextured geometry mesh (nvdiffrast not installed; shade/texture in Blender).",
+            "textured": rgba is not None,
+            "color_mode": "gaussian_vertex_colors" if rgba is not None else "geometry_only",
         }
 
     if backend in ("triposg", "sf3d", "spar3d"):
@@ -262,8 +375,10 @@ def parse_args():
     parser.add_argument("--model-id", required=True)
     parser.add_argument("--backend", required=True)
     parser.add_argument("--model-dir", default="")
-    parser.add_argument("--task", choices=["image-to-3d", "text-to-3d"], required=True)
-    parser.add_argument("--input", required=True, help="Image path (image-to-3d) or text prompt (text-to-3d)")
+    parser.add_argument("--concept-model-dir", default="")
+    parser.add_argument("--concept-output", default="")
+    parser.add_argument("--task", choices=["image-to-3d", "text-to-3d", "text-to-image"], required=True)
+    parser.add_argument("--input", required=True, help="Image path (image-to-3d) or text prompt")
     parser.add_argument("--output", required=True)
     parser.add_argument("--seed", type=int, default=None)
     parser.add_argument("--format", default="glb")
@@ -278,6 +393,8 @@ def main():
     os.environ.setdefault("PYTHONUNBUFFERED", "1")
     emit({"type": "progress", "progress": 0.05, "message": f"Checking runtime for {args.model_id} ({args.backend})..."})
 
+    if args.task == "text-to-image":
+        args.backend = "sdxl-turbo"
     missing, install_hint = check_packages(args.backend)
     if missing:
         fail(

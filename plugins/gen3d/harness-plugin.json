@@ -310,6 +310,24 @@
       "gated": true,
       "license": "Stability AI Community",
       "role": "Gated point-cloud-guided image-to-3D model for stronger backside geometry and multi-angle consistency."
+    },
+    {
+      "id": "sdxl-turbo",
+      "label": "SDXL Turbo (2D Concept Stage)",
+      "pool": "3d-gen",
+      "pool_label": "3D Generation",
+      "hf_repo": "stabilityai/sdxl-turbo",
+      "hf_revision": "main",
+      "hf_files": ["sd_xl_turbo_1.0_fp16.safetensors"],
+      "size_gib": 6.46,
+      "vram_hint": "~6-8 GiB VRAM",
+      "min_vram_gib": 6.0,
+      "task": "text-to-image",
+      "backend": "sdxl-turbo",
+      "starter": false,
+      "gated": false,
+      "license": "Stability AI Non-Commercial Research",
+      "role": "Fast 4-step 2D concept generator for 2-stage Text -> Image -> 3D workflows with cleaner silhouettes and labels."
     }
   ],
   "mcp": [
@@ -330,7 +348,8 @@
         "cancel_job",
         "postprocess_game_asset",
         "open_blender_live_view",
-        "open_in_blender"
+        "open_in_blender",
+        "create_textured_prop_in_blender"
       ]
     }
   ],

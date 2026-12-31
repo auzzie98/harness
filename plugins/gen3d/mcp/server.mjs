@@ -12,6 +12,7 @@ import { fileURLToPath } from 'node:url';
 import { getByoAvailability, runByoGeneration } from './backends/byo.mjs';
 import { checkModelInstalled, getLocalAvailability, runLocalGeneration } from './backends/local.mjs';
 import {
+  createTexturedProp,
   discoverBlender,
   getBlenderLiveViewWarnings,
   isAutoOpenOnCompleteEnabled,
@@ -51,7 +52,7 @@ const TOOLS = [
     'list_3d_models',
     'List 3D models from harness-plugin.json with local installation status under <HARNESS_MODELS_DIR>/plugins/3d-gen/<id>.',
     {
-      task: choice('image-to-3d', 'text-to-3d'),
+      task: choice('image-to-3d', 'text-to-3d', 'text-to-image'),
       installed_only: bool,
     }
   ),
@@ -87,13 +88,15 @@ const TOOLS = [
       texture_size: boundedInt(256, 4096),
       seed: boundedInt(0, 2147483647),
       timeout_sec: boundedInt(30, 1800, 600),
+      two_stage: bool,
+      concept_image_path: str,
     },
     ['prompt']
   ),
   tool(
     'get_job_status',
-    'Check status, progress, elapsed time, output_path, warnings, and errors for an async 3D generation job.',
-    { job_id: str },
+    'Check status, progress, elapsed time, output_path, warnings, and errors for an async 3D generation job. Pass wait_sec (e.g. 15) to long-poll until the job finishes instead of polling in a tight loop.',
+    { job_id: str, wait_sec: boundedInt(0, 30, 0) },
     ['job_id']
   ),
   tool(
@@ -132,6 +135,27 @@ const TOOLS = [
     },
     ['asset_path']
   ),
+  tool(
+    'create_textured_prop_in_blender',
+    'Build a crisp, exact-size, UV-mapped, branded/labeled hard-surface prop (can, box, bottle, crate, sign) in headless Blender with the label embedded. Use this instead of AI 3D generation when the prop needs readable text.',
+    {
+      shape: choice('cylinder_can', 'box_package', 'bottle', 'crate', 'sign_board'),
+      output_path: str,
+      brand_text: str,
+      subtitle_text: str,
+      primary_color: str,
+      accent_color: str,
+      text_color: str,
+      label_image_path: str,
+      height_m: { ...num, exclusiveMinimum: 0, maximum: 100 },
+      radius_m: { ...num, exclusiveMinimum: 0, maximum: 100 },
+      width_m: { ...num, exclusiveMinimum: 0, maximum: 100 },
+      depth_m: { ...num, exclusiveMinimum: 0, maximum: 100 },
+      target_engine: choice('godot4', 'unity', 'unreal', 'arma3', 'generic'),
+      open_in_blender: bool,
+    },
+    ['shape', 'output_path']
+  ),
 ];
 
 let manifestCache = null;
@@ -144,6 +168,12 @@ async function loadManifest() {
 
 const jobRegistry = new Map();
 let closing = false;
+
+const TERMINAL_STATES = ['succeeded', 'failed', 'cancelled'];
+
+function wakeWaiters(job) {
+  for (const wake of [...job.waiters]) wake();
+}
 
 function getEffectiveBackendSetting() {
   const raw = (process.env.GEN3D_BACKEND || 'auto').trim().toLowerCase();
@@ -222,7 +252,7 @@ function serializeJob(job) {
   };
 }
 
-async function resolveExecutionTarget(requestedBackend, requestedProvider, task, modelId) {
+async function resolveExecutionTarget(requestedBackend, requestedProvider, task, modelId, twoStage = false) {
   const manifest = await loadManifest();
   const effectiveBackend = requestedBackend || getEffectiveBackendSetting();
   const byo = getByoAvailability();
@@ -260,7 +290,7 @@ async function resolveExecutionTarget(requestedBackend, requestedProvider, task,
         `Model "${chosenModelId}" appears incomplete or missing in ${installInfo.model_dir || '<HARNESS_MODELS_DIR>/plugins/3d-gen/' + chosenModelId}.`
       );
     }
-    if (task === 'text-to-3d' && model && model.task !== 'text-to-3d') {
+    if (task === 'text-to-3d' && !twoStage && model && model.task !== 'text-to-3d') {
       warnings.push(
         `Model "${chosenModelId}" is primarily image-to-3d; consider trellis-text-large or a 2-stage image-to-3D workflow.`
       );
@@ -270,7 +300,7 @@ async function resolveExecutionTarget(requestedBackend, requestedProvider, task,
 
   // auto mode: prefer local when ready, else fall back to BYO
   if (localCanRun) {
-    if (task === 'text-to-3d' && model && model.task !== 'text-to-3d') {
+    if (task === 'text-to-3d' && !twoStage && model && model.task !== 'text-to-3d') {
       const txtModel = manifest.models.find(m => m.task === 'text-to-3d');
       if (txtModel && (await checkModelInstalled(txtModel)).installed) {
         return { backend: 'local', provider: null, model_id: txtModel.id, model: txtModel, warnings };
@@ -318,7 +348,9 @@ async function runAsyncJob(job, params, target) {
   };
 
   let gpuAcquired = false;
-  let completed = false;
+  // The terminal status is published only after GPU release and Blender launch, so that a
+  // long-polling caller never sees "succeeded" without blender_launch.
+  let outcome = null;
   job.started_at = Date.now();
   try {
     if (target.backend === 'local') {
@@ -364,6 +396,8 @@ async function runAsyncJob(job, params, target) {
             onProgress,
           })
         : await runLocalGeneration({
+            two_stage: params.two_stage,
+            concept_image_path: params.concept_image_path,
             task: job.task,
             model_id: target.model_id,
             model_backend: target.model?.backend || 'auto',
@@ -384,30 +418,30 @@ async function runAsyncJob(job, params, target) {
     job.output_path = result.output_path || job.output_path;
     job.size_bytes = result.size_bytes ?? null;
     job.progress = 1.0;
-    completed = true;
-    job.status = 'succeeded';
-    job.message = '3D asset generated successfully.';
+    job.completed = true;
+    outcome = { status: 'succeeded', message: '3D asset generated successfully.' };
   } catch (err) {
     if (controller.signal.aborted || job.status === 'cancelled') {
-      job.status = 'cancelled';
-      job.message = 'Job cancelled.';
-      job.error = null;
+      outcome = { status: 'cancelled', message: 'Job cancelled.' };
     } else {
-      job.status = 'failed';
       job.error = err?.message || String(err);
-      job.message = 'Generation failed.';
+      outcome = { status: 'failed', message: 'Generation failed.' };
     }
   } finally {
     if (gpuAcquired) {
-      const prevStatus = job.status;
-      job.status = 'releasing_gpu';
-      job.message = 'Releasing GPU handoff...';
+      if (job.status !== 'cancelled') {
+        job.status = 'releasing_gpu';
+        job.message = 'Releasing GPU handoff...';
+      }
       await releaseGpu(job.id);
       job.gpuHeld = false;
-      job.status = prevStatus;
     }
     // Launch Blender ONLY after generation succeeds AND GPU handoff is fully released.
-    if (completed && job.output_path && !isBlenderLiveViewEnabled() && isAutoOpenOnCompleteEnabled()) {
+    if (
+      job.completed && job.output_path && !job.blenderLaunchAttempted &&
+      !closing && !isBlenderLiveViewEnabled() && isAutoOpenOnCompleteEnabled()
+    ) {
+      job.blenderLaunchAttempted = true;
       try {
         job.blender_launch = await openGeneratedInBlender(job.output_path);
       } catch (err) {
@@ -418,7 +452,12 @@ async function runAsyncJob(job, params, target) {
         };
       }
     }
+    if (outcome) {
+      job.status = outcome.status;
+      job.message = outcome.message;
+    }
     job.finished_at = Date.now();
+    wakeWaiters(job);
   }
 }
 
@@ -488,7 +527,8 @@ async function startGenerationJob(task, args) {
     const info = await stat(args.image_path).catch(() => null);
     if (!info?.isFile()) throw Error(`Input image not found: ${args.image_path}`);
   }
-  const target = await resolveExecutionTarget(args.backend, args.provider, task, args.model_id);
+  const twoStage = task === 'text-to-3d' && Boolean(args.two_stage || args.concept_image_path);
+  const target = await resolveExecutionTarget(args.backend, args.provider, task, args.model_id, twoStage);
   const format = args.format || 'glb';
   const outputPath = args.output_path || defaultOutputPath(task, format, args.image_path);
 
@@ -512,6 +552,9 @@ async function startGenerationJob(task, args) {
     finished_at: null,
     abortController: new AbortController(),
     gpuHeld: false,
+    completed: false,
+    blenderLaunchAttempted: false,
+    waiters: new Set(),
     promise: null,
   };
   jobRegistry.set(id, job);
@@ -533,18 +576,33 @@ async function startGenerationJob(task, args) {
 async function handleGetJobStatus(args) {
   const job = jobRegistry.get(args.job_id);
   if (!job) throw Error(`Unknown job_id: ${args.job_id}`);
+  const waitSec = args.wait_sec ?? 0;
+  if (waitSec > 0 && !TERMINAL_STATES.includes(job.status)) {
+    await new Promise(resolve => {
+      const done = () => {
+        clearTimeout(timer);
+        job.waiters.delete(done);
+        resolve();
+      };
+      const timer = setTimeout(done, waitSec * 1000);
+      job.waiters.add(done);
+    });
+  }
   return serializeJob(job);
 }
 
 async function handleCancelJob(args) {
   const job = jobRegistry.get(args.job_id);
   if (!job) throw Error(`Unknown job_id: ${args.job_id}`);
-  if (['succeeded', 'failed', 'cancelled'].includes(job.status)) {
+  // Generation already finished and only Blender launch / GPU release remain.
+  if (job.completed && job.status !== 'cancelled') await job.promise;
+  if (TERMINAL_STATES.includes(job.status)) {
     return { ...serializeJob(job), already_finished: true };
   }
   job.status = 'cancelled';
   job.message = 'Cancellation requested.';
   job.abortController.abort();
+  wakeWaiters(job);
   if (job.gpuHeld) {
     await releaseGpu(job.id);
     job.gpuHeld = false;
@@ -578,6 +636,21 @@ async function callTool(name, rawArgs) {
       }
       return result;
     }
+    case 'create_textured_prop_in_blender': {
+      const result = await createTexturedProp(args);
+      const openRequested = args.open_in_blender ?? (!isBlenderLiveViewEnabled() && isAutoOpenOnCompleteEnabled());
+      if (openRequested && result?.output_path) {
+        try {
+          result.blender_launch = await openGeneratedInBlender(result.output_path);
+          if (result.blender_launch.already_open) {
+            result.warnings.push('Blender already had this file open; that window still shows the previous version until it is reopened.');
+          }
+        } catch (err) {
+          result.blender_launch = { ok: false, reason: 'launch_error', message: err?.message || String(err) };
+        }
+      }
+      return result;
+    }
     case 'open_blender_live_view':
       return openBlenderLiveView(args);
     case 'open_in_blender':
@@ -586,6 +659,8 @@ async function callTool(name, rawArgs) {
       throw Error(`Unknown tool: ${name}`);
   }
 }
+
+const longPolls = new Set();
 
 function send(message) {
   process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\n');
@@ -618,25 +693,35 @@ async function handleLine(line) {
       return send({ id, result: {} });
     case 'tools/list':
       return send({ id, result: { tools: TOOLS } });
-    case 'tools/call':
-      try {
-        const value = await callTool(params?.name, params?.arguments ?? {});
-        return send({
-          id,
-          result: {
-            content: [{ type: 'text', text: JSON.stringify(value) }],
-            isError: Boolean(value?.ok === false && !value?.disabled && value?.status !== 'cancelled'),
-          },
-        });
-      } catch (err) {
-        return send({
-          id,
-          result: {
-            content: [{ type: 'text', text: JSON.stringify({ ok: false, error: err?.message || String(err) }) }],
-            isError: true,
-          },
-        });
+    case 'tools/call': {
+      const respond = async () => {
+        try {
+          const value = await callTool(params?.name, params?.arguments ?? {});
+          return send({
+            id,
+            result: {
+              content: [{ type: 'text', text: JSON.stringify(value) }],
+              isError: Boolean(value?.ok === false && !value?.disabled && value?.status !== 'cancelled'),
+            },
+          });
+        } catch (err) {
+          return send({
+            id,
+            result: {
+              content: [{ type: 'text', text: JSON.stringify({ ok: false, error: err?.message || String(err) }) }],
+              isError: true,
+            },
+          });
+        }
+      };
+      // Long-polls must not block later requests (e.g. cancel_job) on the same pipe.
+      if (params?.name === 'get_job_status' && params?.arguments?.wait_sec > 0) {
+        const pending = respond().finally(() => longPolls.delete(pending));
+        longPolls.add(pending);
+        return;
       }
+      return respond();
+    }
     default:
       return send({ id, error: { code: -32601, message: 'Method not found' } });
   }
@@ -655,6 +740,7 @@ async function shutdown() {
   for (const job of active) {
     job.status = 'cancelled';
     job.abortController.abort();
+    wakeWaiters(job);
   }
   await Promise.race([
     Promise.allSettled(active.map(j => j.promise).filter(Boolean)),
@@ -677,3 +763,4 @@ for await (const line of input) {
   if (line.trim()) await handleLine(line);
 }
 await shutdown();
+await Promise.allSettled([...longPolls]);

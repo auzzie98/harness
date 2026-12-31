@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -13,6 +14,7 @@ import time
 import unittest
 import urllib.error
 import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
@@ -39,7 +41,7 @@ class TestGen3dManifestAndCatalog(unittest.TestCase):
         self.assertTrue(manifest["gpu_handoff"])
         self.assertEqual(len(manifest["secrets"]), 5)
         self.assertTrue(all(not s["required"] for s in manifest["secrets"]))
-        self.assertEqual(len(manifest["models"]), 8)
+        self.assertEqual(len(manifest["models"]), 9)
         self.assertTrue(all(m["pool"] == "3d-gen" for m in manifest["models"]))
         self.assertEqual(
             manifest["mcp"][0]["tools"],
@@ -53,6 +55,7 @@ class TestGen3dManifestAndCatalog(unittest.TestCase):
                 "postprocess_game_asset",
                 "open_blender_live_view",
                 "open_in_blender",
+                "create_textured_prop_in_blender",
             ],
         )
         setting_by_key = {s["key"]: s for s in manifest["settings"]}
@@ -98,14 +101,16 @@ class TestGen3dManifestAndCatalog(unittest.TestCase):
     def test_separate_model_pool_does_not_pollute_llm_models(self) -> None:
         self.assertEqual(len(hs.BUILTIN_LOCAL_MODELS), 53)
         llm_ids = {m["id"] for m in hs.LOCAL_MODELS}
-        plugin_models = hp.get_plugin_models("3d-gen", HARNESS_ROOT, include_catalog_fallback=True)
-        self.assertEqual(len(plugin_models), 8)
+        # Ignore the developer's own plugin registry, which may hold an older installed gen3d.
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(hp, "REGISTRY_FILE", Path(tmp) / "none.json"):
+            plugin_models = hp.get_plugin_models("3d-gen", HARNESS_ROOT, include_catalog_fallback=True)
+            pools = hp.get_plugin_model_pools(HARNESS_ROOT, include_catalog_fallback=True)
+        self.assertEqual(len(plugin_models), 9)
         self.assertFalse(llm_ids & {m["id"] for m in plugin_models})
-        pools = hp.get_plugin_model_pools(HARNESS_ROOT, include_catalog_fallback=True)
         gen3d_pool = next((p for p in pools if p["pool"] == "3d-gen"), None)
         self.assertIsNotNone(gen3d_pool)
         self.assertEqual(gen3d_pool["plugin_id"], "gen3d")
-        self.assertEqual(len(gen3d_pool["models"]), 8)
+        self.assertEqual(len(gen3d_pool["models"]), 9)
 
     def test_plugin_model_dir_and_non_gguf_install_detection(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -443,7 +448,7 @@ class TestGpuHandoffController(unittest.TestCase):
 
 
 class TestGen3dMcpServer(unittest.TestCase):
-    def _mcp_session(self, requests: list[dict], extra_env: dict[str, str]) -> list[dict]:
+    def _mcp_session(self, requests: list[dict], extra_env: dict[str, str], timeout: float = 15) -> list[dict]:
         env = {**os.environ, **extra_env}
         proc = subprocess.Popen(
             ["node", str(GEN3D_MCP)],
@@ -455,7 +460,7 @@ class TestGen3dMcpServer(unittest.TestCase):
         )
         try:
             payload = "\n".join(json.dumps(r) for r in requests) + "\n"
-            out, err = proc.communicate(payload, timeout=15)
+            out, err = proc.communicate(payload, timeout=timeout)
             if proc.returncode not in (0, None):
                 self.fail(f"MCP server exited {proc.returncode}: {err}")
             return [json.loads(line) for line in out.splitlines() if line.strip()]
@@ -528,7 +533,8 @@ class TestGen3dMcpServer(unittest.TestCase):
             self.assertNotIn(gpu_tok, raw_dump)
 
             tool_names = [t["name"] for t in replies[2]["result"]["tools"]]
-            self.assertEqual(len(tool_names), 9)
+            self.assertEqual(len(tool_names), 10)
+            self.assertIn("create_textured_prop_in_blender", tool_names)
             self.assertIn("open_in_blender", tool_names)
 
             caps = json.loads(replies[3]["result"]["content"][0]["text"])
@@ -604,6 +610,147 @@ class TestGen3dMcpServer(unittest.TestCase):
             self.assertTrue(caps["local"]["python_managed"])
             self.assertEqual(caps["local"]["python_command"], str(fake_py))
 
+    @staticmethod
+    def _call(req_id: int, name: str, arguments: dict) -> dict:
+        return {"jsonrpc": "2.0", "id": req_id, "method": "tools/call", "params": {"name": name, "arguments": arguments}}
+
+    @staticmethod
+    def _payload(reply: dict) -> dict:
+        return json.loads(reply["result"]["content"][0]["text"])
+
+    def test_get_job_status_accepts_wait_sec(self) -> None:
+        reqs = [
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
+            self._call(2, "get_job_status", {"job_id": "gen3d-nope", "wait_sec": 15}),
+            self._call(3, "get_job_status", {"job_id": "gen3d-nope", "wait_sec": 31}),
+        ]
+        replies = {r["id"]: r for r in self._mcp_session(reqs, {})}
+        schema = next(t for t in replies[1]["result"]["tools"] if t["name"] == "get_job_status")["inputSchema"]
+        self.assertEqual(schema["properties"]["wait_sec"]["maximum"], 30)
+        self.assertIn("Unknown job_id", self._payload(replies[2])["error"])
+        self.assertIn("wait_sec", self._payload(replies[3])["error"])
+
+    def test_long_poll_wakes_on_cancel_without_blocking_the_pipe(self) -> None:
+        release = threading.Event()
+
+        class SlowWorker(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:  # noqa: N802
+                release.wait(20)
+
+            def log_message(self, *args: object) -> None:
+                pass
+
+        worker = ThreadingHTTPServer(("127.0.0.1", 0), SlowWorker)
+        worker.daemon_threads = True
+        threading.Thread(target=worker.serve_forever, daemon=True).start()
+        env = {
+            **os.environ,
+            "GEN3D_LOCAL_WORKER_URL": f"http://127.0.0.1:{worker.server_address[1]}",
+            "GEN3D_BACKEND": "local",
+            "GEN3D_GPU_HANDOFF": "false",
+            "GEN3D_OPEN_ON_COMPLETE": "false",
+        }
+        proc = subprocess.Popen(
+            ["node", str(GEN3D_MCP)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env, text=True
+        )
+        watchdog = threading.Timer(20, proc.kill)
+        watchdog.start()
+
+        def send(req: dict) -> None:
+            proc.stdin.write(json.dumps(req) + "\n")
+            proc.stdin.flush()
+
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                image = Path(tmp) / "ref.png"
+                image.write_bytes(b"png")
+                send(self._call(1, "start_image_to_3d", {"image_path": str(image), "output_path": str(Path(tmp) / "o.glb")}))
+                job_id = self._payload(json.loads(proc.stdout.readline()))["job_id"]
+                started = time.monotonic()
+                send(self._call(2, "get_job_status", {"job_id": job_id, "wait_sec": 30}))
+                send(self._call(3, "cancel_job", {"job_id": job_id}))
+                replies = {}
+                for _ in range(2):
+                    reply = json.loads(proc.stdout.readline())
+                    replies[reply["id"]] = self._payload(reply)
+                self.assertLess(time.monotonic() - started, 10)
+                self.assertEqual(replies[2]["status"], "cancelled")
+                self.assertEqual(replies[3]["status"], "cancelled")
+        finally:
+            watchdog.cancel()
+            release.set()
+            proc.stdin.close()
+            proc.wait(timeout=10)
+            proc.stdout.close()
+            worker.shutdown()
+            worker.server_close()
+
+    @unittest.skipIf(os.name == "nt", "uses a POSIX shell stand-in for Blender")
+    def test_open_in_blender_deduplicates_and_reports_missing_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            launches = Path(tmp) / "launches.log"
+            pid_file = Path(tmp) / "pid"
+            fake = Path(tmp) / "blender"
+            fake.write_text(
+                "#!/bin/sh\n"
+                'if [ "$1" = "--version" ]; then echo "Blender 9.9.9"; exit 0; fi\n'
+                f'echo launch >> "{launches}"\n'
+                f'echo $$ > "{pid_file}"\n'
+                "exec sleep 20\n",
+                encoding="utf-8",
+            )
+            fake.chmod(0o755)
+            asset = Path(tmp) / "a.blend"
+            asset.write_bytes(b"blend")
+            reqs = [
+                self._call(1, "open_in_blender", {"asset_path": str(asset)}),
+                self._call(2, "open_in_blender", {"asset_path": str(asset)}),
+                self._call(3, "open_in_blender", {"asset_path": str(Path(tmp) / "missing.glb")}),
+            ]
+            try:
+                replies = {
+                    r["id"]: self._payload(r)
+                    for r in self._mcp_session(reqs, {"BLENDER_PATH": str(fake), "DISPLAY": ":99"})
+                }
+                self.assertTrue(replies[1]["ok"])
+                self.assertNotIn("already_open", replies[1])
+                self.assertTrue(replies[2]["already_open"])
+                self.assertEqual(replies[2]["pid"], replies[1]["pid"])
+                self.assertEqual(replies[3]["reason"], "file_not_found")
+                deadline = time.monotonic() + 5
+                while not pid_file.exists() and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                self.assertEqual(launches.read_text(encoding="utf-8").splitlines(), ["launch"])
+            finally:
+                if pid_file.exists():
+                    try:
+                        os.kill(int(pid_file.read_text()), 9)
+                    except (OSError, ValueError):
+                        pass
+
+    @unittest.skipUnless(shutil.which("blender"), "Blender not installed")
+    def test_create_textured_prop_builds_fringles_can_glb(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "fringles.glb"
+            reqs = [
+                self._call(
+                    1,
+                    "create_textured_prop_in_blender",
+                    {
+                        "shape": "cylinder_can",
+                        "output_path": str(out),
+                        "brand_text": "FRINGLES",
+                        "subtitle_text": "ORIGINAL",
+                        "open_in_blender": False,
+                    },
+                )
+            ]
+            result = self._payload(self._mcp_session(reqs, {}, timeout=240)[0])
+            self.assertTrue(result["ok"], result)
+            self.assertTrue(out.is_file())
+            self.assertGreater(out.stat().st_size, 10 * 1024)
+            self.assertAlmostEqual(result["dimensions_m"][2], 0.23, places=3)
+
 
 class TestGuiSmoke(unittest.TestCase):
     def test_gui_dialogs_pool_switching_and_warnings(self) -> None:
@@ -635,7 +782,7 @@ class TestGuiSmoke(unittest.TestCase):
                 parent = hg.QWidget()
                 dlg = hg.ModelCatalogDialog(parent, initial_pool="3d-gen")
                 self.assertEqual(dlg.pool_combo.currentData(), "3d-gen")
-                self.assertEqual(dlg.table.rowCount(), 8)
+                self.assertEqual(dlg.table.rowCount(), 9)
                 dlg.deleteLater()
 
                 plugin = next(p for p in hp.list_plugins(ws) if p["id"] == "gen3d")

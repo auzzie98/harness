@@ -131,6 +131,7 @@ async function runViaHttpWorker(rawUrl, opts) {
     model_id,
     backend: model_backend,
     model_dir: resolveModelDir(model_id),
+    ...(opts.concept_model_dir ? { two_stage: true, concept_model_dir: opts.concept_model_dir } : {}),
     format,
     output_path,
     ...(Number.isInteger(seed) ? { seed } : {}),
@@ -248,6 +249,7 @@ async function runViaPythonWorker(opts) {
     '--output', output_path,
     '--format', format || 'glb',
   ];
+  if (opts.concept_model_dir) args.push('--concept-model-dir', opts.concept_model_dir);
   if (Number.isInteger(seed)) args.push('--seed', String(seed));
   if (negative_prompt) args.push('--negative-prompt', negative_prompt);
   if (Number.isInteger(target_triangles)) args.push('--target-triangles', String(target_triangles));
@@ -369,6 +371,24 @@ async function runViaPythonWorker(opts) {
 }
 
 export async function runLocalGeneration(opts) {
+  if (opts.task === 'text-to-3d') {
+    const manifest = JSON.parse(await readFile(path.resolve(__dirname, '../../harness-plugin.json'), 'utf8'));
+    const selected = manifest.models.find(model => model.id === opts.model_id);
+    const imageOnly = (opts.model_task ?? selected?.task) === 'image-to-3d';
+    if (opts.two_stage || imageOnly) {
+      const reference = opts.concept_image_path || opts.image_path;
+      if (reference) {
+        opts = { ...opts, task: 'image-to-3d', image_path: reference };
+      } else {
+        const concept = await checkModelInstalled(manifest.models.find(model => model.id === 'sdxl-turbo'));
+        if (concept.installed) {
+          opts = { ...opts, concept_model_dir: concept.model_dir };
+        } else if (imageOnly) {
+          throw Error('Download sdxl-turbo from the 3D Generation model pool, provide image_path, or pick trellis-text-large for direct text-to-3D.');
+        }
+      }
+    }
+  }
   const workerUrl = (process.env.GEN3D_LOCAL_WORKER_URL || '').trim();
   if (workerUrl) {
     return runViaHttpWorker(workerUrl, opts);
