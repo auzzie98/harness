@@ -35,6 +35,11 @@
   ],
   "skills": [
     {
+      "id": "direction",
+      "path": "skills/blender-direction/SKILL.md",
+      "description": "Coordinate Blender 3D Team production across modeling, look-development, review, and export with stage gates, Blender 4.x/5.x safeguards, and anti-spiral delegation."
+    },
+    {
       "id": "modeling",
       "path": "skills/blender-modeling/SKILL.md",
       "description": "Build, inspect, validate, and export Blender 3D models and scenes using bpy/bmesh, approved Blender MCP tools, and headless execution."
@@ -51,6 +56,21 @@
     }
   ],
   "agents": [
+    {
+      "id": "lead",
+      "name": "Blender Lead",
+      "description": "Blender 3D technical lead and coordinator: scopes 3D specs, manages plg-blender-artist (modeling/export) and plg-blender-lookdev (materials/lighting/rendering/QA), enforces Blender 4.x/5.x standards, and verifies final deliverables.",
+      "mode": "primary",
+      "prompt": "agents/blender-lead.md",
+      "temperature": 0.3,
+      "max_tokens": 4096,
+      "capabilities": ["read", "edit"],
+      "edit_globs": ["TASKS.md", "*/TASKS.md"],
+      "shell_commands": [],
+      "mcp": [],
+      "subagents": ["artist", "lookdev", "reviewer"],
+      "skills": ["direction"]
+    },
     {
       "id": "artist",
       "name": "plg-blender-artist",
@@ -115,9 +135,9 @@
     {
       "id": "blender-team",
       "label": "Blender 3D Team",
-      "short_desc": "Chief + Blender Artist + Lookdev Specialist + Reviewer + Blender Prompter",
-      "default_agent": "chief-of-staff",
-      "active_agents": ["chief-of-staff", "artist", "lookdev", "reviewer", "prompter", "session-trace"],
+      "short_desc": "Blender Lead + Blender Artist + Lookdev Specialist + Reviewer + Blender Prompter",
+      "default_agent": "lead",
+      "active_agents": ["lead", "artist", "lookdev", "reviewer", "prompter", "session-trace"],
       "local_slots": 2
     }
   ],

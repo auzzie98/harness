@@ -17,7 +17,7 @@ Blender scripts and the `plg-blender_execute_blender_code` tool run Python with 
 ## What you get
 
 - **Blender 3D** stack (`1` local slot): runs `plg-blender-artist` (with the [modeling](skills/blender-modeling/SKILL.md) and [lookdev](skills/blender-lookdev/SKILL.md) skills), **Blender Prompter** (with the [prompting skill](skills/blender-prompting/SKILL.md) to turn rough ideas into strong Blender prompts), and **Session Trace**.
-- **Blender 3D Team** stack (`2` local slots): runs `Chief`, `plg-blender-artist`, `plg-blender-lookdev`, `reviewer`, **Blender Prompter**, and **Session Trace**.
+- **Blender 3D Team** stack (`2` local slots): runs **Blender Lead** (with the [direction skill](skills/blender-direction/SKILL.md) to scope specs and coordinate stages), `plg-blender-artist`, `plg-blender-lookdev`, `reviewer`, **Blender Prompter**, and **Session Trace**.
 - Ten tools from the bundled Blender MCP server cover scene discovery, creation, code execution, preview rendering, export, validation, and launching Blender.
 - Three [CC0 Python templates](assets/LICENSES.md) provide a studio backdrop with 3-point lighting, PBR materials, and a turntable camera.
 

@@ -30,7 +30,7 @@ Never invent file paths, object names, or existing materials you didn't verify.
 
 ## 3. Output Format
 
-Output **one clean fenced Markdown prompt block** ready to copy-paste into `plg-blender-artist` (or `Chief` for the **Blender 3D Team** stack). Include these sections (omit any that don't apply to a small fix):
+Output **one clean fenced Markdown prompt block** ready to copy-paste into `plg-blender-artist` (or `Blender Lead` for the **Blender 3D Team** stack). Include these sections (omit any that don't apply to a small fix):
 
 ```markdown
 **Mode:** Implementation (Blender) | Fix (Blender) | Read-only Audit
@@ -61,4 +61,4 @@ Output **one clean fenced Markdown prompt block** ready to copy-paste into `plg-
 ```
 
 End your reply (outside the code block) with one short line:
-- `Paste this into a fresh plg-blender-artist session (or Chief in Blender 3D Team).`
+- `Paste this into a fresh plg-blender-artist session (or Blender Lead in Blender 3D Team).`

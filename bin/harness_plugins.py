@@ -60,6 +60,7 @@ REPO_RE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9-]{0,38})/([A-Za-z0-9_][A-Za-z0-9.
 RESERVED_NAMES = ("build", "plan", "general", "explore", "compaction", "chief", "dual chief", "solo")
 STOCK_AGENT_SLUGS = ("chief-of-staff", "developer", "reviewer", "researcher", "writer",
                      "prompter", "solo", "dual-chief", "worker", "session-trace")
+STOCK_SUBAGENT_SLUGS = ("developer", "reviewer", "researcher", "writer", "worker")
 STOCK_STACK_IDS = ("solo", "single", "dual", "pair", "team", "full", "full-team")
 BLOCKED_ENV = ("PATH", "HOME", "SHELL", "USERPROFILE", "APPDATA", "NODE_OPTIONS", "PYTHONPATH", "BASH_ENV")
 BLOCKED_ENV_PREFIXES = ("LD_", "DYLD_", "OPENCODE_", "HARNESS_", "CLOUD_CODER_", "NPM_CONFIG_")
@@ -375,6 +376,13 @@ def validate_manifest(raw: object) -> dict:
         commands = [_check_shell_command(c) for c in _strings(agent.get("shell_commands"), "shell_commands")]
         uses_mcp = _strings(agent.get("mcp"), f"{label} mcp")
         uses_skills = _strings(agent.get("skills"), f"{label} skills")
+        subagents = _strings(agent.get("subagents"), f"{label} subagents")
+        if subagents and agent.get("mode") != "primary":
+            raise PluginError(f"{label} cannot delegate to subagents unless mode is 'primary'.")
+        allowed_targets = (agent_ids - {agent["id"]}) | set(STOCK_SUBAGENT_SLUGS)
+        for target in subagents:
+            if target == agent["id"] or target not in allowed_targets:
+                raise PluginError(f"{label} references an invalid or disallowed subagent: {target!r}")
         if not set(uses_mcp) <= mcp_ids or not set(uses_skills) <= skill_ids:
             raise PluginError(f"{label} references an unknown MCP server or skill.")
         prompt = str(agent.get("prompt") or "").strip()
@@ -390,7 +398,16 @@ def validate_manifest(raw: object) -> dict:
             "description": _text(agent.get("description"), "agent description", required=True),
             "temperature": temperature, "max_tokens": max_tokens, "capabilities": caps,
             "edit_globs": globs, "shell_commands": commands, "mcp": uses_mcp, "skills": uses_skills,
+            "subagents": subagents,
         })
+
+    coordinator_ids = {a["id"] for a in out["agents"] if a["subagents"]}
+    for agent in out["agents"]:
+        nested = set(agent["subagents"]) & coordinator_ids
+        if nested:
+            raise PluginError(
+                f"Agent '{agent['id']}' cannot delegate to coordinator agent(s): {', '.join(sorted(nested))}"
+            )
 
     stacks = _objects(raw.get("stacks"), "stacks")
     _unique_ids(stacks, "stack")
@@ -563,6 +580,15 @@ def _agent_rules(pid: str, manifest: dict, agent: dict, servers: dict) -> list[t
     for mcp_id in agent["mcp"]:
         key = _server_key(pid, mcp_id)
         rules.extend((_mcp_action(key, t), "*", "allow") for t in _tools_for(servers, key, by_id[mcp_id]))
+    agents_by_id = {a["id"]: a for a in manifest["agents"]}
+    for target in agent.get("subagents") or []:
+        if target in agents_by_id:
+            t_slug = _agent_slug(pid, target)
+            t_name = agents_by_id[target]["name"] or t_slug
+            for res in dict.fromkeys((t_name, t_slug)):
+                rules.append(("subagent", res, "allow"))
+        else:
+            rules.append(("subagent", target, "allow"))
     rules.extend(("skill", _skill_slug(pid, s), "allow") for s in agent["skills"])
     return rules
 
@@ -1334,6 +1360,7 @@ def _summary(manifest: dict) -> dict:
                                     "requires", "secrets", "stacks")},
         "agents": [{**{k: a[k] for k in ("id", "name", "description", "mode", "capabilities",
                                           "edit_globs", "shell_commands", "mcp", "skills")},
+                    "subagents": list(a.get("subagents") or []),
                     "slug": _agent_slug(pid, a["id"])} for a in manifest["agents"]],
         "skills": [{"id": s["id"], "description": s["description"], "slug": _skill_slug(pid, s["id"])}
                    for s in manifest["skills"]],
@@ -1805,6 +1832,21 @@ def apply_runtime(config: dict, env: dict, workspace: Optional[Path] = None) -> 
         if solo is not None:
             for skill in manifest["skills"]:
                 grant(solo, "skill", _skill_slug(pid, skill["id"]))
+        agents_by_id = {a["id"]: a for a in manifest["agents"]}
+        for agent in manifest["agents"]:
+            if not agent.get("subagents"):
+                continue
+            a_name = agent["name"] or _agent_slug(pid, agent["id"])
+            if active(a_name) is None:
+                continue
+            for target in agent["subagents"]:
+                target_agent = agents_by_id.get(target)
+                if not target_agent:
+                    continue
+                t_name = target_agent["name"] or _agent_slug(pid, target)
+                if active(t_name) is not None and t_name != config.get("default_agent"):
+                    if target_agent["mode"] != "subagent":
+                        agents[t_name]["mode"] = "subagent"
         rt_env = entry.get("runtime_env") or {}
         rt_pairs = ", ".join(f"{k}=`{v}`" for k, v in rt_env.items() if v)
         rt_note = f" (installed runtime: {rt_pairs})" if rt_pairs else ""
@@ -1813,6 +1855,8 @@ def apply_runtime(config: dict, env: dict, workspace: Optional[Path] = None) -> 
             name = agent["name"] or slug
             if active(name) is None or not (agents_dir / f"{slug}.md").is_file():
                 continue
+            if name == config.get("default_agent"):
+                continue
             is_prompter = agent["id"] == "prompter" or agent["id"].endswith("-prompter")
             if is_prompter and agent["mode"] == "primary":
                 continue
@@ -1820,7 +1864,7 @@ def apply_runtime(config: dict, env: dict, workspace: Optional[Path] = None) -> 
                 f"- Plugin agent `{name}` ({manifest['name']}): {agent['description']}{rt_note}"
             )
             if coordinators and name != config.get("default_agent"):
-                if agent["mode"] != "subagent":
+                if agent["mode"] != "subagent" and not agent.get("subagents"):
                     agents[name]["mode"] = "subagent"
                 for coordinator in coordinators:
                     for resource in dict.fromkeys((name, slug)):

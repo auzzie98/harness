@@ -6037,12 +6037,13 @@ def _print_plugin_details(item: dict) -> None:
     if item.get("platforms"):
         line(f"Platforms: {', '.join(item['platforms'])}")
     for req in item.get("requires") or []:
-        wanted = req.get("name") or f"Godot 4 (fallback {req.get('fallback_version')})"
+        label_req = "Blender 4+" if req.get("kind") == "blender" else "Godot 4"
+        wanted = req.get("name") or f"{label_req} (fallback {req.get('fallback_version')})"
         line(f"Requires: {wanted} {req.get('min_version') or ''}".rstrip())
     for agent in item.get("agents") or []:
         line(f"Agent: {agent['name'] or agent['slug']} [{agent['mode']}] - {agent['description']}")
         for label, key in (("access", "capabilities"), ("edit", "edit_globs"),
-                           ("shell", "shell_commands"), ("mcp", "mcp")):
+                           ("shell", "shell_commands"), ("mcp", "mcp"), ("subagents", "subagents")):
             if agent.get(key):
                 line(f"    {label}: {', '.join(agent[key])}")
     for skill in item.get("skills") or []:
