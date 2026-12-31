@@ -4651,36 +4651,72 @@ def configure_api_wizard(existing_profile: Optional[dict] = None) -> Optional[di
             hs.pause_enter()
             return None
 
+    current_model = existing_profile["model"] if is_edit else ""
+    if is_edit:
+        direct_prompt = f"3) Model ID [{current_model}] (or type 'list' to browse available models): "
+    else:
+        direct_prompt = "3) Model ID (type directly e.g. z-ai/glm-5.3:free, or press Enter to test & browse models): "
+    chosen = _read_prompt(direct_prompt).strip()
+
     available_models: list[str] = []
-    test_ans = _read_prompt("Test connection and list available models? [Y/n]: ").strip().lower()
-    if test_ans in ("", "y", "yes"):
+    if (not is_edit and not chosen) or (is_edit and chosen.lower() == "list"):
         print(f"Checking {new_url.rstrip('/')}/models ...")
-        ok, found, msg = probe_api_models(new_url, new_key)
+        ok, found, msg = probe_api_models(new_url, new_key, limit=None)
         print(f"  {msg}")
         if ok and found:
             available_models = found
-            print("")
-            for idx, mid in enumerate(available_models, start=1):
-                hs.option(idx, mid)
-            print("")
+            page_size = 25
+            page = 0
+            filt = ""
+            while True:
+                filtered = [m for m in available_models if not filt or filt in m.lower()]
+                total_pages = max(1, (len(filtered) + page_size - 1) // page_size)
+                page = max(0, min(page, total_pages - 1))
+                start = page * page_size
+                end = min(len(filtered), start + page_size)
+                header = f"Models {start + 1}-{end} of {len(filtered)} (page {page + 1}/{total_pages})"
+                if filt:
+                    header += f" [filter: {filt}]"
+                print(f"\n  {header}")
+                for idx in range(start, end):
+                    hs.option(idx + 1, filtered[idx])
+                print("")
+                nav = "n=next, p=prev, /text=filter (/ clears), or type Model ID"
+                if is_edit:
+                    model_prompt = f"3) Number [1-{len(filtered)}], Model ID, or ({nav}) [{current_model}]: "
+                else:
+                    model_prompt = f"3) Number(s) [1-{len(filtered)}, e.g. 1 or 1,3], Model ID, or ({nav}): "
+                ans = _read_prompt(model_prompt).strip()
+                if ans.lower() in ("n", "next"):
+                    if page + 1 < total_pages:
+                        page += 1
+                    else:
+                        print("  Already on last page.")
+                    continue
+                if ans.lower() in ("p", "prev", "previous"):
+                    if page > 0:
+                        page -= 1
+                    else:
+                        print("  Already on first page.")
+                    continue
+                if ans.startswith("/"):
+                    filt = ans[1:].strip().lower()
+                    page = 0
+                    continue
+                chosen = ans
+                available_models = filtered
+                break
         elif not ok:
-            cont = _read_prompt("Connection check failed. Save manually anyway? [y/N]: ").strip().lower()
+            cont = _read_prompt("Connection check failed. Enter Model ID manually anyway? [y/N]: ").strip().lower()
             if cont not in ("y", "yes"):
                 return None
-
-    current_model = existing_profile["model"] if is_edit else ""
-    if available_models:
-        if is_edit:
-            model_prompt = f"3) Model ID or number [1-{len(available_models)}] [{current_model}]: "
+            chosen = _read_prompt(f"3) Model ID [{current_model}]: " if current_model else "3) Model ID: ").strip()
         else:
-            model_prompt = f"3) Model ID or number(s) [1-{len(available_models)}, e.g. 1 or 1,3,5]: "
-    else:
-        model_prompt = f"3) Model ID [{current_model}]: " if current_model else "3) Model ID: "
+            chosen = _read_prompt(f"3) Model ID [{current_model}]: " if current_model else "3) Model ID: ").strip()
 
-    chosen = _read_prompt(model_prompt).strip()
     selected_models: list[str] = []
     tokens = [tok.strip() for tok in chosen.split(",")] if not is_edit else [chosen]
-    if available_models and all(tok.isdigit() for tok in tokens):
+    if available_models and tokens and all(tok.isdigit() for tok in tokens):
         for tok in tokens:
             idx = _parse_menu_choice(tok, 1, len(available_models))
             if idx is None:

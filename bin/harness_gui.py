@@ -1142,6 +1142,344 @@ class NewSkillDialog(QDialog):
         super().accept()
 
 
+class _ApiModelProbeThread(QThread):
+    finished_probe = Signal(bool, list, str)
+
+    def __init__(self, base_url: str, api_key: str) -> None:
+        super().__init__()
+        self.base_url = base_url
+        self.api_key = api_key
+
+    def run(self) -> None:
+        ok, models, msg = hc.probe_api_models(self.base_url, self.api_key, limit=None)
+        self.finished_probe.emit(bool(ok), list(models), str(msg))
+
+
+class ApiProfileManagerDialog(QDialog):
+    """Native GUI manager for saved OpenAI-compatible Cloud API profiles."""
+
+    _PRESETS = (
+        ("Custom URL...", ""),
+        ("OpenRouter", "https://openrouter.ai/api/v1"),
+        ("Google AI Studio (Gemini)", "https://generativelanguage.googleapis.com/v1beta/openai"),
+        ("Groq", "https://api.groq.com/openai/v1"),
+        ("NVIDIA NIM", "https://integrate.api.nvidia.com/v1"),
+        ("Cerebras", "https://api.cerebras.ai/v1"),
+        ("SambaNova", "https://api.sambanova.ai/v1"),
+    )
+
+    def __init__(self, parent: QWidget) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("API Profiles")
+        self.resize(900, 580)
+        self.setMinimumSize(760, 500)
+        self._profiles: list[dict] = []
+        self._active_id = ""
+        self._editing_id = ""
+        self._all_fetched_models: list[str] = []
+        self._probe_thread: Optional[_ApiModelProbeThread] = None
+
+        root = QHBoxLayout(self)
+
+        left = QVBoxLayout()
+        left.addWidget(QLabel("Saved API Profiles"))
+        self.profile_list = QListWidget()
+        self.profile_list.setFixedWidth(250)
+        self.profile_list.currentItemChanged.connect(self._on_profile_selected)
+        left.addWidget(self.profile_list, 1)
+
+        left_btns = QHBoxLayout()
+        self.btn_new = QPushButton("+ New")
+        self.btn_new.clicked.connect(self._start_new)
+        self.btn_default = QPushButton("Set Default")
+        self.btn_default.clicked.connect(self._set_default)
+        self.btn_delete = QPushButton("Delete")
+        self.btn_delete.setObjectName("danger")
+        self.btn_delete.clicked.connect(self._delete_selected)
+        left_btns.addWidget(self.btn_new)
+        left_btns.addWidget(self.btn_default)
+        left_btns.addWidget(self.btn_delete)
+        left.addLayout(left_btns)
+        root.addLayout(left)
+
+        right = QVBoxLayout()
+        form = QFormLayout()
+        form.setLabelAlignment(Qt.AlignRight)
+
+        self.preset_combo = QComboBox()
+        for label, url in self._PRESETS:
+            self.preset_combo.addItem(label, url)
+        self.preset_combo.activated.connect(self._on_preset_chosen)
+        form.addRow("Provider Preset:", self.preset_combo)
+
+        self.url_edit = QLineEdit()
+        self.url_edit.setPlaceholderText("https://openrouter.ai/api/v1")
+        form.addRow("Base URL:", self.url_edit)
+
+        key_row = QHBoxLayout()
+        self.key_edit = QLineEdit()
+        self.key_edit.setEchoMode(QLineEdit.Password)
+        self.key_edit.setPlaceholderText("Paste API key (leave blank when editing to keep saved key)")
+        self.btn_show_key = QPushButton("Show")
+        self.btn_show_key.setCheckable(True)
+        self.btn_show_key.toggled.connect(
+            lambda checked: (
+                self.key_edit.setEchoMode(QLineEdit.Normal if checked else QLineEdit.Password),
+                self.btn_show_key.setText("Hide" if checked else "Show"),
+            )
+        )
+        key_row.addWidget(self.key_edit, 1)
+        key_row.addWidget(self.btn_show_key)
+        form.addRow("API Key:", key_row)
+
+        self.model_edit = QLineEdit()
+        self.model_edit.setPlaceholderText("Type Model ID directly (e.g. z-ai/glm-5.3:free) or browse below")
+        form.addRow("Model ID:", self.model_edit)
+
+        self.name_edit = QLineEdit()
+        self.name_edit.setPlaceholderText("Optional display name (auto-generated if blank)")
+        form.addRow("Profile Name:", self.name_edit)
+        right.addLayout(form)
+
+        browse_box = QGroupBox("Optional: Test Connection && Browse Models")
+        browse_layout = QVBoxLayout(browse_box)
+        probe_row = QHBoxLayout()
+        self.btn_probe = QPushButton("Test Connection && Fetch Models")
+        self.btn_probe.clicked.connect(self._probe_models)
+        self.probe_status = QLabel("Optional — type a Model ID above directly, or click to browse all models from this endpoint.")
+        self.probe_status.setWordWrap(True)
+        self.probe_status.setObjectName("mutedSmall")
+        probe_row.addWidget(self.btn_probe)
+        probe_row.addWidget(self.probe_status, 1)
+        browse_layout.addLayout(probe_row)
+
+        self.model_filter = QLineEdit()
+        self.model_filter.setPlaceholderText("Filter fetched models (e.g. :free, glm, deepseek, gemini)...")
+        self.model_filter.textChanged.connect(self._apply_model_filter)
+        browse_layout.addWidget(self.model_filter)
+
+        self.model_list = QListWidget()
+        self.model_list.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        self.model_list.itemClicked.connect(self._on_model_clicked)
+        self.model_list.itemDoubleClicked.connect(self._on_model_clicked)
+        browse_layout.addWidget(self.model_list, 1)
+        right.addWidget(browse_box, 1)
+
+        actions = QHBoxLayout()
+        self.btn_save = QPushButton("Save Profile")
+        self.btn_save.setObjectName("primary")
+        self.btn_save.clicked.connect(self._save_profile)
+        self.btn_save_multi = QPushButton("Save Selected Models")
+        self.btn_save_multi.setToolTip("Save one profile for each model highlighted in the list above.")
+        self.btn_save_multi.clicked.connect(self._save_selected_models)
+        self.btn_save_multi.setEnabled(False)
+        btn_close = QPushButton("Close")
+        btn_close.clicked.connect(self.accept)
+        actions.addWidget(self.btn_save)
+        actions.addWidget(self.btn_save_multi)
+        actions.addStretch(1)
+        actions.addWidget(btn_close)
+        right.addLayout(actions)
+        root.addLayout(right, 1)
+
+        self._reload_profiles()
+        if not self._profiles:
+            self._start_new()
+
+    def _reload_profiles(self, select_id: str = "") -> None:
+        store = hc.load_api_profiles()
+        self._profiles = list(store.get("profiles") or [])
+        self._active_id = str(store.get("active_id") or "")
+        self.profile_list.blockSignals(True)
+        self.profile_list.clear()
+        target_row = -1
+        for idx, p in enumerate(self._profiles):
+            pid = p.get("id", "")
+            star = "★ " if pid == self._active_id else ""
+            item = QListWidgetItem(f"{star}{p.get('name', pid)}\n  {p.get('model', '')}")
+            item.setData(Qt.UserRole, pid)
+            self.profile_list.addItem(item)
+            if select_id and pid == select_id:
+                target_row = idx
+        self.profile_list.blockSignals(False)
+        if target_row >= 0:
+            self.profile_list.setCurrentRow(target_row)
+        elif self._profiles:
+            self.profile_list.setCurrentRow(0)
+        self._sync_buttons()
+
+    def _sync_buttons(self) -> None:
+        has_sel = bool(self._editing_id)
+        self.btn_default.setEnabled(has_sel and self._editing_id != self._active_id)
+        self.btn_delete.setEnabled(has_sel)
+
+    def _on_profile_selected(self, current: Optional[QListWidgetItem], _prev: Optional[QListWidgetItem]) -> None:
+        if current is None:
+            return
+        pid = str(current.data(Qt.UserRole) or "")
+        prof = next((p for p in self._profiles if p.get("id") == pid), None)
+        if not prof:
+            return
+        self._editing_id = pid
+        self.url_edit.setText(str(prof.get("base_url") or ""))
+        self.key_edit.clear()
+        self.key_edit.setPlaceholderText("Saved key set — leave blank to keep, or enter new key")
+        self.model_edit.setText(str(prof.get("model") or ""))
+        self.name_edit.setText(str(prof.get("name") or ""))
+        self.preset_combo.setCurrentIndex(0)
+        self._sync_buttons()
+
+    def _start_new(self) -> None:
+        self.profile_list.blockSignals(True)
+        self.profile_list.clearSelection()
+        self.profile_list.setCurrentRow(-1)
+        self.profile_list.blockSignals(False)
+        self._editing_id = ""
+        self.preset_combo.setCurrentIndex(0)
+        self.url_edit.clear()
+        self.key_edit.clear()
+        self.key_edit.setPlaceholderText("Paste API key")
+        self.model_edit.clear()
+        self.name_edit.clear()
+        self.url_edit.setFocus()
+        self._sync_buttons()
+
+    def _on_preset_chosen(self, idx: int) -> None:
+        url = str(self.preset_combo.itemData(idx) or "")
+        if url:
+            self.url_edit.setText(url)
+
+    def _resolve_effective_key(self, url: str) -> str:
+        typed = self.key_edit.text().strip()
+        if typed:
+            return typed
+        if self._editing_id:
+            prof = next((p for p in self._profiles if p.get("id") == self._editing_id), None)
+            if prof and hc._url_origin(url) == hc._url_origin(str(prof.get("base_url") or "")):
+                return str(prof.get("api_key") or "")
+        # Reuse saved key for the same endpoint origin if user is adding another model from same provider
+        for prof in self._profiles:
+            if hc._url_origin(url) == hc._url_origin(str(prof.get("base_url") or "")) and prof.get("api_key"):
+                return str(prof["api_key"])
+        return ""
+
+    def _probe_models(self) -> None:
+        url = self.url_edit.text().strip()
+        if not hc.is_valid_http_url(url):
+            QMessageBox.warning(self, "Invalid URL", "Base URL must start with http:// or https://.")
+            return
+        key = self._resolve_effective_key(url)
+        if not key:
+            QMessageBox.warning(self, "API Key Required", "Enter an API key first to test and fetch models.")
+            self.key_edit.setFocus()
+            return
+        self.btn_probe.setEnabled(False)
+        self.probe_status.setText(f"Fetching models from {url.rstrip('/')}/models ...")
+        self._probe_thread = _ApiModelProbeThread(url, key)
+        self._probe_thread.finished_probe.connect(self._on_probe_done)
+        self._probe_thread.start()
+
+    def _on_probe_done(self, ok: bool, models: list, msg: str) -> None:
+        self.btn_probe.setEnabled(True)
+        self._all_fetched_models = models if ok else []
+        self.probe_status.setText(msg if ok else f"Connection failed: {msg}")
+        self._apply_model_filter()
+        if ok and models:
+            self.model_filter.setFocus()
+
+    def _apply_model_filter(self) -> None:
+        q = self.model_filter.text().strip().lower()
+        self.model_list.clear()
+        matched = [m for m in self._all_fetched_models if not q or q in m.lower()]
+        for mid in matched:
+            self.model_list.addItem(mid)
+        self.btn_save_multi.setEnabled(bool(matched))
+        if self._all_fetched_models:
+            self.probe_status.setText(
+                f"Showing {len(matched)} of {len(self._all_fetched_models)} model(s) — click one to fill Model ID."
+            )
+
+    def _on_model_clicked(self, item: QListWidgetItem) -> None:
+        self.model_edit.setText(item.text().strip())
+
+    def _save_profile(self) -> None:
+        url = self.url_edit.text().strip()
+        if not hc.is_valid_http_url(url):
+            QMessageBox.warning(self, "Invalid URL", "Base URL must start with http:// or https://.")
+            self.url_edit.setFocus()
+            return
+        key = self._resolve_effective_key(url)
+        if not key:
+            QMessageBox.warning(self, "API Key Required", "Enter an API key for this provider.")
+            self.key_edit.setFocus()
+            return
+        model = self.model_edit.text().strip()
+        if not model:
+            QMessageBox.warning(self, "Model ID Required", "Enter a Model ID (or click one from the model browser).")
+            self.model_edit.setFocus()
+            return
+        name = self.name_edit.text().strip()
+        try:
+            saved = hc.upsert_api_profile(
+                name=name,
+                base_url=url,
+                api_key=key,
+                model=model,
+                profile_id=self._editing_id,
+                make_active=True,
+            )
+        except Exception as exc:
+            QMessageBox.warning(self, "Save Failed", str(exc))
+            return
+        self._reload_profiles(select_id=saved["id"])
+
+    def _save_selected_models(self) -> None:
+        items = self.model_list.selectedItems()
+        if not items:
+            QMessageBox.information(self, "Select Models", "Highlight one or more models in the list first.")
+            return
+        url = self.url_edit.text().strip()
+        key = self._resolve_effective_key(url)
+        if not hc.is_valid_http_url(url) or not key:
+            QMessageBox.warning(self, "Missing Connection Details", "Enter a valid Base URL and API key first.")
+            return
+        last_id = ""
+        for item in items:
+            mid = item.text().strip()
+            try:
+                saved = hc.upsert_api_profile(
+                    name="",
+                    base_url=url,
+                    api_key=key,
+                    model=mid,
+                    profile_id="",
+                    make_active=True,
+                )
+                last_id = saved["id"]
+            except Exception as exc:
+                QMessageBox.warning(self, "Save Failed", f"{mid}: {exc}")
+                break
+        if last_id:
+            self._reload_profiles(select_id=last_id)
+
+    def _set_default(self) -> None:
+        if not self._editing_id:
+            return
+        hc.set_active_api_profile(self._editing_id)
+        self._reload_profiles(select_id=self._editing_id)
+
+    def _delete_selected(self) -> None:
+        if not self._editing_id:
+            return
+        if QMessageBox.question(self, "Delete API Profile", f"Delete API profile '{self._editing_id}'?") != QMessageBox.Yes:
+            return
+        hc.delete_api_profile(self._editing_id)
+        self._editing_id = ""
+        self._reload_profiles()
+        if not self._profiles:
+            self._start_new()
+
+
 class StackManagerDialog(QDialog):
     """Create, edit, and delete custom agent stacks. Stock stacks are view-only."""
 
@@ -7083,10 +7421,10 @@ class HarnessMainWindow(QMainWindow):
         self.api_summary_label.setWordWrap(True)
         self.api_summary_label.setObjectName("muted")
         self.api_summary_label.setStyleSheet("font-family: monospace;")
-        btn_api_cli = QPushButton("Manage API Profiles in Terminal Settings...")
-        btn_api_cli.clicked.connect(lambda: self._spawn_tool_terminal(["settings"]))
+        btn_api_mgr = QPushButton("Manage / Add API Profiles...")
+        btn_api_mgr.clicked.connect(self._open_api_profile_manager)
         api_layout.addWidget(self.api_summary_label)
-        api_layout.addWidget(btn_api_cli, 0, Qt.AlignLeft)
+        api_layout.addWidget(btn_api_mgr, 0, Qt.AlignLeft)
         layout.addWidget(api_box)
 
         btn_row = QHBoxLayout()
@@ -7607,6 +7945,12 @@ class HarnessMainWindow(QMainWindow):
         app = QApplication.instance()
         if app is not None:
             app.setStyleSheet(get_theme_qss(self.set_theme.currentData() or "harness"))
+
+    def _open_api_profile_manager(self) -> None:
+        dlg = ApiProfileManagerDialog(self)
+        dlg.exec()
+        dlg.deleteLater()
+        self.reload_all()
 
     def _save_settings(self) -> None:
         # Write only fields edited here, so changes made elsewhere since the last reload survive.
