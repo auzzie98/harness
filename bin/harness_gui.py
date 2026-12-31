@@ -1774,13 +1774,13 @@ class StackManagerDialog(QDialog):
         try:
             hc.delete_custom_stack(stack_id)
             if was_default:
-                hc.update_env_vars({"AGENT_STACK": "team"})
+                hc.update_env_vars({"AGENT_STACK": hc.DEFAULT_STACK})
         except (OSError, ValueError) as exc:
             QMessageBox.warning(self, "Delete Failed", str(exc))
             return
         if self.saved_id == stack_id:
             self.saved_id = ""
-        self._fill_list("team")
+        self._fill_list(hc.DEFAULT_STACK)
 
     def reject(self) -> None:
         if self._may_discard():
@@ -4283,7 +4283,7 @@ class HarnessMainWindow(QMainWindow):
         pools = _plugin_model_pools()
         if not pools:
             return []
-        sid = self.launch_stack.currentData() or "team"
+        sid = self.launch_stack.currentData() or hc.DEFAULT_STACK
         stack_plugin_id = ""
         if sid != CUSTOM_STACK_SENTINEL:
             spec = hc.get_all_stacks().get(sid) or {}
@@ -4295,7 +4295,11 @@ class HarnessMainWindow(QMainWindow):
             if not pid:
                 continue
             prefix = f"plg-{pid}-"
-            if (stack_plugin_id and pid == stack_plugin_id) or any(s.startswith(prefix) for s in active_slugs):
+            if (
+                (stack_plugin_id and pid == stack_plugin_id)
+                or any(s.startswith(prefix) for s in active_slugs)
+                or (sid == "solo" and pool.get("plugin_enabled"))
+            ):
                 matched.append(pool)
         return matched
 
@@ -4409,7 +4413,11 @@ class HarnessMainWindow(QMainWindow):
             details = [f"Backend: {backend_mode}"]
             if "GEN3D_GPU_HANDOFF" in setting_values:
                 details.append(f"GPU Handoff: {'ON' if setting_values['GEN3D_GPU_HANDOFF'] else 'OFF'}")
-            owner_hint = "plg-gen3d-generator" if pid == "gen3d" else f"plg-{pid}-*"
+            cur_sid = self.launch_stack.currentData() or hc.DEFAULT_STACK
+            if cur_sid == "solo":
+                owner_hint = f"Solo (via {pid})"
+            else:
+                owner_hint = "plg-gen3d-generator" if pid == "gen3d" else f"plg-{pid}-*"
             self.cs_plugin_model_note.setText(
                 f"{pool_label} Tool Model (used by {owner_hint}): {chosen_label} · {' · '.join(details)}. "
                 "Agent rows below choose the LLM brain driving each role."
@@ -4793,7 +4801,7 @@ class HarnessMainWindow(QMainWindow):
         self._cs_loaded_key = None
         self._cs_loaded_spec = None
         self._cs_snapshot = None
-        self._populate_stack_combos(spec["id"], self.set_stack.currentData() or "team")
+        self._populate_stack_combos(spec["id"], self.set_stack.currentData() or hc.DEFAULT_STACK)
         self.status.showMessage(f"Saved custom stack '{spec['label']}' ({spec['id']}).", 4000)
         return True
 
@@ -4807,21 +4815,21 @@ class HarnessMainWindow(QMainWindow):
         try:
             hc.delete_custom_stack(stack_id)
             if was_default:
-                hc.update_env_vars({"AGENT_STACK": "team"})
+                hc.update_env_vars({"AGENT_STACK": hc.DEFAULT_STACK})
         except (OSError, ValueError) as exc:
             QMessageBox.warning(self, "Delete Failed", str(exc))
             return
         self._cs_loaded_key = None
         self._cs_editing_id = ""
         self._cs_snapshot = None
-        self._populate_stack_combos("team", "team" if was_default else (self.set_stack.currentData() or "team"))
+        self._populate_stack_combos(hc.DEFAULT_STACK, hc.DEFAULT_STACK if was_default else (self.set_stack.currentData() or hc.DEFAULT_STACK))
         self.status.showMessage(f"Deleted custom stack '{stack_id}'.", 4000)
 
     def _on_launch_stack_changed(self) -> None:
         if self._guarding_stack:
             return
         new_idx = self.launch_stack.currentIndex()
-        sid = self.launch_stack.currentData() or "team"
+        sid = self.launch_stack.currentData() or hc.DEFAULT_STACK
         if (
             not self._initial_load
             and self._cs_loaded_key is not None
@@ -4890,7 +4898,7 @@ class HarnessMainWindow(QMainWindow):
                 self.cs_btn_delete.setEnabled(False)
             elif not self._cs_dirty() and stacks.get(launch_id) != self._cs_loaded_spec:
                 self._cs_loaded_key = None
-        order = ["team", "dual", "solo", *(s for s in stacks if s not in hc.AGENT_STACKS)]
+        order = ["solo", "dual", "team", *(s for s in stacks if s not in hc.AGENT_STACKS)]
         for combo, selected in ((self.launch_stack, launch_id), (self.set_stack, default_id)):
             combo.blockSignals(True)
             combo.clear()
@@ -4913,9 +4921,9 @@ class HarnessMainWindow(QMainWindow):
             self._sched_refresh_option_combos()
 
     def _manage_stacks(self) -> None:
-        launch_id = self.launch_stack.currentData() or "team"
-        pending_default = self.set_stack.currentData() or "team"
-        dialog_select = "team" if launch_id == CUSTOM_STACK_SENTINEL else launch_id
+        launch_id = self.launch_stack.currentData() or hc.DEFAULT_STACK
+        pending_default = self.set_stack.currentData() or hc.DEFAULT_STACK
+        dialog_select = hc.DEFAULT_STACK if launch_id == CUSTOM_STACK_SENTINEL else launch_id
         dlg = StackManagerDialog(self, load_agents(), dialog_select)
         dlg.exec()
         self._cs_loaded_key = None
@@ -4934,7 +4942,7 @@ class HarnessMainWindow(QMainWindow):
         proj = self._resolve_launch_project_path()
         if proj:
             args.extend(["--dir", str(proj)])
-        sid = self.launch_stack.currentData() or "team"
+        sid = self.launch_stack.currentData() or hc.DEFAULT_STACK
         is_custom_draft = sid == CUSTOM_STACK_SENTINEL
         if is_custom_draft:
             sid = self.cs_id.text().strip() or _slugify(self.cs_label.text()) or "custom-stack"
@@ -7050,7 +7058,7 @@ class HarnessMainWindow(QMainWindow):
 
         prev_stack = str(self.sched_stack.currentData() or hc.get_agent_stack(self.cfg) or hsched.DEFAULT_STACK)
         stacks = hc.get_all_stacks()
-        order = ["team", "dual", "solo", *(s for s in stacks if s not in hc.AGENT_STACKS)]
+        order = ["solo", "dual", "team", *(s for s in stacks if s not in hc.AGENT_STACKS)]
         self.sched_stack.blockSignals(True)
         self.sched_stack.clear()
         for sid in order:
@@ -8251,8 +8259,8 @@ class HarnessMainWindow(QMainWindow):
         self._on_plugins_changed()
 
     def _on_plugins_changed(self) -> None:
-        launch_id = self.launch_stack.currentData() or "team"
-        default_id = self.set_stack.currentData() or "team"
+        launch_id = self.launch_stack.currentData() or hc.DEFAULT_STACK
+        default_id = self.set_stack.currentData() or hc.DEFAULT_STACK
         pending_agent = self.cs_add_combo.currentData()
         self._reload_agents(preserve_edits=True)
         self._cs_refresh_add_combo()
@@ -8289,7 +8297,7 @@ class HarnessMainWindow(QMainWindow):
         form.addRow("Theme:", self.set_theme)
 
         self.set_stack = QComboBox()
-        for sid in ("team", "dual", "solo"):
+        for sid in ("solo", "dual", "team"):
             self.set_stack.addItem(hc.AGENT_STACKS[sid]["label"], sid)
         self.set_stack.setToolTip("Default AI agent team pre-selected when launching Harness.")
         form.addRow("Default Agent Stack:", self.set_stack)
@@ -8697,7 +8705,7 @@ class HarnessMainWindow(QMainWindow):
         return {
             "interface": self.set_interface.currentData() or "frontend",
             "theme": self.set_theme.currentData() or "harness",
-            "stack": self.set_stack.currentData() or "team",
+            "stack": self.set_stack.currentData() or hc.DEFAULT_STACK,
             "local_model": self.set_local_model.currentData() or "",
             "compute": self.set_compute.currentData() or "auto",
             "projects_dir": self.set_projects_dir.text().strip(),

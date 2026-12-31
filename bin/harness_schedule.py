@@ -88,7 +88,7 @@ MAX_LOG_BYTES = 2 * 1024 * 1024
 MAX_LOGS_PER_SCHEDULE = 30
 MAX_TOTAL_LOG_BYTES = 100 * 1024 * 1024
 MAX_NAME_CHARS = 80
-DEFAULT_STACK = "team"
+DEFAULT_STACK = "solo"
 DEFAULT_MODE = "local"
 DEFAULT_EXEC_MODE = "focused"
 DEFAULT_RUN_WHEN = "background"
@@ -2527,7 +2527,7 @@ def _add_common_flags(p: argparse.ArgumentParser, *, is_edit: bool = False) -> N
     p.add_argument("--prompt", default=None, help="Task prompt sent to the agent")
     p.add_argument("--prompt-file", default=None, help="Read task prompt from file")
     p.add_argument("--dir", "--project", dest="project", default=None, help="Target project directory")
-    p.add_argument("--stack", default=None, help="Agent stack id (default: team)")
+    p.add_argument("--stack", default=None, help="Agent stack id (default: solo)")
     p.add_argument("--mode", choices=VALID_MODES, default=None, help="Run mode: local, api, or cloud")
     p.add_argument("--exec-mode", dest="exec_mode", choices=VALID_EXEC_MODES, default=None, help="focused or parallel")
     p.add_argument(
@@ -2845,7 +2845,19 @@ def run_schedule_cli(
                 "schedule": timing,
                 "project": project,
                 "prompt": prompt,
-                "stack": args.stack if args.stack is not None else DEFAULT_STACK,
+                "stack": (
+                    args.stack
+                    if args.stack is not None
+                    else (
+                        "team"
+                        if (agent_mode and allowed_stacks and DEFAULT_STACK not in allowed_stacks and "team" in allowed_stacks)
+                        else (
+                            sorted(allowed_stacks)[0]
+                            if (agent_mode and allowed_stacks and DEFAULT_STACK not in allowed_stacks)
+                            else DEFAULT_STACK
+                        )
+                    )
+                ),
                 "mode": args.mode or DEFAULT_MODE,
                 "exec_mode": args.exec_mode or DEFAULT_EXEC_MODE,
                 "run_when": args.run_when or DEFAULT_RUN_WHEN,

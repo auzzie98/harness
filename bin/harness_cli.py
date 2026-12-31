@@ -106,6 +106,7 @@ AGENT_STACKS: dict[str, dict] = {
     },
 }
 AGENT_STACK_ORDER = ("solo", "dual", "team")
+DEFAULT_STACK = "solo"
 STACK_ALIASES = {
     "solo": "solo",
     "single": "solo",
@@ -288,7 +289,7 @@ def load_env_vars() -> dict[str, str]:
         "CLOUD_CODER_BASE_URL": "",
         "CLOUD_CODER_MODEL": "",
         "LOCAL_MODEL_ID": "",
-        "AGENT_STACK": "team",
+        "AGENT_STACK": DEFAULT_STACK,
         "EXECUTION_MODE": "",
         "COMPUTE_MODE": "auto",
         "PROJECTS_DIR": "",
@@ -927,10 +928,10 @@ def get_all_stacks(path: Optional[Path] = None) -> dict[str, dict]:
 
 
 def get_agent_stack(cfg: Optional[dict[str, str]] = None, override: str = "") -> str:
-    raw = (override or (cfg or {}).get("AGENT_STACK") or "team").strip().lower()
+    raw = (override or (cfg or {}).get("AGENT_STACK") or DEFAULT_STACK).strip().lower()
     if raw in STACK_ALIASES:
         return STACK_ALIASES[raw]
-    return raw if raw in get_all_stacks() else "team"
+    return raw if raw in get_all_stacks() else DEFAULT_STACK
 
 
 def get_agent_stack_spec(stack_id: str) -> dict:
@@ -3416,7 +3417,7 @@ def build_local_config(
     model: dict,
     ctx_limit: Optional[int] = None,
     supports_tools: Optional[bool] = None,
-    stack: str = "team",
+    stack: str = DEFAULT_STACK,
 ) -> str:
     return _build_config(target_dir, get_agent_stack_spec(stack), model, ctx_limit, supports_tools)[0]
 
@@ -3429,7 +3430,7 @@ def build_api_config(
     ctx_limit: Optional[int] = None,
     supports_tools: Optional[bool] = None,
     provider_name: str = "Custom OpenAI-Compatible API",
-    stack: str = "team",
+    stack: str = DEFAULT_STACK,
 ) -> str:
     return _build_config(target_dir, get_agent_stack_spec(stack), local_model, ctx_limit, supports_tools,
                          api_model, base_url, provider_name)[0]
@@ -3440,7 +3441,7 @@ def build_cloud_only_config(
     api_model: str,
     base_url: str,
     provider_name: str = "Custom OpenAI-Compatible API",
-    stack: str = "team",
+    stack: str = DEFAULT_STACK,
 ) -> str:
     spec = get_agent_stack_spec(stack)
     model = None
@@ -7004,7 +7005,7 @@ def custom_stack_builder_menu() -> str:
                     with _file_lock(ENV_FILE):
                         cfg = load_env_vars()
                         if cfg.get("AGENT_STACK", "").strip().lower() == spec["id"]:
-                            cfg = update_env_vars({"AGENT_STACK": "team"})
+                            cfg = update_env_vars({"AGENT_STACK": DEFAULT_STACK})
                         return get_agent_stack(cfg)
             elif action == "7":
                 return current

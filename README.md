@@ -172,9 +172,9 @@ Full Team:  Owner ──▶ Chief ──▶ developer | reviewer | researcher | 
 
 | Stack | Flag | Active Agents | Best For |
 | :--- | :--- | :--- | :--- |
-| **Solo** | `--stack solo` | `Solo` (read, edit, shell, web) | Fast end-to-end tasks with the largest context window |
+| **Solo** *(default)* | `--stack solo` | `Solo` (read, edit, shell, web) | Fast end-to-end tasks with the largest context window |
 | **Dual** | `--stack dual` | `Dual Chief` (read-only scope & verify) + `worker` (edits, shell, web) | Lightweight builder/verifier loop |
-| **Full Team** *(default)* | `--stack team` | `Chief` + `developer` + `reviewer` + `researcher` + `writer` | Separated planning, coding, diff review, web research, and Word/PDF generation |
+| **Full Team** | `--stack team` | `Chief` + `developer` + `reviewer` + `researcher` + `writer` | Separated planning, coding, diff review, web research, and Word/PDF generation |
 
 The **`Prompter`** (delegation prompt drafting) and **`Session Trace`** (read-only run audits) utility agents are available across all three stock stacks.
 

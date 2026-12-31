@@ -172,6 +172,7 @@ class TestSavedApiProfiles(unittest.TestCase):
             api_model="deepseek-coder",
             base_url="https://api.deepseek.com/v1",
             provider_name="DeepSeek Coder",
+            stack="team",
         )
         hybrid = json.loads(hybrid_raw)
         self.assertEqual(hybrid["providers"]["cloud"]["name"], "DeepSeek Coder")
@@ -186,6 +187,7 @@ class TestSavedApiProfiles(unittest.TestCase):
             api_model="deepseek-coder",
             base_url="https://api.deepseek.com/v1",
             provider_name="DeepSeek Coder",
+            stack="team",
         )
         cloud = json.loads(cloud_raw)
         self.assertEqual(cloud["model"], {"providerID": "cloud", "model": "deepseek-coder"})
@@ -336,7 +338,7 @@ class TestSavedApiProfiles(unittest.TestCase):
 
     def test_agent_stack_env_persistence_and_markdown_files(self) -> None:
         cfg = cli.load_env_vars()
-        self.assertEqual(cfg["AGENT_STACK"], "team")
+        self.assertEqual(cfg["AGENT_STACK"], "solo")
         cfg["AGENT_STACK"] = "dual"
         cli.save_env_vars(cfg)
         self.assertEqual(cli.load_env_vars()["AGENT_STACK"], "dual")
@@ -660,7 +662,7 @@ class TestCustomStacksAndAgentFiles(unittest.TestCase):
 
         self.assertTrue(cli.delete_custom_stack("mine"))
         self.assertFalse(cli.delete_custom_stack("mine"))
-        self.assertEqual(cli.get_agent_stack(cli.load_env_vars()), "team")
+        self.assertEqual(cli.get_agent_stack(cli.load_env_vars()), "solo")
 
     def test_stock_and_invalid_stacks_are_rejected(self) -> None:
         for bad in (
