@@ -12,7 +12,9 @@ import base64
 import contextlib
 import getpass
 import hashlib
+import hmac
 import http.client
+import http.server
 import ipaddress
 import json
 import math
@@ -194,6 +196,7 @@ EXECUTION_MODES = {
 }
 
 _SERVER_PROC: Optional[subprocess.Popen] = None
+_SERVER_LAUNCH_SPEC: dict = {}
 _RUNTIME_CONFIG_DIR: Optional[Path] = None
 _PAUSE_ON_ERROR = False
 
@@ -1531,8 +1534,10 @@ def _persist_default_local_model(model_id: str) -> None:
             update_env_vars({"LOCAL_MODEL_ID": model_id})
 
 
-def cleanup_server() -> None:
+def cleanup_server(*, preserve_launch: bool = False) -> None:
     global _SERVER_PROC
+    if not preserve_launch:
+        _SERVER_LAUNCH_SPEC.clear()
     proc = _SERVER_PROC
     _SERVER_PROC = None
     if proc is None:
@@ -1595,6 +1600,198 @@ def get_running_model_ids() -> Optional[list[str]]:
         if mid not in seen:
             seen.append(mid)
     return seen
+
+
+def _managed_server_running() -> bool:
+    return _SERVER_PROC is not None and _SERVER_PROC.poll() is None
+
+
+def _stop_for_handoff() -> None:
+    global _SERVER_PROC
+    proc = _SERVER_PROC
+    if proc is None or not _SERVER_LAUNCH_SPEC:
+        raise RuntimeError("No managed local server")
+    try:
+        cleanup_server(preserve_launch=True)
+        proc.wait(timeout=15)
+    except Exception:
+        if proc.poll() is None:
+            _SERVER_PROC = proc
+        raise
+
+
+def _restart_after_handoff() -> bool:
+    global _SERVER_PROC
+    spec = _SERVER_LAUNCH_SPEC.copy()
+    if not spec or _managed_server_running():
+        return _managed_server_running()
+    try:
+        _check_server_port(spec["kwargs"]["port"])
+    except SystemExit:
+        return False
+    with hw.open_private_log(spec["log_path"]) as log:
+        _SERVER_PROC = hw.spawn_server(spec["cmd"], stdout=log, **spec["kwargs"])
+    deadline = time.monotonic() + spec["max_wait"]
+    while time.monotonic() < deadline and _managed_server_running():
+        if get_running_model_ids() is not None:
+            return True
+        time.sleep(0.5)
+    cleanup_server(preserve_launch=True)
+    return False
+
+
+class GpuHandoffController:
+    """Serialize access to the managed llama server for one OpenCode session."""
+
+    def __init__(self, stop_fn=None, restart_fn=None, status_fn=None, run_mode="local",
+                 settle_sec=0.5, max_lease_sec=1800.0, watchdog_interval_sec=1.0):
+        self._stop = stop_fn or _stop_for_handoff
+        self._restart = restart_fn or _restart_after_handoff
+        self._status = status_fn or (lambda: _managed_server_running() or get_running_model_ids() is not None)
+        self.run_mode = run_mode
+        self._settle = max(0, settle_sec)
+        self._max_lease = max_lease_sec
+        self._interval = watchdog_interval_sec
+        self._lock = threading.Lock()
+        self._lease = None
+        self._server = None
+        self._closed = False
+        self.token = secrets.token_hex(32)
+        self.url = ""
+
+    @property
+    def owner(self):
+        lease = self._lease
+        return lease["owner"] if lease else None
+
+    @property
+    def handoff_active(self) -> bool:
+        return self._lease is not None
+
+    def _restore(self) -> bool:
+        if not self._lease:
+            return bool(self._status())
+        self._lease["cancel"].set()
+        self._lease = None
+        try:
+            if self._restart() is not False:
+                return True
+        except Exception:
+            pass
+        hs.notice("WARNING: Could not restart the local model server after GPU handoff.", file=sys.stderr)
+        return False
+
+    def _watch(self, lease: dict) -> None:
+        while not lease["cancel"].wait(min(self._interval, max(0, lease["expires_at"] - time.monotonic()))):
+            with self._lock:
+                if self._lease is not lease:
+                    return
+                expired = time.monotonic() >= lease["expires_at"]
+                if lease["pid"] and os.name == "posix":
+                    try:
+                        os.kill(lease["pid"], 0)
+                    except ProcessLookupError:
+                        expired = True
+                    except PermissionError:
+                        pass
+                if expired:
+                    self._restore()
+                    return
+
+    def _request(self, method: str, path: str, body: dict) -> tuple[int, dict]:
+        with self._lock:
+            if self._closed:
+                return 503, {"ok": False, "error": "controller stopped"}
+            if method == "GET" and path == "/gpu/status":
+                return 200, {"ok": True, "llama_running": bool(self._status()), "owner": self.owner,
+                             "handoff_active": self.handoff_active, "run_mode": self.run_mode}
+            if method != "POST" or path not in ("/gpu/acquire", "/gpu/release"):
+                return 404, {"ok": False, "error": "unknown endpoint"}
+            owner = body.get("owner")
+            if owner is not None and not isinstance(owner, str):
+                raise ValueError("Invalid owner")
+            owner = (owner or "").strip()
+            if path == "/gpu/acquire" and not owner:
+                raise ValueError("Missing owner")
+            if self.owner and owner and owner != self.owner:
+                return 409, {"ok": False, "error": "GPU already leased", "owner": self.owner}
+            if path == "/gpu/release":
+                return 200, {"ok": True, "restored": self._restore(), "owner": None}
+
+            pid = body.get("pid")
+            timeout = body.get("timeout_sec", self._max_lease)
+            if pid is not None and (type(pid) is not int or not 0 < pid <= 2**31 - 1):
+                raise ValueError("Invalid pid")
+            if type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout <= 0:
+                raise ValueError("Invalid timeout")
+            if self._lease:
+                was_running = self._lease["was_running"]
+                pid = pid or self._lease["pid"]
+                self._lease["cancel"].set()
+            else:
+                was_running = bool(self._status())
+                if self._stop() is False:
+                    return 503, {"ok": False, "error": "could not stop llama"}
+                time.sleep(self._settle)
+            self._lease = {"owner": owner, "pid": pid, "was_running": was_running,
+                           "expires_at": time.monotonic() + min(timeout, self._max_lease),
+                           "cancel": threading.Event()}
+            threading.Thread(target=self._watch, args=(self._lease,), daemon=True).start()
+            return 200, {"ok": True, "released": True, "was_running": was_running, "owner": owner}
+
+    def start(self):
+        if self._server:
+            return self
+        controller = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def _reply(self, status, data):
+                payload = json.dumps(data).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def do_GET(self):
+                auth = self.headers.get("Authorization", "")
+                if not hmac.compare_digest(auth.encode(), f"Bearer {controller.token}".encode()):
+                    return self._reply(401, {"ok": False, "error": "unauthorized"})
+                try:
+                    self.connection.settimeout(5)
+                    length = int(self.headers.get("Content-Length", "0"))
+                    if not 0 <= length <= 16384:
+                        raise ValueError("Invalid length")
+                    body = json.loads(self.rfile.read(length)) if length else {}
+                    if not isinstance(body, dict):
+                        raise ValueError("Invalid body")
+                    response = controller._request(self.command, self.path, body)
+                except (ValueError, OverflowError, RecursionError):
+                    response = 400, {"ok": False, "error": "invalid request"}
+                except Exception:
+                    response = 500, {"ok": False, "error": "GPU handoff failed"}
+                self._reply(*response)
+
+            do_POST = do_GET
+
+        self._closed = False
+        self._server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self._server.server_port}"
+        threading.Thread(target=self._server.serve_forever, args=(0.1,), daemon=True).start()
+        return self
+
+    def stop(self) -> None:
+        with self._lock:
+            self._closed = True
+            if self._lease:
+                self._restore()
+        if self._server:
+            self._server.shutdown()
+            self._server.server_close()
+            self._server = None
 
 
 def get_running_server_props() -> Optional[dict]:
@@ -2324,14 +2521,12 @@ def ensure_local_server(
             hs.notice(f"ERROR: Cannot open server log safely: {exc}", file=sys.stderr)
             sys.exit(1)
         try:
-            _SERVER_PROC = hw.spawn_server(
-                cmd,
-                port=port,
-                model_path=(mpath if not use_launcher else None),
-                stdout=log_fh,
-                stderr=subprocess.STDOUT,
-                env=env,
-            )
+            launch = {"port": port, "model_path": mpath if not use_launcher else None,
+                      "stderr": subprocess.STDOUT, "env": env}
+            _SERVER_PROC = hw.spawn_server(cmd, stdout=log_fh, **launch)
+            _SERVER_LAUNCH_SPEC.clear()
+            if not api_bind:
+                _SERVER_LAUNCH_SPEC.update(cmd=list(cmd), kwargs=launch, log_path=log_path, max_wait=max_wait)
         except OSError as exc:
             log_fh.close()
             hs.notice(f"ERROR: Failed to launch llama.cpp server: {exc}", file=sys.stderr)
@@ -4128,6 +4323,33 @@ def _run_opencode_headless(
                 log_fh.close()
 
 
+@contextlib.contextmanager
+def _session_plugins(config: dict, env: dict, run_mode: str):
+    ctrl = None
+    try:
+        gpu_control = None
+        if run_mode != "cloud" and _SERVER_LAUNCH_SPEC and _managed_server_running():
+            ctrl = GpuHandoffController(run_mode=run_mode)
+            try:
+                ctrl.start()
+            except OSError as exc:
+                hs.notice(f"WARNING: GPU handoff unavailable: {exc}", file=sys.stderr)
+            else:
+                atexit.register(ctrl.stop)
+                gpu_control = {"url": ctrl.url, "token": ctrl.token}
+        try:
+            runtime = hp.apply_runtime(config, env, WORKSPACE, gpu_control=gpu_control, run_mode=run_mode,
+                                       models_dir=get_models_dir(load_env_vars()))
+        except Exception as exc:
+            hs.notice(f"WARNING: Plugins could not be loaded for this session: {exc}", file=sys.stderr)
+            runtime = {}
+        yield runtime
+    finally:
+        if ctrl:
+            ctrl.stop()
+            atexit.unregister(ctrl.stop)
+
+
 def _run_opencode(target_dir: Path, cfg_json: str, api_key: str, execution_mode: str, slots: int,
                   provider_env: Optional[dict[str, str]] = None,
                   prompt: Optional[str] = None,
@@ -4187,12 +4409,8 @@ def _run_opencode(target_dir: Path, cfg_json: str, api_key: str, execution_mode:
     env["OPENCODE_CLI_CONFIG_CONTENT"] = build_cli_config(scheduled=unattended)
     if prompt is not None and unattended:
         env["HARNESS_SCHEDULE_RUN_ID"] = str((schedule_meta or {}).get("id", "manual"))
-    try:
-        # Adds plugin MCP servers and grants to config, and PATH / runtime variables to env.
-        plugin_runtime = hp.apply_runtime(config, env, WORKSPACE)
-    except Exception as exc:
-        hs.notice(f"WARNING: Plugins could not be loaded for this session: {exc}", file=sys.stderr)
-        plugin_runtime = {}
+    providers = config.get("providers") or {}
+    run_mode = "cloud" if not slots or "local" not in providers else "api" if len(providers) > 1 else "local"
     _set_terminal_title(f"Harness — {target_dir.name}")
 
     cmd = [str(opencode_bin)]
@@ -4235,7 +4453,8 @@ def _run_opencode(target_dir: Path, cfg_json: str, api_key: str, execution_mode:
     hs.field("Execution Mode", f"{label} ({detail})")
     # Give Chief the actual dispatch limit, including hardware and server reuse limits.
     limit = slots or (2 if execution_mode == "parallel" else 1)
-    with tempfile.TemporaryDirectory(prefix="harness-session.") as session:
+    with (_session_plugins(config, env, run_mode) as plugin_runtime,
+          tempfile.TemporaryDirectory(prefix="harness-session.") as session):
         instructions = Path(session) / "execution.md"
         handoff = (
             "The scheduled run is over. Respond to the owner in normal interactive chat. "
@@ -6006,6 +6225,8 @@ PLUGINS_USAGE = """Usage: harness plugins <command>
   enable <id> | disable <id>            Turn an installed plugin on or off
   update <id>                           Fetch the latest version
   doctor <id>                           Check requirements and MCP servers
+  configure <id> [--set KEY=VAL ...] [--secret KEY=VAL ...] [--reset] [--yes]
+                                        Reset settings or edit values (empty secret removes it)
   uninstall <id> [--force]              Remove a plugin (edited files are backed up)"""
 
 
@@ -6113,17 +6334,112 @@ def _install_plugin(source: str, local: bool = False, yes: bool = False) -> int:
     return 0
 
 
+def _configure_plugin(pid: str, settings: dict, secrets: dict, *, reset=False, yes=False) -> int:
+    plugin = hp.get_plugin(pid, WORKSPACE)
+    if not plugin:
+        raise hp.PluginError(f"Unknown plugin '{pid}'.")
+    specs = {s["key"]: s for s in plugin["settings"]}
+    if not secrets.keys() <= {s["key"] for s in plugin["secrets"]}:
+        raise hp.PluginError("Unknown plugin secret.")
+    updates = {}
+    for key, value in settings.items():
+        if key not in specs:
+            raise hp.PluginError(f"Unknown setting '{key}'.")
+        spec = specs[key]
+        if spec["type"] == "bool":
+            choices = {"true": True, "yes": True, "1": True, "on": True,
+                       "false": False, "no": False, "0": False, "off": False}
+            if value.lower() not in choices:
+                raise hp.PluginError(f"{key} requires true or false.")
+            value = choices[value.lower()]
+        elif spec["type"] == "select" and value not in spec["options"]:
+            raise hp.PluginError(f"{key} must be one of {', '.join(spec['options'])}.")
+        updates[key] = value
+
+    warnings = []
+    for key, spec in specs.items():
+        if spec["type"] != "bool" or (key not in updates and not reset):
+            continue
+        value = updates.get(key, spec["default"])
+        warning = spec["warning_on_true_local" if value else "warning_on_false"]
+        if warning:
+            warnings.append(warning)
+    for warning in warnings:
+        hs.notice(f"WARNING: {warning}", file=sys.stderr)
+    if warnings and not yes and sys.stdin.isatty() and not _confirm("Save these settings? [y/N]: "):
+        return 1
+
+    values = plugin["setting_values"]
+    if reset:
+        values = hp.reset_plugin_settings(pid)
+    if updates:
+        values = hp.set_plugin_settings(pid, updates)
+    if secrets:
+        hp.set_plugin_secrets(pid, secrets)
+    for key, value in values.items():
+        print(_strip_control(f"{key}={value}"))
+    configured = (set(plugin["secrets_configured"]) - secrets.keys()) | {k for k, v in secrets.items() if v}
+    if plugin["secrets"]:
+        print("Configured secrets: " + (", ".join(sorted(configured)) or "none"))
+    return 0
+
+
+def _configure_plugin_menu(plugin: dict) -> None:
+    pid = plugin["id"]
+    settings = plugin["settings"]
+    items = settings + plugin["secrets"]
+    hs.section("Configure plugin")
+    for idx, spec in enumerate(items, 1):
+        key = spec["key"]
+        if idx <= len(settings):
+            hs.option(idx, _strip_control(f"{spec['label']} ({key}) = {plugin['setting_values'][key]}"))
+            if spec["description"]:
+                print(f"     {spec['description']}")
+        else:
+            state = "configured" if key in plugin["secrets_configured"] else "unset"
+            hs.option(idx, f"{spec['prompt']} ({key}, {state})")
+    if settings:
+        _menu_key("r", "Reset settings to defaults")
+    _menu_key("b", "Back")
+    raw = _read_prompt("Choose: ").strip().lower()
+    if raw == "r" and settings:
+        _configure_plugin(pid, {}, {}, reset=True)
+        return
+    idx = _parse_menu_choice(raw, 1, len(items))
+    if idx is None:
+        return
+    spec = items[idx - 1]
+    key = spec["key"]
+    if idx > len(settings):
+        value = getpass.getpass(f"{key} (Enter to keep, '-' to remove): ")
+        if value:
+            _configure_plugin(pid, {}, {key: "" if value == "-" else value})
+        return
+    if spec["type"] == "bool":
+        value = str(not plugin["setting_values"][key])
+    else:
+        if spec["options"]:
+            print("Options: " + ", ".join(spec["options"]))
+        value = _read_prompt(f"{key} (Enter to keep): ")
+        if not value:
+            return
+    _configure_plugin(pid, {key: value}, {})
+
+
 def _plugin_action(action: str, target: str, *, local: bool = False, yes: bool = False,
                    force: bool = False) -> int:
     """Run one plugin operation for the CLI or the menu; return an exit code."""
     try:
         if action == "install":
             return _install_plugin(target, local=local, yes=yes)
-        if action == "info":
+        if action in ("info", "configure"):
             plugin = hp.get_plugin(target, WORKSPACE)
             if not plugin:
                 raise hp.PluginError(f"Unknown plugin '{target}'.")
-            _print_plugin_details(plugin)
+            if action == "configure":
+                _configure_plugin_menu(plugin)
+            else:
+                _print_plugin_details(plugin)
         elif action in ("enable", "disable"):
             plugin = (hp.enable if action == "enable" else hp.disable)(target, WORKSPACE)
             print(f"Plugin '{plugin['id']}' {action}d.")
@@ -6159,6 +6475,8 @@ def _plugin_actions_menu(plugin_id: str) -> None:
         if plugin["installed"]:
             actions = [("disable", "Disable") if plugin["enabled"] else ("enable", "Enable"),
                        ("update", "Update"), ("doctor", "Check MCP (doctor)"), ("uninstall", "Uninstall")]
+            if plugin["settings"] or plugin["secrets"]:
+                actions.append(("configure", "Configure plugin"))
         else:
             actions = [("install", "Install")]
         for idx, (_, label) in enumerate(actions, 1):
@@ -6226,6 +6544,25 @@ def _handle_plugins_command(rest: list[str], assume_yes: bool = False) -> int:
             return 0
         args = ["list"]
     sub = args[0].strip().lower()
+    if sub == "configure":
+        command = [a for a in rest if a not in ("--yes", "-y", "--reset")]
+        settings, secrets = {}, {}
+        try:
+            if len(command) < 2 or command[0].lower() != sub or command[1].startswith("-"):
+                raise hp.PluginError("Expected configure <id>.")
+            for i in range(2, len(command), 2):
+                if command[i] not in ("--set", "--secret") or i + 1 >= len(command):
+                    raise hp.PluginError("Expected --set KEY=VAL or --secret KEY=VAL.")
+                key, sep, value = command[i + 1].partition("=")
+                if not sep or not hp.ENV_KEY_RE.fullmatch(key):
+                    raise hp.PluginError("Expected KEY=VAL.")
+                target = settings if command[i] == "--set" else secrets
+                target[key] = value
+            return _configure_plugin(command[1], settings, secrets, reset="--reset" in flags,
+                                     yes=assume_yes or bool(flags & {"-y", "--yes"}))
+        except (OSError, ValueError) as exc:
+            hs.notice(f"ERROR: {_strip_control(str(exc))}", file=sys.stderr)
+            return 1
     needs_target = ("info", "install", "enable", "disable", "update", "doctor", "uninstall")
     allowed = {"-y", "--yes"} | {"install": {"--local"}, "uninstall": {"--force"}}.get(sub, set())
     if (sub not in ("list", "catalog", *needs_target) or flags - allowed

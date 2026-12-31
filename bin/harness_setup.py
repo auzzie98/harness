@@ -1737,6 +1737,14 @@ LOCAL_MODELS: list[dict] = []
 def _relative_gguf(value: object) -> bool:
     if not isinstance(value, str) or not value.lower().endswith(".gguf"):
         return False
+    return _safe_path_parts(value)
+
+
+def _relative_safe_path(value: object) -> bool:
+    return isinstance(value, str) and "\\" not in value and _safe_path_parts(value)
+
+
+def _safe_path_parts(value: str) -> bool:
     return not PureWindowsPath(value).anchor and all(
         part and not part.endswith((" ", ".")) and ":" not in part
         and not re.fullmatch(r"(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³]|conin\$|conout\$) *(?:\..*)?", part, re.I)
@@ -3924,6 +3932,269 @@ def _resume_stream(url, token, identity, part, meta):
     return _hf_open(url, token, {}, 60), 0
 
 
+def _plugin_child(root: Path, relative: str) -> Optional[Path]:
+    if not _relative_safe_path(relative):
+        return None
+    try:
+        path = root
+        for part in relative.split("/"):
+            path /= part
+            if path.is_symlink() or path.resolve() != path:
+                return None
+        return path if path != root and path.is_relative_to(root) else None
+    except (OSError, RuntimeError):
+        return None
+
+
+def plugin_model_dir(model: dict, models_dir: Path) -> Optional[Path]:
+    pool, mid = model.get("pool"), model.get("id")
+    if not all(isinstance(v, str) and re.fullmatch(r"[a-z0-9][a-z0-9-]{0,63}", v) for v in (pool, mid)):
+        return None
+    root = Path(models_dir)
+    try:
+        if root.is_symlink():
+            return None
+        return _plugin_child(root.resolve(), f"plugins/{pool}/{mid}")
+    except (OSError, RuntimeError):
+        return None
+
+
+def plugin_model_file_paths(model: dict, models_dir: Path) -> list[Path]:
+    root = plugin_model_dir(model, models_dir)
+    names = model.get("hf_files")
+    if not root or not isinstance(names, list):
+        return []
+    paths = []
+    reserved = {root / ".verified.json"}
+    for name in names:
+        path = _plugin_child(root, name)
+        if path is None:
+            return []
+        # A download must never use another model file as scratch space.
+        group = {path, path.with_name(path.name + ".part"), path.with_name(path.name + ".part.meta.json")}
+        if group & reserved:
+            return []
+        reserved.update(group)
+        paths.append(path)
+    return paths
+
+
+def _plugin_manifest_path(model: dict, models_dir: Path) -> Optional[Path]:
+    root = plugin_model_dir(model, models_dir)
+    return _plugin_child(root, ".verified.json") if root else None
+
+
+@functools.lru_cache(maxsize=256)
+def _plugin_digest(path, identity, cancel_event=None):
+    with open(path, "rb", opener=_nofollow) as src:
+        if _file_identity(os.fstat(src.fileno())) != identity:
+            return ""
+        sha = hashlib.sha256()
+        for chunk in iter(lambda: src.read(DOWNLOAD_CHUNK_BYTES), b""):
+            if cancel_event is not None and cancel_event.is_set():
+                raise InterruptedError("Verification cancelled")
+            sha.update(chunk)
+        return sha.hexdigest() if _file_identity(os.fstat(src.fileno())) == identity else ""
+
+
+def _plugin_file_matches(path: Path, record: dict, cancel_event=None) -> bool:
+    if path.is_symlink() or not path.is_file():
+        return False
+    st = path.stat()
+    size, sha = record.get("size_bytes"), record.get("sha256", "")
+    if type(size) is not int or size <= 0 or st.st_size != size or not isinstance(sha, str):
+        return False
+    if not sha:
+        return True
+    digest = _plugin_digest.__wrapped__ if IS_WINDOWS or cancel_event is not None else _plugin_digest
+    return digest(path, _file_identity(st), cancel_event) == sha.lower()
+
+
+def is_plugin_model_installed(model: dict, models_dir: Path) -> bool:
+    try:
+        paths = plugin_model_file_paths(model, models_dir)
+        manifest = _plugin_manifest_path(model, models_dir)
+        if not paths or not manifest:
+            return False
+        if not manifest.exists():
+            return all(p.is_file() and not p.is_symlink() and p.stat().st_size > 0 for p in paths)
+        _check_file(manifest)
+        with open(manifest, "rb", opener=_nofollow) as src:
+            files = json.load(src)["files"]
+        if not isinstance(files, list) or len(files) != len(paths) or not all(isinstance(f, dict) for f in files):
+            return False
+        records = {f["filename"]: f for f in files}
+        return all(_plugin_file_matches(path, records[name]) for name, path in zip(model["hf_files"], paths))
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError):
+        return False
+
+
+def inspect_hf_plugin_model(model: dict, token: str = "") -> dict:
+    repo, rev = model.get("hf_repo"), model.get("hf_revision", "main")
+    names = model.get("hf_files")
+    if (not _valid_repo(repo) or not _valid_revision(rev) or not isinstance(names, list) or not names
+            or not all(_relative_safe_path(n) for n in names) or len(set(names)) != len(names)):
+        raise ValueError("Invalid plugin model source")
+    source = urllib.parse.quote(repo)
+    url = f"https://huggingface.co/api/models/{source}/revision/{rev}?blobs=true"
+    with _hf_open(url, token or _hf_token(), {"Accept": "application/json"}, 30) as resp:
+        data = json.loads(resp.read(32 * 1024**2))
+    if not isinstance(data, dict) or not isinstance(data.get("siblings"), list):
+        raise ValueError("Invalid Hugging Face model metadata")
+    siblings = {f["rfilename"]: f for f in data["siblings"]
+                if isinstance(f, dict) and isinstance(f.get("rfilename"), str)}
+    files = []
+    for name in names:
+        entry = siblings.get(name)
+        if not entry:
+            raise ValueError(f"Missing Hugging Face file: {name}")
+        is_lfs = entry.get("lfs") is not None
+        lfs = entry.get("lfs") if is_lfs else {}
+        if not isinstance(lfs, dict):
+            raise ValueError(f"Invalid LFS metadata for {name}")
+        size = lfs.get("size", entry.get("size"))
+        if type(size) is not int or size <= 0 or size != entry.get("size", size):
+            raise ValueError(f"Invalid file size for {name}")
+        sha = ""
+        for candidate in (lfs.get("oid"), lfs.get("sha256"), entry.get("sha256")):
+            if isinstance(candidate, str) and re.fullmatch(r"(?:sha256:)?[a-fA-F0-9]{64}", candidate):
+                sha = candidate.removeprefix("sha256:").lower()
+                break
+        small_text = (not is_lfs and size < 2 * 1024**2
+                      and Path(name).suffix.lower() in (".json", ".yaml", ".yml", ".txt", ".md", ".cfg"))
+        files.append({"filename": name, "size_bytes": size, "sha256": sha,
+                      "url": f"https://huggingface.co/{source}/resolve/{rev}/{urllib.parse.quote(name)}",
+                      "is_lfs": is_lfs, "verified": bool(sha) or small_text})
+    return {"repo": repo, "revision": rev, "gated": bool(data.get("gated") or model.get("gated")),
+            "files": files, "size_bytes": sum(f["size_bytes"] for f in files),
+            "all_verified": all(f["verified"] for f in files)}
+
+
+def download_plugin_model(model: dict, models_dir: Path, *, confirmed: bool = False,
+                          progress_cb=None, cancel_event=None, status_cb=None) -> bool:
+    report = status_cb or print
+    total = completed = 0
+    last_print = 0.0
+
+    def progress(stage, current=0, speed=0.0):
+        nonlocal last_print
+        if progress_cb:
+            progress_cb(completed + current, total, speed, stage)
+        elif not confirmed and stage == "downloading" and time.monotonic() - last_print >= 0.2:
+            last_print = time.monotonic()
+            print(f"\r  {(completed + current) / total:6.1%}  {speed:6.1f} MB/s", end="", flush=True)
+        elif not confirmed and stage == "verifying":
+            print("\r  Verifying download...     ")
+
+    def check_cancel():
+        if cancel_event is not None and cancel_event.is_set():
+            raise InterruptedError("Download cancelled (partial file kept for resume).")
+
+    try:
+        check_cancel()
+        paths = plugin_model_file_paths(model, models_dir)
+        manifest = _plugin_manifest_path(model, models_dir)
+        if not paths or not manifest:
+            raise ValueError("Unsafe plugin model paths")
+        _check_file(manifest)
+        if not confirmed and not _interactive_stdin():
+            return False
+        progress("metadata")
+        token = _hf_token()
+        info = inspect_hf_plugin_model(model, token)
+        check_cancel()
+        if not info["all_verified"]:
+            raise ValueError("Hugging Face did not provide the required SHA-256 hashes.")
+        total = info["size_bytes"]
+        if info["gated"] and not token:
+            report("Gated model. Accept the repository terms and set HF_TOKEN if access is denied.")
+        if not confirmed and not _ask_yes_no(f"Download {info['repo']} ({_format_bytes(total)})?", False):
+            return False
+        for dest, record in zip(paths, info["files"]):
+            check_cancel()
+            name, size = record["filename"], record["size_bytes"]
+            part = dest.with_name(dest.name + ".part")
+            meta = dest.with_name(dest.name + ".part.meta.json")
+
+            def check_paths():
+                if (_plugin_manifest_path(model, models_dir) != manifest
+                        or _plugin_child(manifest.parent, name) != dest):
+                    raise OSError("Plugin model path changed")
+                for path in (dest, part, meta):
+                    _check_file(path)
+
+            check_paths()
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            if record["sha256"] and _plugin_file_matches(dest, record, cancel_event):
+                completed += size
+                continue
+            report(f"Downloading {name} ({_format_bytes(size)})")
+            check_cancel()
+            check_paths()
+            identity = {"url": record["url"], "size": size, "sha256": record["sha256"]}
+            resp, offset = _resume_stream(record["url"], token, identity, part, meta)
+            if resp is not None:
+                with resp:
+                    check_paths()
+                    check_cancel()
+                    if resp.status != (206 if offset else 200):
+                        raise ValueError(f"Unexpected HTTP status {resp.status}")
+                    if int(resp.headers.get("Content-Length", size - offset)) != size - offset:
+                        raise ValueError(f"Unexpected response length for {name}")
+                    reusable = part.stat().st_size if not offset and part.exists() else 0
+                    if shutil.disk_usage(dest.parent).free + reusable < size - offset:
+                        raise OSError("Insufficient disk space for plugin model")
+                    if not offset:
+                        part.unlink(missing_ok=True)
+                        meta.unlink(missing_ok=True)
+                        with open(meta, "x", encoding="utf-8", opener=_nofollow) as out:
+                            json.dump({**identity, "etag": resp.headers.get("ETag")}, out)
+                    downloaded = offset
+                    start = time.monotonic()
+                    with open(part, "ab" if offset else "xb", opener=_nofollow) as out:
+                        st = os.fstat(out.fileno())
+                        if st.st_nlink != 1 or st.st_size != offset:
+                            raise OSError("Partial file changed")
+                        for chunk in iter(lambda: resp.read(DOWNLOAD_CHUNK_BYTES), b""):
+                            check_cancel()
+                            downloaded += len(chunk)
+                            if downloaded > size:
+                                raise ValueError(f"Oversized response for {name}")
+                            out.write(chunk)
+                            speed = (downloaded - offset) / max(0.001, time.monotonic() - start) / 1024**2
+                            progress("downloading", downloaded, speed)
+            check_cancel()
+            progress("verifying", size)
+            check_paths()
+            if not _plugin_file_matches(part, record, cancel_event):
+                if part.stat().st_size >= size:
+                    part.unlink()
+                    meta.unlink(missing_ok=True)
+                raise ValueError(f"Size or SHA-256 mismatch for {name}")
+            check_cancel()
+            check_paths()
+            os.replace(part, dest)
+            meta.unlink(missing_ok=True)
+            completed += size
+        check_cancel()
+        if _plugin_manifest_path(model, models_dir) != manifest:
+            raise OSError("Plugin model manifest path changed")
+        records = [{k: f[k] for k in ("filename", "size_bytes", "sha256")} for f in info["files"]]
+        tmp = tempfile.NamedTemporaryFile("w", dir=manifest.parent, delete=False)
+        try:
+            with tmp:
+                json.dump({"files": records}, tmp)
+            os.replace(tmp.name, manifest)
+        finally:
+            Path(tmp.name).unlink(missing_ok=True)
+        progress("done")
+        report(f"Installed {model['id']} in {manifest.parent}")
+        return True
+    except (ValueError, OSError, http.client.HTTPException) as exc:
+        report(f"ERROR: {exc}")
+        return False
+
+
 def download_model(model: dict, models_dir: Path, *, confirmed: bool = False,
                    progress_cb=None, cancel_event=None, status_cb=None) -> bool:
     """Install an exact HF model, resuming only verifiable partial downloads."""
@@ -4258,6 +4529,12 @@ def run_model_installer_menu(
     compute_override: str = "auto",
 ) -> Optional[str]:
     """Interactive catalog selector/downloader with hardware-aware recommendations & tier tabs."""
+    try:
+        import harness_plugins as hp
+        pools = hp.get_plugin_model_pools(include_catalog_fallback=True)
+    except Exception:
+        pools = []
+    pool_index = 0
     downloadable = [m for m in LOCAL_MODELS if is_model_downloadable(m)]
     profile = hw_profile if hw_profile is not None else hhw.load_hardware_profile()
     last_installed: Optional[str] = None
@@ -4277,6 +4554,30 @@ def run_model_installer_menu(
 
     while True:
         clear_screen()
+        if pool_index:
+            pool = pools[pool_index - 1]
+            print_banner(clear=False)
+            section(pool["label"])
+            field("Save folder", short_path(models_dir / "plugins" / pool["pool"]))
+            for idx, model in enumerate(pool["models"], 1):
+                status = "Installed" if is_plugin_model_installed(model, models_dir) else "Available"
+                gated = " · Gated (HF_TOKEN)" if model["gated"] else ""
+                option(idx, f"{model['label']} · {model['task']} · {model['size_gib']:g} GiB · "
+                            f"{model['vram_hint']} · {status}{gated}")
+            next_label = pools[pool_index]["label"] if pool_index < len(pools) else "LLM Models (GGUF)"
+            print(f"  [p] Switch to {next_label}    [s] Back")
+            try:
+                raw = read_prompt("Download number or choice: ").strip().lower()
+            except (EOFError, OSError, ValueError):
+                break
+            if raw in ("", "s", "skip", "b", "back", "q", "quit"):
+                break
+            if raw == "p":
+                pool_index = (pool_index + 1) % (len(pools) + 1)
+            elif raw.isdecimal() and len(raw) <= 9 and 1 <= int(raw) <= len(pool["models"]):
+                download_plugin_model(pool["models"][int(raw) - 1], models_dir)
+                pause_enter()
+            continue
         badges: dict[str, str] = {}
         recs: list[tuple[dict, dict, str]] = []
         if profile is not None:
@@ -4312,6 +4613,8 @@ def run_model_installer_menu(
 
         print_banner(clear=False)
         section(f"Download Offline AI Models — {heading}")
+        if pools:
+            print(f"  LLM Models (GGUF)    [p] Switch to {pools[0]['label']}")
         if profile is not None:
             field("Hardware", hardware_summary(profile))
         field("Save folder", short_path(models_dir))
@@ -4449,6 +4752,9 @@ def run_model_installer_menu(
 
         if not raw or raw in ("s", "skip", "b", "back", "q", "quit"):
             break
+        if pools and raw == "p":
+            pool_index = 1
+            continue
         if raw in ("r", "a"):
             search_query = ""
             active_tab = raw

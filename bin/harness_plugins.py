@@ -45,6 +45,7 @@ CONFIG_HOME = Path.home() / ".config" / "opencode"
 REGISTRY_FILE = CONFIG_HOME / "harness-plugins.json"
 STORE_DIR = CONFIG_HOME / "harness-plugins"
 SECRETS_FILE = CONFIG_HOME / "harness-plugin-secrets.json"
+SETTINGS_FILE = CONFIG_HOME / "harness-plugin-settings.json"
 BACKUP_DIR = CONFIG_HOME / "harness-plugin-backups"
 CATALOG_FILE = WORKSPACE / "assets" / "plugin-catalog.json"
 
@@ -267,6 +268,72 @@ def _check_shell_command(command: str) -> str:
     return command
 
 
+def _boolean(obj: dict, key: str) -> bool:
+    value = obj.get(key, False)
+    if not isinstance(value, bool):
+        raise PluginError(f"{key} must be a boolean.")
+    return value
+
+
+def _valid_setting(spec: dict, value: object) -> bool:
+    if spec["type"] == "bool":
+        return isinstance(value, bool)
+    return (isinstance(value, str) and "\x00" not in value
+            and (spec["type"] == "string" or value in spec["options"]))
+
+
+def _setting_specs(raw: dict) -> list[dict]:
+    specs = {}
+    for s in _objects(raw.get("settings"), "settings"):
+        key = _env_key(s.get("key"), "settings")
+        kind = s.get("type")
+        if key in specs or kind not in ("bool", "select", "string"):
+            raise PluginError(f"Duplicate setting or invalid type for {key}.")
+        options = _items(s.get("options"), "options") if kind == "select" else []
+        if kind == "select" and (not options or not all(isinstance(v, str) for v in options)):
+            raise PluginError(f"{key} needs a non-empty list of string options.")
+        spec = {"key": key, "type": kind, "default": s.get("default"), "options": options,
+                "label": _text(s.get("label"), "setting label", required=True, limit=120)}
+        for field in ("description", "warning_on_false", "warning_on_true_local"):
+            spec[field] = _text(s.get(field), f"setting {field}")
+        if not _valid_setting(spec, spec["default"]):
+            raise PluginError(f"Invalid default for {key}.")
+        specs[key] = spec
+    return list(specs.values())
+
+
+def _model_specs(raw: dict) -> list[dict]:
+    models = _objects(raw.get("models"), "models")
+    _unique_ids(models, "model")
+    specs = []
+    for m in models:
+        repo, rev = m.get("hf_repo"), m.get("hf_revision", "main")
+        files = _items(m.get("hf_files"), "hf_files")
+        if not hs._valid_repo(repo) or not hs._valid_revision(rev):
+            raise PluginError(f"Invalid Hugging Face source for {m['id']}.")
+        if not files or not all(hs._relative_safe_path(f) for f in files) or len(set(files)) != len(files):
+            raise PluginError(f"Invalid hf_files for {m['id']}.")
+        spec = {
+            "id": m["id"], "label": _text(m.get("label"), "model label", required=True, limit=120),
+            "pool": _slug(m.get("pool"), "model pool"),
+            "pool_label": _text(m.get("pool_label"), "model pool_label", required=True, limit=80),
+            "task": _text(m.get("task"), "model task", required=True, limit=60),
+            "backend": _slug(m["backend"], "model backend") if "backend" in m else "",
+            "hf_repo": repo, "hf_revision": rev, "hf_files": files,
+            "vram_hint": _text(m.get("vram_hint"), "model vram_hint", limit=80),
+            "role": _text(m.get("role"), "model role"),
+            "license": _text(m.get("license"), "model license", limit=120),
+            "gated": _boolean(m, "gated"), "starter": _boolean(m, "starter"),
+        }
+        for field in ("size_gib", "min_vram_gib"):
+            value = m.get(field, 0)
+            if type(value) not in (int, float) or not 0 <= value <= sys.float_info.max:
+                raise PluginError(f"Invalid {field} for {m['id']}.")
+            spec[field] = float(value)
+        specs.append(spec)
+    return specs
+
+
 def validate_manifest(raw: object) -> dict:
     """Validate and normalize a schema-1 manifest; raise PluginError if unusable."""
     if not isinstance(raw, dict) or raw.get("schema") != 1:
@@ -281,6 +348,8 @@ def validate_manifest(raw: object) -> dict:
         "license": _text(raw.get("license"), "license"),
         "platforms": _strings(raw.get("platforms"), "platforms") or list(PLATFORMS),
         "assets_dir": str(raw.get("assets_dir") or ""),
+        "gpu_handoff": _boolean(raw, "gpu_handoff"),
+        "settings": _setting_specs(raw), "models": _model_specs(raw),
     }
     if not set(out["platforms"]) <= set(PLATFORMS):
         raise PluginError(f"platforms must be drawn from {', '.join(PLATFORMS)}.")
@@ -377,7 +446,8 @@ def validate_manifest(raw: object) -> dict:
         uses_mcp = _strings(agent.get("mcp"), f"{label} mcp")
         uses_skills = _strings(agent.get("skills"), f"{label} skills")
         subagents = _strings(agent.get("subagents"), f"{label} subagents")
-        if subagents and agent.get("mode") != "primary":
+        optional = [_slug(t, "optional subagent") for t in _items(agent.get("optional_subagents"), "optional_subagents")]
+        if (subagents or optional) and agent.get("mode") != "primary":
             raise PluginError(f"{label} cannot delegate to subagents unless mode is 'primary'.")
         allowed_targets = (agent_ids - {agent["id"]}) | set(STOCK_SUBAGENT_SLUGS)
         for target in subagents:
@@ -398,10 +468,10 @@ def validate_manifest(raw: object) -> dict:
             "description": _text(agent.get("description"), "agent description", required=True),
             "temperature": temperature, "max_tokens": max_tokens, "capabilities": caps,
             "edit_globs": globs, "shell_commands": commands, "mcp": uses_mcp, "skills": uses_skills,
-            "subagents": subagents,
+            "subagents": subagents, "optional_subagents": optional,
         })
 
-    coordinator_ids = {a["id"] for a in out["agents"] if a["subagents"]}
+    coordinator_ids = {a["id"] for a in out["agents"] if a["subagents"] or a["optional_subagents"]}
     for agent in out["agents"]:
         nested = set(agent["subagents"]) & coordinator_ids
         if nested:
@@ -512,12 +582,127 @@ def _load_secrets() -> dict:
 
 
 def _store_secrets(pid: str, values: Optional[dict]) -> None:
-    data = _load_secrets()
-    if values:
-        data[pid] = values
-    elif data.pop(pid, None) is None:
-        return
-    _atomic_write(SECRETS_FILE, json.dumps(data, indent=2) + "\n", 0o600)
+    with _file_lock(SECRETS_FILE):
+        data = _load_secrets()
+        if values:
+            data[pid] = values
+        elif data.pop(pid, None) is None:
+            return
+        _atomic_write(SECRETS_FILE, json.dumps(data, indent=2) + "\n", 0o600)
+
+
+def _fallback_manifest(cat: dict, ws: Path) -> dict:
+    if cat.get("local_fallback"):
+        try:
+            manifest = _read_manifest(_inside(ws, cat["local_fallback"]))
+            if manifest["id"] == cat["id"]:
+                return manifest
+        except (OSError, ValueError, TypeError, RuntimeError):
+            pass
+    return {}
+
+
+def _plugin_manifest(pid: str) -> dict:
+    entry = load_registry()["plugins"].get(pid)
+    if entry:
+        return entry["manifest"]
+    for cat in load_catalog():
+        if cat["id"] == pid:
+            manifest = _fallback_manifest(cat, _workspace(None))
+            if manifest:
+                return manifest
+    raise PluginError(f"No manifest available for plugin '{pid}'.")
+
+
+def _load_settings_store() -> dict:
+    with _file_lock(SETTINGS_FILE):
+        try:
+            data = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except (FileNotFoundError, ValueError):
+            return {}
+
+
+def _save_settings_store(data: dict) -> None:
+    with _file_lock(SETTINGS_FILE):
+        _atomic_write(SETTINGS_FILE, json.dumps(data, indent=2) + "\n", 0o600)
+
+
+def get_plugin_settings(pid: str, manifest: Optional[dict] = None) -> dict[str, object]:
+    if manifest is None:
+        manifest = _plugin_manifest(pid)
+    if not manifest.get("settings"):
+        return {}
+    stored = _load_settings_store().get(pid)
+    resolved = {}
+    for spec in manifest["settings"]:
+        key = spec["key"]
+        value = stored.get(key) if isinstance(stored, dict) else None
+        resolved[key] = value if _valid_setting(spec, value) else spec["default"]
+    return resolved
+
+
+def set_plugin_settings(pid: str, values: dict[str, object]) -> dict[str, object]:
+    manifest = _plugin_manifest(pid)
+    specs = {s["key"]: s for s in manifest.get("settings", [])}
+    if not isinstance(values, dict):
+        raise PluginError("Settings must be an object.")
+    for key, value in values.items():
+        if key not in specs or not _valid_setting(specs[key], value):
+            raise PluginError(f"Unknown setting or invalid value for {key}.")
+    with _file_lock(SETTINGS_FILE):
+        data = _load_settings_store()
+        stored = data.get(pid)
+        data[pid] = {**(stored if isinstance(stored, dict) else {}), **values}
+        _save_settings_store(data)
+        return get_plugin_settings(pid, manifest)
+
+
+def reset_plugin_settings(pid: str) -> dict[str, object]:
+    manifest = _plugin_manifest(pid)
+    with _file_lock(SETTINGS_FILE):
+        data = _load_settings_store()
+        if pid in data:
+            del data[pid]
+            _save_settings_store(data)
+    return {s["key"]: s["default"] for s in manifest.get("settings", [])}
+
+
+def set_plugin_secrets(pid: str, values: dict[str, str]) -> None:
+    declared = {s["key"] for s in _plugin_manifest(pid).get("secrets", [])}
+    if not isinstance(values, dict) or not all(k in declared and isinstance(v, str) and "\x00" not in v
+                                               for k, v in values.items()):
+        raise PluginError("Undeclared plugin secret or invalid secret value.")
+    with _file_lock(SECRETS_FILE):
+        stored = _load_secrets().get(pid) or {}
+        _store_secrets(pid, {k: v for k, v in {**stored, **values}.items() if v})
+
+
+def get_plugin_model_pools(workspace: Optional[Path] = None, *, include_catalog_fallback: bool = True) -> list[dict]:
+    ws = _workspace(workspace)
+    installed = load_registry()["plugins"]
+    manifests = {pid: entry["manifest"] for pid, entry in installed.items()}
+    if include_catalog_fallback:
+        for cat in load_catalog(ws):
+            if cat["id"] not in manifests:
+                manifests[cat["id"]] = _fallback_manifest(cat, ws)
+    pools = {}
+    for pid, manifest in manifests.items():
+        flags = {"plugin_id": pid, "plugin_installed": pid in installed,
+                 "plugin_enabled": bool(installed.get(pid, {}).get("enabled"))}
+        for model in manifest.get("models") or []:
+            pool = pools.setdefault((pid, model["pool"]), {
+                **flags, "pool": model["pool"], "label": model["pool_label"],
+                "plugin_name": manifest["name"], "models": [],
+            })
+            pool["models"].append({**model, **flags})
+    return list(pools.values())
+
+
+def get_plugin_models(pool: Optional[str] = None, workspace: Optional[Path] = None, *,
+                      include_catalog_fallback: bool = True) -> list[dict]:
+    pools = get_plugin_model_pools(workspace, include_catalog_fallback=include_catalog_fallback)
+    return [m for p in pools if pool is None or p["pool"] == pool for m in p["models"]]
 
 
 def _require_entry(registry: dict, plugin_id: str) -> dict:
@@ -1211,7 +1396,8 @@ def _build_servers(entry: dict, cancel=None, log: Optional[Callable] = None) -> 
         entry["servers"][_server_key(pid, server["id"])] = info
 
 
-def _server_values(entry: dict, server: dict, secrets: dict) -> tuple[dict, dict, dict, dict]:
+def _server_values(entry: dict, server: dict, secrets: dict, *, settings=None,
+                   runtime_overrides=None, secret_overrides=None) -> tuple[dict, dict, dict, dict]:
     """Split one server's env and headers into public and secret-bearing values.
 
     A secret goes where ``${KEY}`` references it; if no server references it, it is
@@ -1221,10 +1407,15 @@ def _server_values(entry: dict, server: dict, secrets: dict) -> tuple[dict, dict
     keys = {s["key"] for s in manifest["secrets"]}
     public_env, secret_env, public_headers, secret_headers = {}, {}, {}, {}
 
+    if settings is None:
+        settings = get_plugin_settings(entry["id"], manifest)
+    formatted = {k: str(v).lower() if isinstance(v, bool) else str(v) for k, v in settings.items()}
+
     def place(source: dict, public: dict, private: dict) -> None:
         for name, value in source.items():
             used = [k for k in keys if "${" + k + "}" in value]
             value = _placeholders(value, entry)
+            value = re.sub(r"\$\{setting:([A-Z][A-Z0-9_]*)\}", lambda m: formatted.get(m[1], ""), value)
             for key in used:
                 value = value.replace("${" + key + "}", secrets.get(key, ""))
             (private if used else public)[name] = value
@@ -1235,6 +1426,9 @@ def _server_values(entry: dict, server: dict, secrets: dict) -> tuple[dict, dict
                   for v in (*s["env"].values(), *s["headers"].values()) if "${" + k + "}" in v}
     if server["runner"] != "remote":
         public_env.update(entry.get("runtime_env") or {})
+        public_env.update(formatted)
+        public_env.update(runtime_overrides or {})
+        secret_env.update(secret_overrides or {})
         for key in keys - referenced:
             if secrets.get(key):
                 secret_env[key] = secrets[key]
@@ -1378,24 +1572,30 @@ def list_plugins(workspace: Optional[Path] = None) -> list[dict]:
     catalog = {e["id"]: e for e in load_catalog(ws)}
     for pid in dict.fromkeys([*catalog, *installed]):
         cat, entry = catalog.get(pid), installed.get(pid)
+        manifest = entry["manifest"] if entry else _fallback_manifest(cat, ws)
+        secrets = _load_secrets().get(pid) or {}
+        details = {
+            "settings": manifest.get("settings") or [], "setting_values": get_plugin_settings(pid, manifest),
+            "secrets_configured": sorted(s["key"] for s in manifest.get("secrets", []) if secrets.get(s["key"])),
+            "models_count": len(manifest.get("models") or []), "gpu_handoff": bool(manifest.get("gpu_handoff")),
+        }
         if not entry:
             out.append({
-                "id": pid, "name": cat.get("name") or pid, "version": cat.get("version") or "",
+                **details, "id": pid, "name": cat.get("name") or pid, "version": cat.get("version") or "",
                 "description": cat.get("description") or "", "author": cat.get("author") or "",
                 "license": cat.get("license") or "", "platforms": cat.get("platforms") or list(PLATFORMS),
                 "status": "Available", "mcp_status": "Unchecked", "installed": False, "enabled": False,
                 "curated": True, "source": {"type": "catalog", "repo": cat.get("repo", "")},
-                "agents": [], "skills": [], "stacks": [], "mcp": [], "secrets": [], "requires": [], "error": "",
+                "agents": [], "skills": [], "stacks": [], "mcp": [], "secrets": manifest.get("secrets", []), "requires": [], "error": "",
             })
             continue
-        item = _summary(entry["manifest"])
+        item = {**_summary(manifest), **details}
         error = str(entry.get("error") or "")
         if entry.get("enabled"):
             missing = [rel for rel in entry.get("files") or {} if not (ws / rel).is_file()]
             if missing:
                 error = f"Missing generated files: {', '.join(missing)} (run sync)."
         mcp_status = _aggregate_status(entry)
-        secrets = _load_secrets().get(pid) or {}
         absent = [s["key"] for s in item["secrets"] if s["required"] and not secrets.get(s["key"])]
         gone = [s["command"][0] for s in (entry.get("servers") or {}).values()
                 if s.get("command") and not Path(s["command"][0]).is_file()]
@@ -1769,7 +1969,8 @@ def allowed_mcp_actions_for_agent(agent_path: Path) -> set[str]:
     return set()
 
 
-def apply_runtime(config: dict, env: dict, workspace: Optional[Path] = None) -> dict:
+def apply_runtime(config: dict, env: dict, workspace: Optional[Path] = None, *,
+                  gpu_control=None, run_mode="local", models_dir=None) -> dict:
     """Overlay enabled plugins onto a launch config and child environment.
 
     Mutates ``config`` and ``env``. Secrets are never placed in either: merge the returned
@@ -1800,6 +2001,16 @@ def apply_runtime(config: dict, env: dict, workspace: Optional[Path] = None) -> 
     for entry in entries:
         pid, manifest = entry["id"], entry["manifest"]
         secrets = all_secrets.get(pid) or {}
+        settings = get_plugin_settings(pid, manifest)
+        runtime_overrides, secret_overrides = {}, {}
+        if manifest.get("models") or manifest.get("gpu_handoff"):
+            runtime_overrides["HARNESS_RUN_MODE"] = str(run_mode or "local")
+            if models_dir:
+                runtime_overrides["HARNESS_MODELS_DIR"] = str(models_dir)
+        if (manifest.get("gpu_handoff") and isinstance(gpu_control, dict)
+                and gpu_control.get("url") and gpu_control.get("token")):
+            runtime_overrides["HARNESS_GPU_CONTROL_URL"] = str(gpu_control["url"])
+            secret_overrides["HARNESS_GPU_CONTROL_TOKEN"] = str(gpu_control["token"])
         bin_dir = STORE_DIR / pid / ".runtime" / "bin"
         if bin_dir.is_dir():
             path_dirs.append(str(bin_dir))
@@ -1809,7 +2020,9 @@ def apply_runtime(config: dict, env: dict, workspace: Optional[Path] = None) -> 
             server = by_key.get(key)
             if not server:
                 continue
-            public_env, secret_env, headers, secret_headers = _server_values(entry, server, secrets)
+            public_env, secret_env, headers, secret_headers = _server_values(
+                entry, server, secrets, settings=settings, runtime_overrides=runtime_overrides,
+                secret_overrides=secret_overrides)
             if "url" in info:
                 definition = {"type": "remote", "url": info["url"]}
                 field, public, private = "headers", headers, secret_headers
@@ -1834,12 +2047,16 @@ def apply_runtime(config: dict, env: dict, workspace: Optional[Path] = None) -> 
                 grant(solo, "skill", _skill_slug(pid, skill["id"]))
         agents_by_id = {a["id"]: a for a in manifest["agents"]}
         for agent in manifest["agents"]:
-            if not agent.get("subagents"):
-                continue
             a_name = agent["name"] or _agent_slug(pid, agent["id"])
             if active(a_name) is None:
                 continue
-            for target in agent["subagents"]:
+            for target in agent.get("optional_subagents", []):
+                display = _agent_display_name(agents_dir / f"{target}.md")
+                if active(target) is not None or active(display) is not None:
+                    for resource in dict.fromkeys((target, display)):
+                        if AGENT_NAME_RE.fullmatch(resource) or SLUG_RE.fullmatch(resource):
+                            grant(agents[a_name], "subagent", resource)
+            for target in agent.get("subagents", []):
                 target_agent = agents_by_id.get(target)
                 if not target_agent:
                     continue
@@ -1864,7 +2081,7 @@ def apply_runtime(config: dict, env: dict, workspace: Optional[Path] = None) -> 
                 f"- Plugin agent `{name}` ({manifest['name']}): {agent['description']}{rt_note}"
             )
             if coordinators and name != config.get("default_agent"):
-                if agent["mode"] != "subagent" and not agent.get("subagents"):
+                if agent["mode"] != "subagent" and not agent.get("subagents") and not agent.get("optional_subagents"):
                     agents[name]["mode"] = "subagent"
                 for coordinator in coordinators:
                     for resource in dict.fromkeys((name, slug)):
@@ -1885,6 +2102,7 @@ def factory_reset_plugins(workspace: Optional[Path] = None) -> None:
             STORE_DIR.unlink()
         else:
             shutil.rmtree(STORE_DIR, ignore_errors=True)
-        for path in (REGISTRY_FILE, SECRETS_FILE):
+        for path in (REGISTRY_FILE, SECRETS_FILE, SETTINGS_FILE):
             path.unlink(missing_ok=True)
-    REGISTRY_FILE.with_suffix(REGISTRY_FILE.suffix + ".lock").unlink(missing_ok=True)
+    for path in (REGISTRY_FILE, SECRETS_FILE, SETTINGS_FILE):
+        path.with_suffix(path.suffix + ".lock").unlink(missing_ok=True)

@@ -18,6 +18,15 @@
       "repo": "auzzie98/harness-plugin-blender",
       "ref": "main",
       "local_fallback": "plugins/blender"
+    },
+    {
+      "id": "gen3d",
+      "name": "3D Model Generator",
+      "description": "Image-to-3D and Text-to-3D generation (local open-weights with GPU handoff or BYO cloud APIs), separate 3D model catalog, game-asset pipelines, and optional Blender cleanup.",
+      "platforms": ["linux", "windows", "darwin"],
+      "repo": "auzzie98/harness-plugin-gen3d",
+      "ref": "main",
+      "local_fallback": "plugins/gen3d"
     }
   ]
 }

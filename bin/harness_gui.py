@@ -2134,6 +2134,210 @@ class PluginSourceDialog(QDialog):
         super().reject()
 
 
+def _setting_option(option) -> tuple[str, str]:
+    if isinstance(option, dict):
+        value = str(option.get("value", option.get("id", "")))
+        return value, str(option.get("label") or value)
+    return str(option), str(option)
+
+
+def _setting_bool(value) -> bool:
+    if isinstance(value, str):
+        return value.strip().lower() in ("true", "1", "yes", "on")
+    return bool(value)
+
+
+def _plugin_secret_specs(plugin: dict) -> list[dict]:
+    try:
+        entry = hp.load_registry().get("plugins", {}).get(plugin["id"], {})
+        specs = entry.get("manifest", {}).get("secrets")
+    except Exception:
+        specs = None
+    return [s for s in specs or plugin.get("secrets") or [] if isinstance(s, dict) and s.get("key")]
+
+
+class PluginSettingsDialog(QDialog):
+    def __init__(self, parent: QWidget, plugin: dict) -> None:
+        super().__init__(parent)
+        self.pid = plugin["id"]
+        self.changed = False
+        self.setWindowTitle(f"Configure — {plugin.get('name') or self.pid}")
+        self.resize(580, 440)
+        self.specs = [s for s in plugin.get("settings") or [] if isinstance(s, dict) and s.get("key")]
+        self.widgets: dict = {}
+        self.initial: dict = {}
+        self.secret_rows: dict = {}
+        try:
+            values = hp.get_plugin_settings(self.pid)
+        except Exception:
+            values = plugin.get("setting_values") or {}
+
+        layout = QVBoxLayout(self)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        body = QWidget()
+        body_layout = QVBoxLayout(body)
+        if self.specs:
+            box = QGroupBox("Settings")
+            form = QFormLayout(box)
+            form.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
+            for spec in self.specs:
+                key = spec["key"]
+                label = str(spec.get("label") or key)
+                kind = spec.get("type")
+                if kind == "bool":
+                    widget = QCheckBox(label.replace("&", "&&"))
+                    widget.toggled.connect(self._update_warnings)
+                    form.addRow(widget)
+                else:
+                    if kind == "select":
+                        widget = QComboBox()
+                        widget.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+                        widget.setMinimumContentsLength(20)
+                        for option in spec.get("options") or []:
+                            value, text = _setting_option(option)
+                            widget.addItem(text, value)
+                    else:
+                        widget = QLineEdit()
+                    name = _plain_label()
+                    name.setWordWrap(False)
+                    name.setText(f"{label}:")
+                    form.addRow(name, widget)
+                if spec.get("description"):
+                    note = _plain_label("mutedSmall")
+                    note.setText(str(spec["description"]))
+                    form.addRow(note)
+                self.widgets[key] = widget
+            body_layout.addWidget(box)
+
+        secrets = _plugin_secret_specs(plugin)
+        if secrets:
+            configured = set(plugin.get("secrets_configured") or [])
+            box = QGroupBox("Secrets / API Keys")
+            form = QFormLayout(box)
+            form.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
+            for secret in secrets:
+                key = secret["key"]
+                edit = QLineEdit()
+                edit.setEchoMode(QLineEdit.Password)
+                edit.setPlaceholderText("Configured (leave blank to keep)" if key in configured
+                                        else str(secret.get("prompt") or key))
+                clear = QCheckBox("Clear")
+                clear.toggled.connect(edit.setDisabled)
+                row = QHBoxLayout()
+                row.addWidget(edit, 1)
+                row.addWidget(clear)
+                name = _plain_label()
+                name.setWordWrap(False)
+                name.setText(f"{key}:")
+                form.addRow(name, row)
+                self.secret_rows[key] = (edit, clear)
+            body_layout.addWidget(box)
+        body_layout.addStretch(1)
+        scroll.setWidget(body)
+        layout.addWidget(scroll, 1)
+
+        self.warning_label = _plain_label("bannerWarn")
+        layout.addWidget(self.warning_label)
+        buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
+        reset = buttons.addButton("Reset Defaults", QDialogButtonBox.ResetRole)
+        reset.setEnabled(bool(self.specs))
+        reset.clicked.connect(self._reset)
+        buttons.accepted.connect(self._save)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        self._load(values)
+
+    def _load(self, values: dict) -> None:
+        for spec in self.specs:
+            key = spec["key"]
+            widget = self.widgets[key]
+            value = values.get(key, spec.get("default"))
+            if isinstance(widget, QCheckBox):
+                widget.setChecked(_setting_bool(value))
+            elif isinstance(widget, QComboBox):
+                value = "" if value is None else str(value)
+                if widget.findData(value) < 0:
+                    widget.addItem(value or "(unset)", value)
+                widget.setCurrentIndex(widget.findData(value))
+            else:
+                widget.setText("" if value is None else str(value))
+        self.initial = self._values()
+        self._update_warnings()
+
+    def _values(self) -> dict:
+        values = {}
+        for key, widget in self.widgets.items():
+            if isinstance(widget, QCheckBox):
+                values[key] = widget.isChecked()
+            elif isinstance(widget, QComboBox):
+                values[key] = widget.currentData()
+            else:
+                values[key] = widget.text().strip()
+        return values
+
+    def _warnings(self, keys=None) -> list[str]:
+        found = []
+        for spec in self.specs:
+            widget = self.widgets.get(spec["key"])
+            if not isinstance(widget, QCheckBox) or (keys is not None and spec["key"] not in keys):
+                continue
+            text = spec.get("warning_on_true_local" if widget.isChecked() else "warning_on_false")
+            if text:
+                found.append(str(text))
+        return found
+
+    def _update_warnings(self) -> None:
+        if not hasattr(self, "warning_label"):
+            return
+        warnings = self._warnings()
+        self.warning_label.setText("\n\n".join(warnings))
+        self.warning_label.setVisible(bool(warnings))
+
+    def _confirm(self, title: str, text: str, icon) -> bool:
+        box = QMessageBox(icon, title, "", QMessageBox.Yes | QMessageBox.No, self)
+        box.setTextFormat(Qt.PlainText)
+        box.setText(text)
+        box.setDefaultButton(QMessageBox.No)
+        return box.exec() == QMessageBox.Yes
+
+    def _save(self) -> None:
+        values = self._values()
+        risky = self._warnings({k for k, v in values.items() if v != self.initial.get(k)})
+        if risky and not self._confirm("Confirm Settings", "\n\n".join(risky) + "\n\nSave anyway?",
+                                       QMessageBox.Warning):
+            return
+        updates = {}
+        for key, (edit, clear) in self.secret_rows.items():
+            if clear.isChecked():
+                updates[key] = ""
+            elif edit.text().strip():
+                updates[key] = edit.text().strip()
+        try:
+            if self.specs:
+                hp.set_plugin_settings(self.pid, values)
+                self.changed = True
+            if updates:
+                hp.set_plugin_secrets(self.pid, updates)
+                self.changed = True
+        except Exception as exc:
+            QMessageBox.warning(self, "Save Failed", str(exc) or type(exc).__name__)
+            return
+        self.accept()
+
+    def _reset(self) -> None:
+        if not self._confirm("Reset Defaults", "Reset this plugin's settings to their defaults?\n"
+                             "Saved secrets are not changed.", QMessageBox.Question):
+            return
+        try:
+            values = hp.reset_plugin_settings(self.pid)
+        except Exception as exc:
+            QMessageBox.warning(self, "Reset Failed", str(exc) or type(exc).__name__)
+            return
+        self.changed = True
+        self._load(values or {})
+
+
 class _ModelDownloadThread(QThread):
     progress = Signal(int, str)
     status = Signal(str)
@@ -2242,6 +2446,93 @@ def _plain_label(object_name: str = "") -> QLabel:
     if object_name:
         label.setObjectName(object_name)
     return label
+
+
+def _plugin_model_pools() -> list[dict]:
+    """Plugin model pools, or [] when the runtime helpers are unavailable."""
+    try:
+        pools = hp.get_plugin_model_pools(include_catalog_fallback=True)
+        return [p for p in pools if isinstance(p, dict) and p.get("pool")]
+    except Exception:
+        return []
+
+
+def _fill_pool_combo(combo: QComboBox, pools: list[dict], selected: str) -> None:
+    combo.blockSignals(True)
+    combo.clear()
+    combo.addItem("LLM Models (GGUF)", "llm")
+    for pool in pools:
+        label = pool.get("label") or pool["pool"]
+        combo.addItem(f"{label} ({pool.get('plugin_id', '')})", pool["pool"])
+    combo.setCurrentIndex(max(0, combo.findData(selected)))
+    combo.blockSignals(False)
+
+
+def _is_pool_model_installed(model: dict, models_dir: Path) -> bool:
+    try:
+        return bool(hs.is_plugin_model_installed(model, models_dir))
+    except Exception:
+        return False
+
+
+def _pool_model_dir(model: dict, models_dir: Path) -> Optional[Path]:
+    try:
+        return hs.plugin_model_dir(model, models_dir)
+    except Exception:
+        return None
+
+
+def _pool_size_text(model: dict) -> str:
+    try:
+        size = float(model.get("size_gib") or 0)
+    except (TypeError, ValueError):
+        size = 0
+    return f"{size:.2f} GiB" if size > 0 else "unknown"
+
+
+def _pool_vram_text(model: dict) -> str:
+    if model.get("vram_hint"):
+        return str(model["vram_hint"])
+    return f"{model['min_vram_gib']} GiB+" if model.get("min_vram_gib") else "unknown"
+
+
+class _PluginModelInspectThread(QThread):
+    ready = Signal(dict)
+    failed = Signal(str)
+
+    def __init__(self, model: dict, token: str = "") -> None:
+        super().__init__()
+        self.model = dict(model)
+        self.token = token
+
+    def run(self) -> None:
+        try:
+            self.ready.emit(hs.inspect_hf_plugin_model(self.model, self.token))
+        except Exception as exc:
+            self.failed.emit(str(exc) or type(exc).__name__)
+
+
+class _PluginModelDownloadThread(_ModelDownloadThread):
+    """Same progress, status and cancel handling as LLM downloads."""
+
+    def run(self) -> None:
+        try:
+            ok = hs.download_plugin_model(
+                self.model,
+                self.models_dir,
+                confirmed=True,
+                progress_cb=self._on_progress,
+                cancel_event=self._cancel,
+                status_cb=self._on_status,
+            )
+        except Exception as exc:
+            ok, self._last_message = False, str(exc) or type(exc).__name__
+        if ok:
+            self.finished_result.emit(True, "Download complete.")
+        elif self._cancel.is_set():
+            self.finished_result.emit(False, "Download cancelled.")
+        else:
+            self.finished_result.emit(False, self._last_message or "Download failed.")
 
 
 class _ModelDialog(QDialog):
@@ -2451,9 +2742,10 @@ class _ModelDialog(QDialog):
 
 
 class ModelCatalogDialog(_ModelDialog):
-    def __init__(self, parent: QWidget, initial_model_id: str = "") -> None:
+    def __init__(self, parent: QWidget, initial_model_id: str = "", initial_pool: str = "llm") -> None:
         super().__init__(parent)
         self._initial_model_id = initial_model_id
+        self._pools = _plugin_model_pools()
         self.setWindowTitle("Browse & Download Models")
         self.setMinimumSize(860, 560)
         self._models: list[dict] = []
@@ -2484,13 +2776,18 @@ class ModelCatalogDialog(_ModelDialog):
             )
             layout.addWidget(note)
 
+        pool_row = QHBoxLayout()
+        pool_label = QLabel("Model Pool:")
+        pool_label.setObjectName("strongLabel")
+        self.pool_combo = QComboBox()
+        _fill_pool_combo(self.pool_combo, self._pools, initial_pool)
+        pool_row.addWidget(pool_label)
+        pool_row.addWidget(self.pool_combo, 1)
+        layout.addLayout(pool_row)
+
         filters = QHBoxLayout()
         self.tier_filter = QComboBox()
-        for label, key in (("All Tiers", ""), ("Starter Picks", "starter"),
-                           ("Installed Only", "installed"), ("Custom Models", "custom")):
-            self.tier_filter.addItem(label, key)
-        for key, label in hs.TIER_LABELS.items():
-            self.tier_filter.addItem(label, key)
+        self.tier_filter.setSizeAdjustPolicy(QComboBox.AdjustToContents)
         self.search = QLineEdit()
         self.search.setPlaceholderText("Search ID, label, role, or Hugging Face repo/file...")
         filters.addWidget(self.tier_filter)
@@ -2498,7 +2795,6 @@ class ModelCatalogDialog(_ModelDialog):
         layout.addLayout(filters)
 
         self.table = QTableWidget(0, 6)
-        self.table.setHorizontalHeaderLabels(["Model", "Tier", "Size", "Fit", "Tools", "Status"])
         self.table.setEditTriggers(QTableWidget.NoEditTriggers)
         self.table.setSelectionBehavior(QTableWidget.SelectRows)
         self.table.setSelectionMode(QTableWidget.SingleSelection)
@@ -2531,6 +2827,8 @@ class ModelCatalogDialog(_ModelDialog):
         for btn in self.findChildren(QPushButton):
             btn.setAutoDefault(False)
 
+        self._configure_pool_view()
+        self.pool_combo.currentIndexChanged.connect(self._on_pool_changed)
         self.tier_filter.currentIndexChanged.connect(self._apply_filter)
         self.search.textChanged.connect(self._apply_filter)
         self.table.itemSelectionChanged.connect(self._show_selected)
@@ -2547,7 +2845,66 @@ class ModelCatalogDialog(_ModelDialog):
         rows = self.table.selectionModel().selectedRows()
         return self._models[rows[0].row()] if rows else None
 
+    def _pool(self) -> str:
+        return self.pool_combo.currentData() or "llm"
+
+    def _configure_pool_view(self) -> None:
+        """Filter items and column headers for the selected pool."""
+        self.tier_filter.blockSignals(True)
+        self.tier_filter.clear()
+        if self._pool() == "llm":
+            items = [("All Tiers", ""), ("Starter Picks", "starter"), ("Installed Only", "installed"),
+                     ("Custom Models", "custom")]
+            items += [(label, key) for key, label in hs.TIER_LABELS.items()]
+            headers = ["Model", "Tier", "Size", "Fit", "Tools", "Status"]
+        else:
+            items = [("All", ""), ("Image-to-3D", "image-to-3d"), ("Text-to-3D", "text-to-3d"),
+                     ("Starter Picks", "starter"), ("Installed Only", "installed")]
+            headers = ["Model", "Task", "Size", "VRAM", "License", "Status"]
+        for label, key in items:
+            self.tier_filter.addItem(label, key)
+        self.tier_filter.blockSignals(False)
+        self.table.setHorizontalHeaderLabels(headers)
+
+    def _on_pool_changed(self) -> None:
+        self.table.blockSignals(True)
+        self.table.clearSelection()
+        self.table.setRowCount(0)
+        self.table.blockSignals(False)
+        self._models, self._installed = [], []
+        self.status_label.setText("")
+        self.progress_bar.setValue(0)
+        self._configure_pool_view()
+        self._refresh()
+
+    def _refresh_plugin_pool(self) -> None:
+        current = self._selected()
+        self._pools = _plugin_model_pools()
+        pool = next((p for p in self._pools if p["pool"] == self._pool()), {})
+        inherited = {k: pool[k] for k in ("plugin_id", "plugin_installed", "plugin_enabled") if k in pool}
+        self._models = [{**inherited, "pool": self._pool(), "pool_label": pool.get("label", ""), **m}
+                        for m in pool.get("models") or []]
+        self._installed = [_is_pool_model_installed(m, self.models_dir) for m in self._models]
+        self.table.blockSignals(True)
+        self.table.clearSelection()
+        self.table.setRowCount(len(self._models))
+        for row, (m, installed) in enumerate(zip(self._models, self._installed)):
+            state = "Installed" if installed else "Available"
+            if m.get("gated"):
+                state += " (Gated)"
+            values = (m.get("label") or m.get("id"), m.get("task"), _pool_size_text(m),
+                      _pool_vram_text(m), m.get("license") or "unknown", state)
+            for col, value in enumerate(values):
+                self.table.setItem(row, col, QTableWidgetItem(str(value or "")))
+            if current and m.get("id") == current.get("id"):
+                self.table.selectRow(row)
+        self.table.blockSignals(False)
+        self._apply_filter()
+
     def _refresh(self) -> None:
+        if self._pool() != "llm":
+            self._refresh_plugin_pool()
+            return
         current = self._selected()
         self._models = list(hs.LOCAL_MODELS)
         self._installed = [hs.is_model_installed(m, self.models_dir) for m in self._models]
@@ -2582,6 +2939,8 @@ class ModelCatalogDialog(_ModelDialog):
         for row, (m, installed) in enumerate(zip(self._models, self._installed)):
             if key == "starter":
                 show = bool(m.get("starter"))
+            elif key in ("image-to-3d", "text-to-3d"):
+                show = m.get("task") == key
             elif key == "installed":
                 show = installed
             elif key == "custom":
@@ -2604,6 +2963,19 @@ class ModelCatalogDialog(_ModelDialog):
         m = self._selected()
         if m is None:
             self.detail.setText("No model selected.")
+        elif self._pool() != "llm":
+            files = m.get("hf_files") or []
+            lines = [
+                f"ID: {m.get('id', '')}", f"Label: {m.get('label', '')}",
+                f"Pool: {m.get('pool_label') or m.get('pool', '')}", f"Task: {m.get('task', '')}",
+                f"HF Repo: {m.get('hf_repo') or 'No Hugging Face source'}",
+                f"Files: {len(files) if files else 'all repository files'}",
+                f"VRAM: {_pool_vram_text(m)}", f"License: {m.get('license') or 'unknown'}",
+                f"Target: {_pool_model_dir(m, self.models_dir) or 'unsafe or unavailable path'}",
+            ]
+            if m.get("gated"):
+                lines.append("Requires Hugging Face license acceptance and HF_TOKEN.")
+            self.detail.setText("\n".join(lines))
         else:
             source = f"{m['hf_repo']} / {m.get('hf_file', '')}" if m.get("hf_repo") else "No Hugging Face source"
             result = _fit_result(m, self.profile, self.compute)
@@ -2622,18 +2994,22 @@ class ModelCatalogDialog(_ModelDialog):
         m = self._selected()
         idle = not self._busy()
         installed = m is not None and self._installed[self.table.selectionModel().selectedRows()[0].row()]
-        custom = bool(m and m.get("custom"))
+        llm = self._pool() == "llm"
+        custom = llm and bool(m and m.get("custom"))
         self.btn_download.setEnabled(idle and m is not None)
-        self.btn_default.setEnabled(idle and installed)
+        self.btn_default.setEnabled(idle and installed and (llm or bool(m.get("plugin_installed"))))
         self.btn_delete.setVisible(custom)
         self.btn_delete.setEnabled(idle and custom)
         self.btn_cancel.setEnabled(self._dl_thread is not None)
-        for widget in (self.table, self.search, self.tier_filter):
+        for widget in (self.table, self.search, self.tier_filter, self.pool_combo):
             widget.setEnabled(idle)
 
     def _download_selected(self) -> None:
         m = self._selected()
         if m is None:
+            return
+        if self._pool() != "llm":
+            self._download_plugin_selected(dict(m))
             return
         if hs.is_model_installed(m, self.models_dir):
             QMessageBox.information(self, "Already Installed", f"{m['label']} is already installed.")
@@ -2649,8 +3025,101 @@ class ModelCatalogDialog(_ModelDialog):
 
         self._inspect("model", model["hf_repo"], model["hf_file"], model.get("hf_revision") or "main", confirm, model)
 
+    def _download_plugin_selected(self, model: dict) -> None:
+        if self._busy():
+            return
+        if _is_pool_model_installed(model, self.models_dir):
+            QMessageBox.information(self, "Already Installed", f"{model.get('label')} is already installed.")
+            return
+        if not model.get("hf_repo") or not all(
+                hasattr(hs, name) for name in ("inspect_hf_plugin_model", "download_plugin_model")):
+            QMessageBox.warning(self, "Not Downloadable", f"{model.get('label')} cannot be downloaded from here.")
+            return
+        thread = _PluginModelInspectThread(model)
+        thread.ready.connect(self._plugin_inspected)
+        thread.failed.connect(self._inspect_failed)
+        self._inspect_thread = thread
+        self._dl_model = model
+        self.status_label.setText(f"Contacting Hugging Face about {model['hf_repo']}...")
+        self.progress_bar.setRange(0, 0)
+        self._sync_controls()
+        _start_thread(thread)
+
+    def _plugin_inspected(self, info: dict) -> None:
+        model = dict(self._dl_model)
+        if self._inspect_done() and self._confirm_plugin_download(model, info):
+            self._start_plugin_download(model)
+
+    def _confirm_plugin_download(self, model: dict, info: dict) -> bool:
+        target = _pool_model_dir(model, self.models_dir)
+        if target is None:
+            QMessageBox.warning(self, "Unsafe Path", "The target is not a safe path inside the models directory.")
+            return False
+        files = info.get("files") or []
+        count = files if isinstance(files, int) else len(files)
+        size = info.get("size_bytes") or 0
+        gated = bool(info.get("gated") or model.get("gated"))
+        verified = bool(info.get("all_verified"))
+        lines = [
+            f"Repository: {info.get('repo') or model.get('hf_repo')}",
+            f"Revision: {info.get('revision') or model.get('hf_revision') or 'main'}",
+            f"Files: {count}",
+            f"Total size: {size / 1024**3:.2f} GiB" if size else "Total size: unknown",
+            f"License: {model.get('license') or 'unknown'}",
+            f"Gated: {'yes' if gated else 'no'}",
+            f"Target: {target}",
+        ]
+        if gated:
+            lines.append("\nRequires Hugging Face license acceptance and HF_TOKEN.")
+        if not verified:
+            lines.append("\nWARNING: Not every file has a published or pinned SHA256.")
+        box = QMessageBox(self)
+        box.setWindowTitle("Confirm Download")
+        box.setIcon(QMessageBox.Question if verified else QMessageBox.Warning)
+        box.setTextFormat(Qt.PlainText)
+        box.setText("\n".join(lines))
+        box.setStandardButtons(QMessageBox.Yes | QMessageBox.No)
+        box.setDefaultButton(QMessageBox.No)
+        return box.exec() == QMessageBox.Yes
+
+    def _start_plugin_download(self, model: dict) -> None:
+        thread = _PluginModelDownloadThread(model, self.models_dir)
+        thread.progress.connect(self._download_progress)
+        thread.status.connect(self.status_label.setText)
+        thread.finished_result.connect(self._download_finished)
+        self._dl_thread = thread
+        self._dl_model = dict(model)
+        self.progress_bar.setValue(0)
+        self.status_label.setText("Starting download...")
+        self._sync_controls()
+        _start_thread(thread)
+
+    def _set_plugin_default(self, model: dict) -> None:
+        pid = model.get("plugin_id")
+        try:
+            plugin = next((p for p in hp.list_plugins() if p["id"] == pid), {})
+            keys = [
+                spec["key"] for spec in plugin.get("settings") or []
+                if str(spec.get("key", "")).endswith("DEFAULT_MODEL")
+                and model["id"] in [_setting_option(o)[0] for o in spec.get("options") or []]
+            ]
+            if not keys:
+                self.status_label.setText(f"Plugin '{pid}' has no default-model setting that accepts {model['id']}.")
+                return
+            key = "GEN3D_DEFAULT_MODEL" if "GEN3D_DEFAULT_MODEL" in keys else keys[0]
+            hp.set_plugin_settings(pid, {key: model["id"]})
+        except Exception as exc:
+            QMessageBox.warning(self, "Save Failed", str(exc) or type(exc).__name__)
+            return
+        self.changed = True
+        self.status_label.setText(f"{key} for plugin '{pid}' set to {model['id']}.")
+
     def _download_succeeded(self, model: dict) -> None:
         self._refresh()
+        if self._pool() != "llm":
+            self.status_label.setText(f"{model.get('label')} is ready.")
+            QMessageBox.information(self, "Download Complete", f"{model.get('label')} is ready.")
+            return
         if QMessageBox.question(
             self, "Download Complete", f"{model['label']} is ready. Set it as the default Local Model?"
         ) == QMessageBox.Yes:
@@ -2663,12 +3132,16 @@ class ModelCatalogDialog(_ModelDialog):
 
     def _default_selected(self) -> None:
         m = self._selected()
-        if m is not None:
+        if m is None:
+            return
+        if self._pool() == "llm":
             self._set_default(m)
+        else:
+            self._set_plugin_default(m)
 
     def _delete_selected(self) -> None:
         m = self._selected()
-        if m is None or not m.get("custom"):
+        if self._pool() != "llm" or m is None or not m.get("custom"):
             return
         if QMessageBox.question(
             self,
@@ -5072,6 +5545,20 @@ class HarnessMainWindow(QMainWindow):
         self.hw_label.setStyleSheet("font-family: monospace;")
         layout.addWidget(self.hw_label)
 
+        pool_row = QHBoxLayout()
+        pool_row.addWidget(QLabel("Model Pool:"))
+        self._model_pools: list[dict] = []
+        self.models_pool_combo = QComboBox()
+        self.models_pool_combo.setSizeAdjustPolicy(QComboBox.AdjustToContents)
+        self.models_pool_combo.addItem("LLM Models (GGUF)", "llm")
+        self.models_pool_combo.currentIndexChanged.connect(self._populate_models_table)
+        pool_row.addWidget(self.models_pool_combo)
+        pool_row.addStretch(1)
+        layout.addLayout(pool_row)
+        self.models_pool_notice = _plain_label("bannerWarn")
+        self.models_pool_notice.hide()
+        layout.addWidget(self.models_pool_notice)
+
         self.models_stack = QStackedWidget()
         self.models_empty_panel = self._build_models_empty_panel()
         self.models_table = QTableWidget(0, 5)
@@ -5083,6 +5570,10 @@ class HarnessMainWindow(QMainWindow):
         self.models_table.horizontalHeader().setSectionResizeMode(4, QHeaderView.Stretch)
         self.models_stack.addWidget(self.models_empty_panel)
         self.models_stack.addWidget(self.models_table)
+        self.models_pool_empty = _plain_label("muted")
+        self.models_pool_empty.setAlignment(Qt.AlignCenter)
+        self.models_pool_empty.setText("No models from this pool are installed. Use Browse / Download Models.")
+        self.models_stack.addWidget(self.models_pool_empty)
         layout.addWidget(self.models_stack, 3)
 
         btn_row = QHBoxLayout()
@@ -5092,8 +5583,10 @@ class HarnessMainWindow(QMainWindow):
         btn_bench = QPushButton("Run Hardware Bench")
         btn_bench.clicked.connect(lambda: self._run_cli_console(["bench"]))
         btn_catalog = QPushButton("Browse / Download Models")
-        btn_catalog.clicked.connect(lambda: self._open_model_catalog())
+        btn_catalog.clicked.connect(
+            lambda: self._open_model_catalog(initial_pool=self._current_model_pool()))
         btn_custom = QPushButton("Download Custom Model")
+        self.btn_custom_model = btn_custom
         btn_custom.clicked.connect(lambda: self._open_model_dialog(CustomModelDialog))
         btn_clear = QPushButton("Clear Output")
         btn_clear.clicked.connect(lambda: self.console.clear())
@@ -5117,11 +5610,47 @@ class HarnessMainWindow(QMainWindow):
         layout.addWidget(self.console, 2)
         return root
 
-    def _open_model_catalog(self, initial_model_id: str = "") -> None:
-        dlg = ModelCatalogDialog(self, initial_model_id=initial_model_id)
+    def _current_model_pool(self) -> str:
+        return self.models_pool_combo.currentData() or "llm"
+
+    def _refresh_models_pool_combo(self) -> None:
+        self._model_pools = _plugin_model_pools()
+        _fill_pool_combo(self.models_pool_combo, self._model_pools, self._current_model_pool())
+        self._populate_models_table()
+
+    def _populate_models_table(self) -> None:
+        key = self._current_model_pool()
+        models_dir = hc.get_models_dir(getattr(self, "cfg", None) or hc.load_env_vars())
+        pool = next((p for p in self._model_pools if p["pool"] == key), None)
+        if key == "llm" or pool is None:
+            headers = ["Model ID", "Label", "Tier", "Size", "Role"]
+            rows = [(m["id"], m["label"], m.get("tier", ""), f"{m['size_gib']:.2f} GiB", m.get("role", ""))
+                    for m in getattr(self, "_installed_local_models", [])]
+        else:
+            headers = ["Model ID", "Label", "Task", "Size", "VRAM / Role"]
+            rows = [(m.get("id"), m.get("label"), m.get("task"), _pool_size_text(m),
+                     " · ".join(str(v) for v in (_pool_vram_text(m), m.get("role")) if v))
+                    for m in pool.get("models") or [] if _is_pool_model_installed(m, models_dir)]
+        self.btn_custom_model.setEnabled(pool is None)
+        notice = pool is not None and not pool.get("plugin_enabled")
+        if notice:
+            name = pool.get("plugin_name") or pool.get("plugin_id")
+            self.models_pool_notice.setText(
+                f"Enable the '{name}' plugin in Settings → Plugins to use these models in sessions.")
+        self.models_pool_notice.setVisible(notice)
+        self.models_table.setHorizontalHeaderLabels(headers)
+        self.models_table.setRowCount(len(rows))
+        for row, values in enumerate(rows):
+            for col, value in enumerate(values):
+                self.models_table.setItem(row, col, QTableWidgetItem(str(value or "")))
+        self.models_stack.setCurrentIndex(1 if rows else 0 if pool is None else 2)
+
+    def _open_model_catalog(self, initial_model_id: str = "", initial_pool: str = "llm") -> None:
+        dlg = ModelCatalogDialog(self, initial_model_id=initial_model_id, initial_pool=initial_pool)
         dlg.exec()
         if dlg.changed:
             self.reload_all()
+            self._refresh_plugins()
         dlg.deleteLater()
 
     def _open_model_dialog(self, dialog_class: type[_ModelDialog]) -> None:
@@ -7139,7 +7668,7 @@ class HarnessMainWindow(QMainWindow):
         for op, label, row, col in (
             ("install", "Install", 0, 0), ("toggle", "Enable", 0, 0),
             ("update", "Update", 0, 1), ("doctor", "Check MCP", 1, 0),
-            ("uninstall", "Uninstall", 1, 1),
+            ("uninstall", "Uninstall", 1, 1), ("configure", "Configure…", 2, 0),
         ):
             button = QPushButton(label)
             if op in ("install", "uninstall"):
@@ -7228,6 +7757,8 @@ class HarnessMainWindow(QMainWindow):
         for op, button in self.plugin_actions.items():
             button.setVisible(bool(plugin) and plugin["installed"] == (op != "install"))
             button.setEnabled(self._plugin_thread is None)
+        if plugin and not (plugin.get("settings") or plugin.get("secrets")):
+            self.plugin_actions["configure"].hide()
         if not plugin:
             self.plugin_name.setText("No plugins to display")
             self.plugin_details.clear()
@@ -7261,6 +7792,15 @@ class HarnessMainWindow(QMainWindow):
         pid = plugin["id"]
         if op in ("install", "update", "doctor"):
             self._start_plugin_operation(op, pid)
+            return
+        if op == "configure":
+            dialog = PluginSettingsDialog(self, plugin)
+            dialog.exec()
+            changed = dialog.changed
+            dialog.deleteLater()
+            if changed:
+                self.plugin_log.appendPlainText(f"Configuration updated: {pid}")
+                self._on_plugins_changed()
             return
         if op == "toggle":
             op = "disable" if plugin["enabled"] else "enable"
@@ -7339,6 +7879,7 @@ class HarnessMainWindow(QMainWindow):
         if index >= 0:
             self.cs_add_combo.setCurrentIndex(index)
         self._refresh_plugins()
+        self._refresh_models_pool_combo()
 
     def _build_general_settings_subtab(self) -> QWidget:
         content = QWidget()
@@ -8249,14 +8790,7 @@ class HarnessMainWindow(QMainWindow):
             combo.setCurrentIndex(idx if idx >= 0 else 0)
             combo.blockSignals(False)
 
-        self.models_table.setRowCount(len(installed))
-        for row, m in enumerate(installed):
-            self.models_table.setItem(row, 0, QTableWidgetItem(m["id"]))
-            self.models_table.setItem(row, 1, QTableWidgetItem(m["label"]))
-            self.models_table.setItem(row, 2, QTableWidgetItem(m.get("tier", "")))
-            self.models_table.setItem(row, 3, QTableWidgetItem(f"{m['size_gib']:.2f} GiB"))
-            self.models_table.setItem(row, 4, QTableWidgetItem(m.get("role", "")))
-        self.models_stack.setCurrentIndex(1 if installed else 0)
+        self._refresh_models_pool_combo()
 
         # Hardware
         hw_prof = hw.load_hardware_profile()

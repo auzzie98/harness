@@ -1,0 +1,541 @@
+"""Unit and integration tests for the gen3d plugin, separate model pools, and GPU handoff."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import urllib.error
+import urllib.request
+from pathlib import Path
+from unittest import mock
+
+HARNESS_ROOT = Path(__file__).resolve().parent.parent
+BIN_DIR = HARNESS_ROOT / "bin"
+if str(BIN_DIR) not in sys.path:
+    sys.path.insert(0, str(BIN_DIR))
+
+import harness_cli as hc  # noqa: E402
+import harness_plugins as hp  # noqa: E402
+import harness_setup as hs  # noqa: E402
+
+
+GEN3D_DIR = HARNESS_ROOT / "plugins" / "gen3d"
+GEN3D_MANIFEST = GEN3D_DIR / "harness-plugin.json"
+GEN3D_MCP = GEN3D_DIR / "mcp" / "server.mjs"
+
+
+class TestGen3dManifestAndCatalog(unittest.TestCase):
+    def test_gen3d_manifest_validates_and_declares_expected_surface(self) -> None:
+        raw = json.loads(GEN3D_MANIFEST.read_text(encoding="utf-8"))
+        manifest = hp.validate_manifest(raw)
+        self.assertEqual(manifest["id"], "gen3d")
+        self.assertTrue(manifest["gpu_handoff"])
+        self.assertEqual(len(manifest["secrets"]), 5)
+        self.assertTrue(all(not s["required"] for s in manifest["secrets"]))
+        self.assertEqual(len(manifest["models"]), 8)
+        self.assertTrue(all(m["pool"] == "3d-gen" for m in manifest["models"]))
+        self.assertEqual(
+            manifest["mcp"][0]["tools"],
+            [
+                "get_3d_capabilities",
+                "list_3d_models",
+                "start_image_to_3d",
+                "start_text_to_3d",
+                "get_job_status",
+                "cancel_job",
+                "postprocess_game_asset",
+                "open_blender_live_view",
+                "open_in_blender",
+            ],
+        )
+        setting_by_key = {s["key"]: s for s in manifest["settings"]}
+        self.assertIs(setting_by_key["GEN3D_GPU_HANDOFF"]["default"], True)
+        self.assertTrue(setting_by_key["GEN3D_GPU_HANDOFF"]["warning_on_false"])
+        self.assertIs(setting_by_key["GEN3D_BLENDER_LIVE_VIEW"]["default"], False)
+        self.assertTrue(setting_by_key["GEN3D_BLENDER_LIVE_VIEW"]["warning_on_true_local"])
+        self.assertIs(setting_by_key["GEN3D_OPEN_ON_COMPLETE"]["default"], True)
+
+        agent_by_id = {a["id"]: a for a in manifest["agents"]}
+        self.assertEqual(set(agent_by_id), {"lead", "gamedev", "generator", "finisher", "prompter"})
+        self.assertEqual(
+            agent_by_id["lead"]["optional_subagents"],
+            ["plg-godot4-dev", "plg-blender-artist", "plg-blender-lookdev"],
+        )
+        self.assertEqual({s["id"] for s in manifest["stacks"]}, {"gen3d", "gen3d-game-team"})
+
+    def test_sibling_manifests_remain_compatible(self) -> None:
+        for name in ("blender", "godot4"):
+            raw = json.loads((HARNESS_ROOT / "plugins" / name / "harness-plugin.json").read_text(encoding="utf-8"))
+            manifest = hp.validate_manifest(raw)
+            self.assertFalse(manifest["gpu_handoff"])
+            self.assertEqual(manifest["models"], [])
+            self.assertEqual(manifest["settings"], [])
+
+    def test_separate_model_pool_does_not_pollute_llm_models(self) -> None:
+        self.assertEqual(len(hs.BUILTIN_LOCAL_MODELS), 53)
+        llm_ids = {m["id"] for m in hs.LOCAL_MODELS}
+        plugin_models = hp.get_plugin_models("3d-gen", HARNESS_ROOT, include_catalog_fallback=True)
+        self.assertEqual(len(plugin_models), 8)
+        self.assertFalse(llm_ids & {m["id"] for m in plugin_models})
+        pools = hp.get_plugin_model_pools(HARNESS_ROOT, include_catalog_fallback=True)
+        gen3d_pool = next((p for p in pools if p["pool"] == "3d-gen"), None)
+        self.assertIsNotNone(gen3d_pool)
+        self.assertEqual(gen3d_pool["plugin_id"], "gen3d")
+        self.assertEqual(len(gen3d_pool["models"]), 8)
+
+    def test_plugin_model_dir_and_non_gguf_install_detection(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            models_dir = Path(tmp) / "models"
+            model = {
+                "id": "triposr",
+                "pool": "3d-gen",
+                "hf_files": ["model.ckpt", "config.yaml"],
+            }
+            target = hs.plugin_model_dir(model, models_dir)
+            self.assertEqual(target, models_dir.resolve() / "plugins" / "3d-gen" / "triposr")
+            self.assertFalse(hs.is_plugin_model_installed(model, models_dir))
+
+            # Reject path traversal and bad IDs
+            self.assertIsNone(hs.plugin_model_dir({"id": "../escape", "pool": "3d-gen"}, models_dir))
+            self.assertIsNone(hs.plugin_model_dir({"id": "triposr", "pool": "bad/pool"}, models_dir))
+            self.assertEqual(
+                hs.plugin_model_file_paths(
+                    {"id": "triposr", "pool": "3d-gen", "hf_files": ["../evil.bin"]}, models_dir
+                ),
+                [],
+            )
+
+            # Populate valid non-GGUF files (no GGUF magic required)
+            target.mkdir(parents=True)
+            ckpt = target / "model.ckpt"
+            cfg = target / "config.yaml"
+            ckpt.write_bytes(b"safetensors-or-torch-bytes")
+            cfg.write_text("model: triposr\n", encoding="utf-8")
+            self.assertTrue(hs.is_plugin_model_installed(model, models_dir))
+
+            # Write .verified.json manifest with SHA-256 and confirm mismatch fails detection
+            ckpt_sha = hashlib.sha256(ckpt.read_bytes()).hexdigest()
+            manifest_file = target / ".verified.json"
+            manifest_file.write_text(
+                json.dumps(
+                    {
+                        "files": [
+                            {"filename": "model.ckpt", "size_bytes": ckpt.stat().st_size, "sha256": ckpt_sha},
+                            {"filename": "config.yaml", "size_bytes": cfg.stat().st_size, "sha256": ""},
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            self.assertTrue(hs.is_plugin_model_installed(model, models_dir))
+            ckpt.write_bytes(b"tampered-bytes-diff-length!")
+            self.assertFalse(hs.is_plugin_model_installed(model, models_dir))
+
+
+class TestPluginSettingsSecretsAndLifecycle(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.ws = self.root / "ws"
+        (self.ws / ".opencode" / "agents").mkdir(parents=True)
+        (self.ws / ".opencode" / "skills").mkdir(parents=True)
+        self.cfg = self.root / "config"
+        self.cfg.mkdir()
+        self._patches = [
+            mock.patch.object(hp, "CONFIG_HOME", self.cfg),
+            mock.patch.object(hp, "REGISTRY_FILE", self.cfg / "harness-plugins.json"),
+            mock.patch.object(hp, "STORE_DIR", self.cfg / "harness-plugins"),
+            mock.patch.object(hp, "SECRETS_FILE", self.cfg / "harness-plugin-secrets.json"),
+            mock.patch.object(hp, "SETTINGS_FILE", self.cfg / "harness-plugin-settings.json"),
+            mock.patch.object(hp, "BACKUP_DIR", self.cfg / "harness-plugin-backups"),
+            mock.patch.object(hp, "WORKSPACE", self.ws),
+            mock.patch.object(hp, "CATALOG_FILE", HARNESS_ROOT / "assets" / "plugin-catalog.json"),
+        ]
+        for p in self._patches:
+            p.start()
+
+    def tearDown(self) -> None:
+        for p in reversed(self._patches):
+            p.stop()
+        self._tmp.cleanup()
+
+    def test_settings_secrets_and_env_injection(self) -> None:
+        manifest = hp.validate_manifest(json.loads(GEN3D_MANIFEST.read_text(encoding="utf-8")))
+        defaults = hp.get_plugin_settings("gen3d", manifest)
+        self.assertIs(defaults["GEN3D_GPU_HANDOFF"], True)
+        self.assertIs(defaults["GEN3D_BLENDER_LIVE_VIEW"], False)
+        self.assertIs(defaults["GEN3D_OPEN_ON_COMPLETE"], True)
+
+        # Install gen3d from local dir into temp workspace
+        entry = hp.install(str(GEN3D_DIR), self.ws, local=True)
+        self.assertEqual(entry["id"], "gen3d")
+        self.assertTrue(entry["enabled"])
+
+        # Settings validation and persistence
+        with self.assertRaises(hp.PluginError):
+            hp.set_plugin_settings("gen3d", {"GEN3D_GPU_HANDOFF": "not-a-bool"})
+        with self.assertRaises(hp.PluginError):
+            hp.set_plugin_settings("gen3d", {"GEN3D_BACKEND": "bogus"})
+        updated = hp.set_plugin_settings("gen3d", {"GEN3D_GPU_HANDOFF": False, "GEN3D_BLENDER_LIVE_VIEW": True})
+        self.assertIs(updated["GEN3D_GPU_HANDOFF"], False)
+        self.assertIs(updated["GEN3D_BLENDER_LIVE_VIEW"], True)
+
+        # Secrets storage (never returned in list_plugins values)
+        with self.assertRaises(hp.PluginError):
+            hp.set_plugin_secrets("gen3d", {"UNDECLARED_KEY": "nope"})
+        hp.set_plugin_secrets("gen3d", {"TRIPO_API_KEY": "sk-secret-123"})
+        listed = next(p for p in hp.list_plugins(self.ws) if p["id"] == "gen3d")
+        self.assertEqual(listed["secrets_configured"], ["TRIPO_API_KEY"])
+        self.assertNotIn("sk-secret-123", json.dumps(listed))
+        hp.set_plugin_secrets("gen3d", {"TRIPO_API_KEY": ""})
+        listed2 = next(p for p in hp.list_plugins(self.ws) if p["id"] == "gen3d")
+        self.assertEqual(listed2["secrets_configured"], [])
+
+        # _server_values formats bools as lowercase strings
+        reg_entry = hp.load_registry()["plugins"]["gen3d"]
+        pub_env, sec_env, _, _ = hp._server_values(
+            reg_entry, manifest["mcp"][0], {"TRIPO_API_KEY": "sk-test"}, settings=updated
+        )
+        self.assertEqual(pub_env["GEN3D_GPU_HANDOFF"], "false")
+        self.assertEqual(pub_env["GEN3D_BLENDER_LIVE_VIEW"], "true")
+        self.assertEqual(sec_env["TRIPO_API_KEY"], "sk-test")
+
+        # Reset defaults
+        reset = hp.reset_plugin_settings("gen3d")
+        self.assertIs(reset["GEN3D_GPU_HANDOFF"], True)
+        self.assertIs(reset["GEN3D_BLENDER_LIVE_VIEW"], False)
+
+        # Uninstall cleans up cleanly
+        hp.uninstall("gen3d", self.ws, force=True)
+        self.assertNotIn("gen3d", hp.load_registry()["plugins"])
+
+    def test_apply_runtime_isolates_gpu_token_and_handles_optional_subagents(self) -> None:
+        hp.install(str(GEN3D_DIR), self.ws, local=True)
+        hp.install(str(HARNESS_ROOT / "plugins" / "blender"), self.ws, local=True)
+        # Create dummy active agent matching optional_subagent target
+        (self.ws / ".opencode" / "agents" / "plg-godot4-dev.md").write_text(
+            "---\nname: plg-godot4-dev\n---\n", encoding="utf-8"
+        )
+        config = {
+            "default_agent": "3D Pipeline Lead",
+            "agents": {
+                "3D Pipeline Lead": {"mode": "primary", "permissions": []},
+                "plg-godot4-dev": {"mode": "subagent", "permissions": []},
+                "plg-blender-artist": {"mode": "subagent", "permissions": []},
+            },
+        }
+        env: dict[str, str] = {}
+        token = "tok-" + "a" * 32
+        result = hp.apply_runtime(
+            config,
+            env,
+            self.ws,
+            gpu_control={"url": "http://127.0.0.1:41234", "token": token},
+            run_mode="local",
+            models_dir=self.root / "models",
+        )
+        # Public config and env NEVER contain the GPU control token
+        self.assertNotIn(token, json.dumps(config))
+        self.assertNotIn(token, json.dumps(env))
+        # gen3d receives URL publicly and token only in secret_config
+        gen3d_pub = config["mcp"]["servers"]["plg-gen3d"]["environment"]
+        gen3d_sec = result["secret_config"]["mcp"]["servers"]["plg-gen3d"]["environment"]
+        self.assertEqual(gen3d_pub["HARNESS_GPU_CONTROL_URL"], "http://127.0.0.1:41234")
+        self.assertEqual(gen3d_pub["HARNESS_RUN_MODE"], "local")
+        self.assertNotIn("HARNESS_GPU_CONTROL_TOKEN", gen3d_pub)
+        self.assertEqual(gen3d_sec["HARNESS_GPU_CONTROL_TOKEN"], token)
+        # Non-gpu_handoff plugin (blender) receives NEITHER URL NOR token
+        blender_pub = config["mcp"]["servers"]["plg-blender"].get("environment", {})
+        self.assertNotIn("HARNESS_GPU_CONTROL_URL", blender_pub)
+        self.assertNotIn("HARNESS_GPU_CONTROL_TOKEN", blender_pub)
+        self.assertNotIn("plg-blender", result["secret_config"].get("mcp", {}).get("servers", {}))
+        # optional_subagents granted only for active targets
+        granted_sub = {
+            r["resource"]
+            for r in config["agents"]["3D Pipeline Lead"]["permissions"]
+            if r["action"] == "subagent" and r["effect"] == "allow"
+        }
+        self.assertIn("plg-godot4-dev", granted_sub)
+        self.assertIn("plg-blender-artist", granted_sub)
+        self.assertNotIn("plg-blender-lookdev", granted_sub)
+
+
+class TestGpuHandoffController(unittest.TestCase):
+    def _req(self, url: str, method: str, token: str | None = None, body: dict | None = None) -> tuple[int, dict]:
+        headers = {}
+        if token is not None:
+            headers["Authorization"] = f"Bearer {token}"
+        data = None
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+            data = json.dumps(body).encode("utf-8")
+        req = urllib.request.Request(url, data=data, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                return resp.status, json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            return exc.code, json.loads(exc.read().decode("utf-8"))
+
+    def test_auth_acquire_conflict_release_and_watchdog(self) -> None:
+        state = {"running": True, "stops": 0, "restarts": 0}
+
+        def stop_fn() -> bool:
+            state["stops"] += 1
+            state["running"] = False
+            return True
+
+        def restart_fn() -> bool:
+            state["restarts"] += 1
+            state["running"] = True
+            return True
+
+        ctrl = hc.GpuHandoffController(
+            stop_fn=stop_fn,
+            restart_fn=restart_fn,
+            status_fn=lambda: state["running"],
+            run_mode="local",
+            settle_sec=0.0,
+            watchdog_interval_sec=0.05,
+        ).start()
+        try:
+            # Missing / wrong bearer token -> 401
+            code, _ = self._req(f"{ctrl.url}/gpu/status", "GET")
+            self.assertEqual(code, 401)
+            code, _ = self._req(f"{ctrl.url}/gpu/status", "GET", token="wrong")
+            self.assertEqual(code, 401)
+
+            # Status OK
+            code, data = self._req(f"{ctrl.url}/gpu/status", "GET", token=ctrl.token)
+            self.assertEqual(code, 200)
+            self.assertTrue(data["llama_running"])
+            self.assertFalse(data["handoff_active"])
+
+            # Acquire stops server
+            code, data = self._req(
+                f"{ctrl.url}/gpu/acquire", "POST", token=ctrl.token, body={"owner": "gen3d-job-1", "timeout_sec": 30}
+            )
+            self.assertEqual(code, 200)
+            self.assertTrue(data["released"])
+            self.assertEqual(state["stops"], 1)
+            self.assertFalse(state["running"])
+
+            # Second different owner gets 409
+            code, _ = self._req(
+                f"{ctrl.url}/gpu/acquire", "POST", token=ctrl.token, body={"owner": "other-job", "timeout_sec": 30}
+            )
+            self.assertEqual(code, 409)
+
+            # Release restarts server
+            code, data = self._req(
+                f"{ctrl.url}/gpu/release", "POST", token=ctrl.token, body={"owner": "gen3d-job-1"}
+            )
+            self.assertEqual(code, 200)
+            self.assertTrue(data["restored"])
+            self.assertEqual(state["restarts"], 1)
+            self.assertTrue(state["running"])
+
+            # Watchdog auto-restores after lease expiry
+            code, _ = self._req(
+                f"{ctrl.url}/gpu/acquire", "POST", token=ctrl.token, body={"owner": "gen3d-job-2", "timeout_sec": 0.15}
+            )
+            self.assertEqual(code, 200)
+            self.assertFalse(state["running"])
+            deadline = time.monotonic() + 2.0
+            while not state["running"] and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertTrue(state["running"])
+            self.assertEqual(state["restarts"], 2)
+        finally:
+            ctrl.stop()
+
+
+class TestGen3dMcpServer(unittest.TestCase):
+    def _mcp_session(self, requests: list[dict], extra_env: dict[str, str]) -> list[dict]:
+        env = {**os.environ, **extra_env}
+        proc = subprocess.Popen(
+            ["node", str(GEN3D_MCP)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+            text=True,
+        )
+        try:
+            payload = "\n".join(json.dumps(r) for r in requests) + "\n"
+            out, err = proc.communicate(payload, timeout=15)
+            if proc.returncode not in (0, None):
+                self.fail(f"MCP server exited {proc.returncode}: {err}")
+            return [json.loads(line) for line in out.splitlines() if line.strip()]
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+
+    def test_mcp_handshake_capabilities_models_and_blender_gating(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            models_dir = Path(tmp) / "models"
+            triposr_dir = models_dir / "plugins" / "3d-gen" / "triposr"
+            triposr_dir.mkdir(parents=True)
+            (triposr_dir / "model.ckpt").write_bytes(b"weights")
+            (triposr_dir / "config.yaml").write_text("k: v\n", encoding="utf-8")
+
+            secret_val = "sk-never-leak-this-value"
+            gpu_tok = "tok-never-leak-this-value"
+            reqs = [
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2025-06-18",
+                        "capabilities": {},
+                        "clientInfo": {"name": "test", "version": "1.0"},
+                    },
+                },
+                {"jsonrpc": "2.0", "method": "notifications/initialized"},
+                {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+                {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "get_3d_capabilities", "arguments": {}}},
+                {
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "tools/call",
+                    "params": {"name": "list_3d_models", "arguments": {"task": "image-to-3d"}},
+                },
+                {
+                    "jsonrpc": "2.0",
+                    "id": 5,
+                    "method": "tools/call",
+                    "params": {"name": "open_blender_live_view", "arguments": {}},
+                },
+                {
+                    "jsonrpc": "2.0",
+                    "id": 6,
+                    "method": "tools/call",
+                    "params": {"name": "open_in_blender", "arguments": {"asset_path": str(Path(tmp) / "missing.glb")}},
+                },
+            ]
+            replies = {
+                r["id"]: r
+                for r in self._mcp_session(
+                    reqs,
+                    {
+                        "HARNESS_MODELS_DIR": str(models_dir),
+                        "HARNESS_RUN_MODE": "local",
+                        "HARNESS_GPU_CONTROL_URL": "http://127.0.0.1:41234",
+                        "HARNESS_GPU_CONTROL_TOKEN": gpu_tok,
+                        "TRIPO_API_KEY": secret_val,
+                        "GEN3D_GPU_HANDOFF": "false",
+                        "GEN3D_BLENDER_LIVE_VIEW": "false",
+                        "GEN3D_OPEN_ON_COMPLETE": "true",
+                    },
+                )
+                if "id" in r
+            }
+            raw_dump = json.dumps(replies)
+            self.assertNotIn(secret_val, raw_dump)
+            self.assertNotIn(gpu_tok, raw_dump)
+
+            tool_names = [t["name"] for t in replies[2]["result"]["tools"]]
+            self.assertEqual(len(tool_names), 9)
+            self.assertIn("open_in_blender", tool_names)
+
+            caps = json.loads(replies[3]["result"]["content"][0]["text"])
+            self.assertTrue(caps["ok"])
+            self.assertTrue(caps["blender"]["auto_open_in_blender"])
+            self.assertTrue(caps["byo"]["providers"]["tripo"]["available"])
+            self.assertTrue(any("handoff" in w.lower() for w in caps["warnings"]))
+
+            models = json.loads(replies[4]["result"]["content"][0]["text"])
+            self.assertEqual(models["count"], 7)
+            triposr = next(m for m in models["models"] if m["id"] == "triposr")
+            self.assertTrue(triposr["installed"])
+            self.assertEqual(triposr["label"], "TripoSR (Fast Image-to-3D)")
+
+            live = json.loads(replies[5]["result"]["content"][0]["text"])
+            self.assertFalse(live["ok"])
+            self.assertTrue(live["disabled"])
+
+            open_res = json.loads(replies[6]["result"]["content"][0]["text"])
+            self.assertFalse(open_res["ok"])
+            self.assertEqual(open_res["reason"], "file_not_found")
+
+    def test_live_view_warns_in_local_mode_when_enabled(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            reqs = [
+                {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "1.0"}}},
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {"name": "open_blender_live_view", "arguments": {"asset_path": str(Path(tmp) / "nope.glb")}},
+                },
+            ]
+            replies = {
+                r["id"]: r
+                for r in self._mcp_session(
+                    reqs,
+                    {
+                        "HARNESS_RUN_MODE": "local",
+                        "GEN3D_BLENDER_LIVE_VIEW": "true",
+                    },
+                )
+                if "id" in r
+            }
+            live = json.loads(replies[2]["result"]["content"][0]["text"])
+            self.assertFalse(live["ok"])
+            self.assertTrue(any("VRAM" in w for w in live.get("warnings", [])))
+
+
+class TestGuiSmoke(unittest.TestCase):
+    def test_gui_dialogs_pool_switching_and_warnings(self) -> None:
+        try:
+            os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+            from PySide6.QtWidgets import QApplication
+            import harness_gui as hg
+        except Exception as exc:
+            self.skipTest(f"PySide6 unavailable: {exc}")
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "config"
+            cfg.mkdir()
+            ws = Path(tmp) / "ws"
+            (ws / ".opencode" / "agents").mkdir(parents=True)
+            (ws / ".opencode" / "skills").mkdir(parents=True)
+            with (
+                mock.patch.object(hp, "CONFIG_HOME", cfg),
+                mock.patch.object(hp, "REGISTRY_FILE", cfg / "harness-plugins.json"),
+                mock.patch.object(hp, "STORE_DIR", cfg / "harness-plugins"),
+                mock.patch.object(hp, "SECRETS_FILE", cfg / "harness-plugin-secrets.json"),
+                mock.patch.object(hp, "SETTINGS_FILE", cfg / "harness-plugin-settings.json"),
+                mock.patch.object(hp, "BACKUP_DIR", cfg / "harness-plugin-backups"),
+                mock.patch.object(hp, "WORKSPACE", ws),
+                mock.patch.object(hp, "CATALOG_FILE", HARNESS_ROOT / "assets" / "plugin-catalog.json"),
+            ):
+                hp.install(str(GEN3D_DIR), ws, local=True)
+                parent = hg.QWidget()
+                dlg = hg.ModelCatalogDialog(parent, initial_pool="3d-gen")
+                self.assertEqual(dlg.pool_combo.currentData(), "3d-gen")
+                self.assertEqual(dlg.table.rowCount(), 8)
+                dlg.deleteLater()
+
+                plugin = next(p for p in hp.list_plugins(ws) if p["id"] == "gen3d")
+                sdlg = hg.PluginSettingsDialog(parent, plugin)
+                self.assertTrue(sdlg.warning_label.isHidden())
+                # Uncheck GPU handoff -> amber warning visible
+                sdlg._setting_widgets["GEN3D_GPU_HANDOFF"].setChecked(False)
+                self.assertFalse(sdlg.warning_label.isHidden())
+                self.assertIn("OOM", sdlg.warning_label.text())
+                sdlg.deleteLater()
+                parent.deleteLater()
+                app.processEvents()
+
+
+if __name__ == "__main__":
+    unittest.main()
