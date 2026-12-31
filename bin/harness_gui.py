@@ -1259,7 +1259,7 @@ class ApiProfileManagerDialog(QDialog):
         browse_layout.addWidget(self.model_filter)
 
         self.model_list = QListWidget()
-        self.model_list.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        self.model_list.setSelectionMode(QListWidget.ExtendedSelection)
         self.model_list.itemClicked.connect(self._on_model_clicked)
         self.model_list.itemDoubleClicked.connect(self._on_model_clicked)
         browse_layout.addWidget(self.model_list, 1)
