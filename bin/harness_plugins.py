@@ -681,6 +681,7 @@ def _save_settings_store(data: dict) -> None:
 def get_plugin_settings(pid: str, manifest: Optional[dict] = None) -> dict[str, object]:
     if manifest is None:
         manifest = _plugin_manifest(pid)
+    manifest = _with_custom(pid, manifest)
     if not manifest.get("settings"):
         return {}
     stored = _load_settings_store().get(pid)
@@ -693,7 +694,7 @@ def get_plugin_settings(pid: str, manifest: Optional[dict] = None) -> dict[str, 
 
 
 def set_plugin_settings(pid: str, values: dict[str, object]) -> dict[str, object]:
-    manifest = _plugin_manifest(pid)
+    manifest = _with_custom(pid, _plugin_manifest(pid))
     specs = {s["key"]: s for s in manifest.get("settings", [])}
     if not isinstance(values, dict):
         raise PluginError("Settings must be an object.")
@@ -728,6 +729,161 @@ def set_plugin_secrets(pid: str, values: dict[str, str]) -> None:
         _store_secrets(pid, {k: v for k, v in {**stored, **values}.items() if v})
 
 
+# Private user-added 3D/audio models. The bundled workers only load these model families.
+CUSTOM_MEDIA_FILE = Path.home() / ".config" / "opencode" / "custom-media-models.json"
+MEDIA_BACKENDS = {
+    # plugin: {backend: (tasks, files the worker requires; a trailing * is a prefix)}
+    "gen3d": {
+        "hunyuan3d": (("image-to-3d",), ("hunyuan3d-dit*", "hunyuan3d-vae*")),
+        "trellis": (("image-to-3d", "text-to-3d"), ("pipeline.json",)),
+        "triposr": (("image-to-3d",), ("model.ckpt", "config.yaml")),
+        "sf3d": (("image-to-3d",), ("model.safetensors", "config.yaml")),
+        "spar3d": (("image-to-3d",), ("model.safetensors", "config.yaml")),
+    },
+    "genaudio": {
+        "stable-audio": (("text-to-audio", "text-to-sfx", "text-to-music"), ("model_index.json",)),
+        "audioldm2": (("text-to-sfx", "text-to-music"), ("model_index.json",)),
+        "musicgen": (("text-to-music",), ("config.json",)),
+        "bark": (("text-to-speech",), ("config.json",)),
+        "kokoro": (("text-to-speech",), ("config.json", "kokoro-v1_0.pth")),
+    },
+}
+MEDIA_POOLS = {"gen3d": ("3d-gen", "3D Generation"), "genaudio": ("audio-gen", "Audio Generation")}
+
+
+def _read_custom_media() -> list:
+    try:
+        data = json.loads(CUSTOM_MEDIA_FILE.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError) as exc:
+        raise PluginError(f"Cannot read {CUSTOM_MEDIA_FILE}: {exc}") from exc
+    if not isinstance(data, list):
+        raise PluginError(f"Expected a model list in {CUSTOM_MEDIA_FILE}.")
+    return data
+
+
+def _custom_media_spec(entry: object) -> dict:
+    """Validate one custom model; a blank hf_repo means the files were imported from disk."""
+    if not isinstance(entry, dict) or entry.get("plugin") not in MEDIA_BACKENDS:
+        raise PluginError("Custom media models need plugin 'gen3d' or 'genaudio'.")
+    pid, backend, task = entry["plugin"], entry.get("backend"), entry.get("task")
+    backends = MEDIA_BACKENDS[pid]
+    if backend not in backends:
+        raise PluginError(f"Backend for {pid} must be one of {', '.join(backends)}.")
+    tasks, required = backends[backend]
+    if task not in tasks:
+        raise PluginError(f"Task for {backend} must be one of {', '.join(tasks)}.")
+    pool, pool_label = MEDIA_POOLS[pid]
+    repo = entry.get("hf_repo") or ""
+    spec = _model_specs({"models": [{
+        "role": "Custom user model", **entry, "label": entry.get("label") or entry.get("id"),
+        "pool": pool, "pool_label": pool_label, "hf_repo": repo or "local/import",
+    }]})[0]
+    for need in required:
+        prefix = need.rstrip("*")
+        if not any(f == need or (need != prefix and f.startswith(prefix)) for f in spec["hf_files"]):
+            raise PluginError(f"The {backend} backend needs '{need}' among the model files.")
+    return {**spec, "hf_repo": repo, "custom": True, "plugin": pid}
+
+
+def load_custom_media_models(pid: Optional[str] = None) -> list[dict]:
+    out: dict[tuple[str, str], dict] = {}
+    try:
+        entries = _read_custom_media()
+    except PluginError as exc:
+        print(f"WARNING: {exc}", file=sys.stderr)
+        return []
+    for entry in entries:
+        try:
+            spec = _custom_media_spec(entry)
+        except PluginError as exc:
+            print(f"WARNING: Skipping custom media model: {exc}", file=sys.stderr)
+            continue
+        if pid is None or spec["plugin"] == pid:
+            out.setdefault((spec["plugin"], spec["id"]), spec)
+    return list(out.values())
+
+
+def _with_custom(pid: str, manifest: dict) -> dict:
+    """Manifest plus the user's models, also offered as choices for *_DEFAULT_MODEL."""
+    known = {m["id"] for m in manifest.get("models") or []}
+    extra = [m for m in load_custom_media_models(pid) if m["id"] not in known] if pid in MEDIA_BACKENDS else []
+    if not extra:
+        return manifest
+    settings = [{**s, "options": [*s["options"], *(m["id"] for m in extra)]}
+                if s["key"].endswith("_DEFAULT_MODEL") and s.get("options") else s
+                for s in manifest.get("settings") or []]
+    return {**manifest, "models": [*(manifest.get("models") or []), *extra], "settings": settings}
+
+
+def _repo_files(repo: str, revision: str) -> list[str]:
+    url = f"https://huggingface.co/api/models/{urllib.parse.quote(repo)}/revision/{revision}"
+    try:
+        with hs._hf_open(url, hs._hf_token(), {"Accept": "application/json"}, 30) as resp:
+            names = [f["rfilename"] for f in json.loads(resp.read(32 * 1024**2))["siblings"]]
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise PluginError(f"Could not list files in {repo}: {exc}") from exc
+    skip = (".md", ".gitattributes", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".mp4", ".wav")
+    return [n for n in names if not n.lower().endswith(skip)]
+
+
+def add_custom_media_model(entry: dict, *, source_dir: str = "", models_dir: Optional[Path] = None,
+                           workspace: Optional[Path] = None) -> dict:
+    """Register a model from a Hugging Face repo, or copy one in from a local folder."""
+    entry = {k: v for k, v in entry.items() if v}
+    pid, mid = entry.get("plugin"), entry.get("id")
+    if any(m["id"] == mid for p in get_plugin_model_pools(workspace)
+           if p["plugin_id"] == pid for m in p["models"]):
+        raise PluginError(f"Model ID already exists: {mid}")
+    source = None
+    if source_dir:
+        entry.pop("hf_repo", None)
+        source = Path(source_dir).expanduser()
+        if not source.is_dir() or models_dir is None:
+            raise PluginError(f"Model folder not found: {source_dir}")
+        entry["hf_files"] = sorted(
+            rel.as_posix() for rel in (p.relative_to(source) for p in source.rglob("*") if p.is_file())
+            if not any(part.startswith(".") for part in rel.parts))
+    elif not entry.get("hf_repo"):
+        raise PluginError("Give a Hugging Face repo or a local model folder.")
+    elif not entry.get("hf_files"):
+        revision = entry.get("hf_revision", "main")
+        if not hs._valid_repo(entry["hf_repo"]) or not hs._valid_revision(revision):
+            raise PluginError("Invalid Hugging Face repo or revision.")
+        entry["hf_files"] = _repo_files(entry["hf_repo"], revision)
+    spec = _custom_media_spec(entry)
+    if source is not None:
+        paths = hs.plugin_model_file_paths(spec, models_dir)
+        if not paths:
+            raise PluginError("The folder has file names that cannot be stored safely.")
+        target = hs.plugin_model_dir(spec, models_dir)
+        if target.exists() and any(target.iterdir()):
+            raise PluginError(f"{target} already has files; pick another model ID.")
+        sizes = 0
+        for name, dest in zip(spec["hf_files"], paths):
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source / name, dest)
+            sizes += dest.stat().st_size
+        entry["size_gib"] = round(sizes / 1024**3, 2)
+    CUSTOM_MEDIA_FILE.parent.mkdir(parents=True, exist_ok=True)
+    with _file_lock(CUSTOM_MEDIA_FILE):
+        items = _read_custom_media()
+        _atomic_write(CUSTOM_MEDIA_FILE, json.dumps([*items, entry], indent=2) + "\n", 0o600)
+    return spec
+
+
+def delete_custom_media_model(pid: str, model_id: str) -> bool:
+    """Forget a custom entry. Model files stay on disk."""
+    with _file_lock(CUSTOM_MEDIA_FILE):
+        items = _read_custom_media()
+        kept = [m for m in items if not (isinstance(m, dict) and m.get("plugin") == pid and m.get("id") == model_id)]
+        if len(kept) == len(items):
+            return False
+        _atomic_write(CUSTOM_MEDIA_FILE, json.dumps(kept, indent=2) + "\n", 0o600)
+    return True
+
+
 def get_plugin_model_pools(workspace: Optional[Path] = None, *, include_catalog_fallback: bool = True) -> list[dict]:
     ws = _workspace(workspace)
     installed = load_registry()["plugins"]
@@ -738,6 +894,7 @@ def get_plugin_model_pools(workspace: Optional[Path] = None, *, include_catalog_
                 manifests[cat["id"]] = _fallback_manifest(cat, ws)
     pools = {}
     for pid, manifest in manifests.items():
+        manifest = _with_custom(pid, manifest)
         flags = {"plugin_id": pid, "plugin_installed": pid in installed,
                  "plugin_enabled": bool(installed.get(pid, {}).get("enabled"))}
         for model in manifest.get("models") or []:
@@ -1654,7 +1811,7 @@ def list_plugins(workspace: Optional[Path] = None) -> list[dict]:
     catalog = {e["id"]: e for e in load_catalog(ws)}
     for pid in dict.fromkeys([*catalog, *installed]):
         cat, entry = catalog.get(pid), installed.get(pid)
-        manifest = entry["manifest"] if entry else _fallback_manifest(cat, ws)
+        manifest = _with_custom(pid, entry["manifest"] if entry else _fallback_manifest(cat, ws))
         secrets = _load_secrets().get(pid) or {}
         inst = manifest.get("runtime_installer")
         inst_info = None
@@ -2342,6 +2499,9 @@ def apply_runtime(config: dict, env: dict, workspace: Optional[Path] = None, *,
             public_env, secret_env, headers, secret_headers = _server_values(
                 entry, server, secrets, settings=settings, runtime_overrides=runtime_overrides,
                 secret_overrides=secret_overrides)
+            custom = load_custom_media_models(pid) if pid in MEDIA_BACKENDS and "url" not in info else []
+            if custom:
+                public_env["HARNESS_CUSTOM_MODELS"] = json.dumps(custom)
             if restricted:
                 selected = media_models.get(pid, [])
                 local_ids = [mid for mid in selected if not mid.startswith("byo-")]

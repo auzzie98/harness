@@ -3248,7 +3248,7 @@ class ModelCatalogDialog(_ModelDialog):
         idle = not self._busy()
         installed = m is not None and self._installed[self.table.selectionModel().selectedRows()[0].row()]
         llm = self._pool() == "llm"
-        custom = llm and bool(m and m.get("custom"))
+        custom = bool(m and m.get("custom"))
         self.btn_download.setEnabled(idle and m is not None)
         self.btn_default.setEnabled(idle and installed and (llm or bool(m.get("plugin_installed"))))
         self.btn_delete.setVisible(custom)
@@ -3394,7 +3394,7 @@ class ModelCatalogDialog(_ModelDialog):
 
     def _delete_selected(self) -> None:
         m = self._selected()
-        if self._pool() != "llm" or m is None or not m.get("custom"):
+        if m is None or not m.get("custom"):
             return
         if QMessageBox.question(
             self,
@@ -3403,7 +3403,10 @@ class ModelCatalogDialog(_ModelDialog):
         ) != QMessageBox.Yes:
             return
         try:
-            deleted = hs.delete_custom_model(m["id"])
+            if self._pool() == "llm":
+                deleted = hs.delete_custom_model(m["id"])
+            else:
+                deleted = hp.delete_custom_media_model(m.get("plugin_id"), m["id"])
         except (OSError, ValueError) as exc:
             QMessageBox.warning(self, "Delete Failed", str(exc))
             return
@@ -3414,6 +3417,111 @@ class ModelCatalogDialog(_ModelDialog):
         else:
             QMessageBox.warning(self, "Delete Failed", f"No custom entry '{m['id']}' was found.")
         self._refresh()
+
+
+class _AddMediaModelThread(QThread):
+    done = Signal(str)
+
+    def __init__(self, entry: dict, source_dir: str, models_dir: Path) -> None:
+        super().__init__()
+        self.args = (entry, source_dir, models_dir)
+
+    def run(self) -> None:
+        entry, source_dir, models_dir = self.args
+        try:
+            hp.add_custom_media_model(entry, source_dir=source_dir, models_dir=models_dir)
+        except Exception as exc:
+            self.done.emit(str(exc) or type(exc).__name__)
+        else:
+            self.done.emit("")
+
+
+class AddMediaModelDialog(QDialog):
+    """Register the user's own 3D or audio model from a folder or a Hugging Face repo."""
+
+    def __init__(self, parent: QWidget, pid: str) -> None:
+        super().__init__(parent)
+        self.pid, self.changed, self._thread = pid, False, None
+        self.models_dir = hc.get_models_dir(hc.load_env_vars())
+        self.setWindowTitle(f"Add Custom Model — {hp.MEDIA_POOLS[pid][1]}")
+        self.setMinimumWidth(620)
+        form = QFormLayout(self)
+        self.model_id = QLineEdit()
+        self.model_id.setPlaceholderText("lowercase-with-hyphens")
+        self.label = QLineEdit()
+        self.backend = QComboBox()
+        self.backend.addItems(list(hp.MEDIA_BACKENDS[pid]))
+        self.task = QComboBox()
+        self.needs = _plain_label("mutedSmall")
+        self.folder = QLineEdit()
+        browse = QPushButton("Browse...")
+        browse.clicked.connect(self._browse)
+        folder_row = QHBoxLayout()
+        folder_row.addWidget(self.folder, 1)
+        folder_row.addWidget(browse)
+        self.repo = QLineEdit()
+        self.repo.setPlaceholderText("owner/name (leave blank when using a folder)")
+        self.status = _plain_label("muted")
+        form.addRow("Model ID:", self.model_id)
+        form.addRow("Label (optional):", self.label)
+        form.addRow("Model type:", self.backend)
+        form.addRow("Task:", self.task)
+        form.addRow("", self.needs)
+        form.addRow("Local folder:", folder_row)
+        form.addRow("or Hugging Face repo:", self.repo)
+        form.addRow(self.status)
+        buttons = QHBoxLayout()
+        self.btn_add = QPushButton("Add Model")
+        self.btn_add.setObjectName("primary")
+        self.btn_add.clicked.connect(self._add)
+        self.btn_close = QPushButton("Close")
+        self.btn_close.clicked.connect(self.reject)
+        buttons.addStretch(1)
+        buttons.addWidget(self.btn_add)
+        buttons.addWidget(self.btn_close)
+        form.addRow(buttons)
+        self.backend.currentTextChanged.connect(self._backend_changed)
+        self._backend_changed(self.backend.currentText())
+
+    def _backend_changed(self, backend: str) -> None:
+        tasks, files = hp.MEDIA_BACKENDS[self.pid][backend]
+        self.task.clear()
+        self.task.addItems(list(tasks))
+        self.needs.setText(f"Must contain: {', '.join(files)}")
+
+    def _browse(self) -> None:
+        folder = QFileDialog.getExistingDirectory(self, "Select model folder")
+        if folder:
+            self.folder.setText(folder)
+
+    def _add(self) -> None:
+        folder, repo = self.folder.text().strip(), self.repo.text().strip()
+        if bool(folder) == bool(repo):
+            self.status.setText("Fill in either a local folder or a Hugging Face repo.")
+            return
+        entry = {"plugin": self.pid, "id": self.model_id.text().strip(), "label": self.label.text().strip(),
+                 "backend": self.backend.currentText(), "task": self.task.currentText(), "hf_repo": repo}
+        self.btn_add.setEnabled(False)
+        self.btn_close.setEnabled(False)
+        self.status.setText("Copying model files..." if folder else "Reading the repository...")
+        self._thread = _AddMediaModelThread(entry, folder, self.models_dir)
+        self._thread.done.connect(self._added)
+        _start_thread(self._thread)
+
+    def _added(self, error: str) -> None:
+        self._thread = None
+        self.btn_add.setEnabled(True)
+        self.btn_close.setEnabled(True)
+        if error:
+            self.status.setText(error)
+            return
+        self.changed = True
+        self.accept()
+
+    def reject(self) -> None:
+        # A copy in progress cannot be interrupted safely.
+        if self._thread is None:
+            super().reject()
 
 
 class CustomModelDialog(_ModelDialog):
@@ -6027,7 +6135,7 @@ class HarnessMainWindow(QMainWindow):
             lambda: self._open_model_catalog(initial_pool=self._current_model_pool()))
         btn_custom = QPushButton("Download Custom Model")
         self.btn_custom_model = btn_custom
-        btn_custom.clicked.connect(lambda: self._open_model_dialog(CustomModelDialog))
+        btn_custom.clicked.connect(self._open_custom_model)
         btn_clear = QPushButton("Clear Output")
         btn_clear.clicked.connect(lambda: self.console.clear())
         btn_row.addWidget(btn_doctor)
@@ -6071,7 +6179,7 @@ class HarnessMainWindow(QMainWindow):
             rows = [(m.get("id"), m.get("label"), m.get("task"), _pool_size_text(m),
                      " · ".join(str(v) for v in (_pool_vram_text(m), m.get("role")) if v))
                     for m in pool.get("models") or [] if _is_pool_model_installed(m, models_dir)]
-        self.btn_custom_model.setEnabled(pool is None)
+        self.btn_custom_model.setEnabled(pool is None or pool.get("plugin_id") in hp.MEDIA_BACKENDS)
         notice = pool is not None and not pool.get("plugin_enabled")
         if notice:
             name = pool.get("plugin_name") or pool.get("plugin_id")
@@ -6090,6 +6198,20 @@ class HarnessMainWindow(QMainWindow):
         dlg.exec()
         if dlg.changed:
             self.reload_all()
+            self._refresh_plugins()
+            self._refresh_launch_plugin_models()
+        dlg.deleteLater()
+
+    def _open_custom_model(self) -> None:
+        key = self._current_model_pool()
+        pid = next((p.get("plugin_id") for p in self._model_pools if p["pool"] == key), None)
+        if pid is None:
+            self._open_model_dialog(CustomModelDialog)
+            return
+        dlg = AddMediaModelDialog(self, pid)
+        dlg.exec()
+        if dlg.changed:
+            self._refresh_models_pool_combo()
             self._refresh_plugins()
             self._refresh_launch_plugin_models()
         dlg.deleteLater()

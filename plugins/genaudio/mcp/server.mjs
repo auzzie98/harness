@@ -10,6 +10,7 @@ import {getByoAvailability,runByoGeneration} from './backends/byo.mjs';
 import {getGpuStatus,acquireGpu,releaseGpu,getGpuHandoffWarnings} from './gpu_handoff.mjs';
 import {discoverFfmpeg,inspectAudioAsset,postprocessGameAudio,synthesizeUiSfx,playAudioFile} from './audio_bridge.mjs';
 const manifest=JSON.parse(await readFile(new URL('../harness-plugin.json',import.meta.url),'utf8'));
+manifest.models.push(...JSON.parse(process.env.HARNESS_CUSTOM_MODELS || '[]'));
 if (process.env.HARNESS_STACK_MODELS) {
  const allowed = process.env.HARNESS_STACK_MODELS.split(',');
  manifest.models = manifest.models.filter(model => allowed.includes(model.id));

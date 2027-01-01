@@ -376,7 +376,8 @@ async function runViaPythonWorker(opts) {
 export async function runLocalGeneration(opts) {
   if (opts.task === 'text-to-3d') {
     const manifest = JSON.parse(await readFile(path.resolve(__dirname, '../../harness-plugin.json'), 'utf8'));
-    const selected = manifest.models.find(model => model.id === opts.model_id);
+    const custom = JSON.parse(process.env.HARNESS_CUSTOM_MODELS || '[]');
+    const selected = [...manifest.models, ...custom].find(model => model.id === opts.model_id);
     const imageOnly = (opts.model_task ?? selected?.task) === 'image-to-3d';
     if (opts.two_stage || imageOnly) {
       const reference = opts.concept_image_path || opts.image_path;

@@ -291,7 +291,7 @@ def run_backend(args):
         )
 
     image_model = args.backend in ("hunyuan3d", "triposr", "sf3d", "spar3d", "triposg") or (
-        args.backend == "trellis" and "image" in args.model_id
+        args.backend == "trellis" and ("image" in args.model_id or bool(args.concept_model_dir))
     )
     concept_path = None
     if args.task == "text-to-3d" and image_model:
@@ -352,6 +352,10 @@ def _generate_mesh(args, model_dir, device, image):
             if "mini" in args.model_id
             else "hunyuan3d-dit-v2-0-turbo"
         )
+        # Custom checkpoints may use their own folder name.
+        found = sorted(p.name for p in model_dir.glob("hunyuan3d-dit*") if p.is_dir())
+        if found and subfolder not in found:
+            subfolder = found[0]
         pipe = Hunyuan3DDiTFlowMatchingPipeline.from_pretrained(str(model_dir), subfolder=subfolder)
         if hasattr(pipe, "to"):
             pipe.to(device)

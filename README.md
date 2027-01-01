@@ -216,6 +216,15 @@ Harness includes **53 curated GGUF models across 7 tiers**, downloaded **on dema
 
 Browse and install models from the GUI (**Models & Diagnostics**), the main menu, or `harness models`. Add private or custom GGUF entries in `~/.config/opencode/custom-models.json`. Each model carries its own upstream license on Hugging Face.
 
+**Your own 3D and audio models** (with the `gen3d` / `genaudio` plugins): in **Models & Diagnostics**, pick the 3D or Audio pool and click **Download Custom Model**, or run:
+
+```bash
+harness plugins add-model gen3d --id my-props --backend hunyuan3d --task image-to-3d --from ~/models/my-props
+harness plugins add-model genaudio --id my-music --backend musicgen --task text-to-music --repo owner/name
+```
+
+A model must be a checkpoint or fine-tune of a supported family (3D: Hunyuan3D, TRELLIS, TripoSR, SF3D, SPAR3D; audio: Stable Audio, AudioLDM2, MusicGen, Bark, Kokoro), in the same file layout as the original. `harness plugins add-model -h` lists the required files. Entries are saved privately to `~/.config/opencode/custom-media-models.json`.
+
 > [!NOTE]
 > If `HF_TOKEN` or `HUGGING_FACE_HUB_TOKEN` is set in your environment, Harness automatically attaches it to Hugging Face downloads.
 

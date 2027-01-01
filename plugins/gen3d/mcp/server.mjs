@@ -163,6 +163,7 @@ let manifestCache = null;
 async function loadManifest() {
   if (!manifestCache) {
     manifestCache = JSON.parse(await readFile(MANIFEST_PATH, 'utf8'));
+    manifestCache.models.push(...JSON.parse(process.env.HARNESS_CUSTOM_MODELS || '[]'));
     if (process.env.HARNESS_STACK_MODELS) {
       const allowed = process.env.HARNESS_STACK_MODELS.split(',');
       manifestCache.models = manifestCache.models.filter(model => allowed.includes(model.id));

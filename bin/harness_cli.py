@@ -6628,7 +6628,10 @@ PLUGINS_USAGE = """Usage: harness plugins <command>
                                         Reset settings or edit values (empty secret removes it)
   setup-runtime <id> [--profile <name>] [--dry-run]
                                         Install or repair a plugin's isolated local runtime
-  uninstall <id> [--force]              Remove a plugin (edited files are backed up)"""
+  uninstall <id> [--force]              Remove a plugin (edited files are backed up)
+  add-model <gen3d|genaudio> --id ID --backend B --task T (--from DIR | --repo OWNER/NAME)
+                                        Add your own 3D or audio model (add-model -h for more)
+  remove-model <gen3d|genaudio> <id>    Forget a custom model (files are kept)"""
 
 
 def _print_plugin_list(plugins: list[dict], numbered: bool = False) -> None:
@@ -6975,7 +6978,55 @@ def manage_plugins_menu() -> None:
         _plugin_actions_menu(plugins[n - 1]["id"])
 
 
+def _add_media_model_command(rest: list[str]) -> int:
+    choices = "\n".join(f"  {pid} {backend}: {', '.join(tasks)} (needs {', '.join(files)})"
+                        for pid, backends in hp.MEDIA_BACKENDS.items()
+                        for backend, (tasks, files) in backends.items())
+    parser = argparse.ArgumentParser(
+        prog="harness plugins add-model", allow_abbrev=False, epilog="Backends and tasks:\n" + choices,
+        formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("plugin", choices=tuple(hp.MEDIA_BACKENDS))
+    parser.add_argument("--id", required=True)
+    parser.add_argument("--label", default="")
+    parser.add_argument("--backend", required=True)
+    parser.add_argument("--task", required=True)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--from", dest="source_dir", default="", help="folder holding the model files (copied)")
+    source.add_argument("--repo", default="", help="Hugging Face owner/name")
+    parser.add_argument("--revision", default="")
+    parser.add_argument("--file", action="append", default=[], help="repo file to download (repeatable)")
+    try:
+        args = parser.parse_args(rest)
+    except SystemExit as exc:
+        return int(exc.code or 0)
+    try:
+        model = hp.add_custom_media_model(
+            {"plugin": args.plugin, "id": args.id, "label": args.label, "backend": args.backend,
+             "task": args.task, "hf_repo": args.repo, "hf_revision": args.revision, "hf_files": args.file},
+            source_dir=args.source_dir, models_dir=get_models_dir(load_env_vars()), workspace=WORKSPACE)
+    except (OSError, ValueError) as exc:
+        hs.notice(f"ERROR: {_strip_control(str(exc))}", file=sys.stderr)
+        return 1
+    print(f"Added '{model['id']}' to {hp.MEDIA_POOLS[args.plugin][1]}.")
+    if args.repo:
+        print("Download it with 'harness models' (press p to switch pools) or from the desktop app.")
+    return 0
+
+
 def _handle_plugins_command(rest: list[str], assume_yes: bool = False) -> int:
+    if rest[:1] == ["add-model"]:
+        return _add_media_model_command(rest[1:])
+    if rest[:1] == ["remove-model"]:
+        if len(rest) != 3 or rest[1] not in hp.MEDIA_BACKENDS:
+            hs.notice("ERROR: Expected remove-model <gen3d|genaudio> <id>.", file=sys.stderr)
+            return 1
+        try:
+            removed = hp.delete_custom_media_model(rest[1], rest[2])
+        except (OSError, ValueError) as exc:
+            hs.notice(f"ERROR: {_strip_control(str(exc))}", file=sys.stderr)
+            return 1
+        print("Removed." if removed else "No custom model with that ID.")
+        return 0 if removed else 1
     flags = {a for a in rest if a.startswith("-")}
     args = [a for a in rest if not a.startswith("-")]
     if flags & {"-h", "--help"} or args[:1] == ["help"]:
