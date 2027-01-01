@@ -6,10 +6,18 @@
   "description": "Generate 3D game assets from images or text using local open-weight models (with GPU handoff) or BYO APIs (Tripo, Meshy, fal, Replicate, custom), plus headless Blender post-processing.",
   "author": "Harness",
   "license": "MIT",
-  "platforms": ["linux", "windows", "darwin"],
+  "platforms": [
+    "linux",
+    "windows",
+    "darwin"
+  ],
   "gpu_handoff": true,
   "requires": [
-    { "kind": "binary", "name": "node", "min_version": "18" }
+    {
+      "kind": "binary",
+      "name": "node",
+      "min_version": "18"
+    }
   ],
   "runtime_installer": {
     "script": "scripts/setup_local_runtime.py",
@@ -17,10 +25,26 @@
     "description": "Creates an isolated venv (PyTorch + CUDA/CPU + trimesh + pillow + model repo) inside the gen3d plugin runtime folder without modifying Harness core.",
     "setting_key": "GEN3D_LOCAL_PYTHON",
     "profiles": [
-      { "id": "hunyuan3d", "label": "Hunyuan3D-2 (Recommended — no CUDA toolkit / nvcc needed)" },
-      { "id": "triposr", "label": "TripoSR (Lightweight / fastest — no CUDA toolkit / nvcc needed)" },
-      { "id": "trellis", "label": "TRELLIS (Advanced — CUDA toolkit / nvcc needed for full extensions)" },
-      { "id": "stable-fast", "label": "Stable Fast 3D + SPAR3D (Gated HF — CUDA toolkit / nvcc needed)" }
+      {
+        "id": "hunyuan3d",
+        "label": "Hunyuan3D-2 (Recommended \u2014 no CUDA toolkit / nvcc needed)"
+      },
+      {
+        "id": "triposr",
+        "label": "TripoSR (Lightweight / fastest \u2014 no CUDA toolkit / nvcc needed)"
+      },
+      {
+        "id": "trellis",
+        "label": "TRELLIS (Advanced \u2014 CUDA toolkit / nvcc needed for full extensions)"
+      },
+      {
+        "id": "stable-fast",
+        "label": "Stable Fast 3D + SPAR3D (Gated HF \u2014 CUDA toolkit / nvcc needed)"
+      },
+      {
+        "id": "triposg",
+        "label": "TripoSG Runtime (image to mesh, no nvcc needed)"
+      }
     ]
   },
   "secrets": [
@@ -55,7 +79,11 @@
       "key": "GEN3D_BACKEND",
       "label": "Generation Backend",
       "type": "select",
-      "options": ["auto", "local", "byo"],
+      "options": [
+        "auto",
+        "local",
+        "byo"
+      ],
       "default": "auto",
       "description": "Choose whether 3D generation runs on local models/workers, a BYO cloud API, or automatically picks an available backend."
     },
@@ -63,7 +91,13 @@
       "key": "GEN3D_BYO_PROVIDER",
       "label": "BYO Provider",
       "type": "select",
-      "options": ["tripo", "meshy", "fal", "replicate", "custom"],
+      "options": [
+        "tripo",
+        "meshy",
+        "fal",
+        "replicate",
+        "custom"
+      ],
       "default": "tripo",
       "description": "Cloud 3D generation provider used when backend resolves to BYO."
     },
@@ -144,7 +178,10 @@
       "pool_label": "3D Generation",
       "hf_repo": "stabilityai/TripoSR",
       "hf_revision": "main",
-      "hf_files": ["model.ckpt", "config.yaml"],
+      "hf_files": [
+        "model.ckpt",
+        "config.yaml"
+      ],
       "size_gib": 1.56,
       "vram_hint": "~4-6 GiB VRAM",
       "min_vram_gib": 4.0,
@@ -269,9 +306,15 @@
       "hf_repo": "VAST-AI/TripoSG",
       "hf_revision": "main",
       "hf_files": [
+        "model_index.json",
+        "feature_extractor_dinov2/preprocessor_config.json",
+        "image_encoder_dinov2/config.json",
+        "image_encoder_dinov2/model.safetensors",
+        "scheduler/scheduler_config.json",
+        "transformer/config.json",
         "transformer/diffusion_pytorch_model.safetensors",
-        "vae/diffusion_pytorch_model.safetensors",
-        "image_encoder_dinov2/model.safetensors"
+        "vae/config.json",
+        "vae/diffusion_pytorch_model.safetensors"
       ],
       "size_gib": 7.4,
       "vram_hint": "~12-16 GiB VRAM",
@@ -290,7 +333,10 @@
       "pool_label": "3D Generation",
       "hf_repo": "stabilityai/stable-fast-3d",
       "hf_revision": "main",
-      "hf_files": ["model.safetensors", "config.yaml"],
+      "hf_files": [
+        "model.safetensors",
+        "config.yaml"
+      ],
       "size_gib": 3.75,
       "vram_hint": "~6-8 GiB VRAM",
       "min_vram_gib": 6.0,
@@ -308,7 +354,10 @@
       "pool_label": "3D Generation",
       "hf_repo": "stabilityai/stable-point-aware-3d",
       "hf_revision": "main",
-      "hf_files": ["model.safetensors", "config.yaml"],
+      "hf_files": [
+        "model.safetensors",
+        "config.yaml"
+      ],
       "size_gib": 6.82,
       "vram_hint": "~10-12 GiB VRAM",
       "min_vram_gib": 10.0,
@@ -326,7 +375,9 @@
       "pool_label": "3D Generation",
       "hf_repo": "stabilityai/sdxl-turbo",
       "hf_revision": "main",
-      "hf_files": ["sd_xl_turbo_1.0_fp16.safetensors"],
+      "hf_files": [
+        "sd_xl_turbo_1.0_fp16.safetensors"
+      ],
       "size_gib": 6.46,
       "vram_hint": "~6-8 GiB VRAM",
       "min_vram_gib": 6.0,
@@ -392,13 +443,32 @@
       "prompt": "agents/gen3d-lead.md",
       "temperature": 0.3,
       "max_tokens": 4096,
-      "capabilities": ["read", "edit"],
-      "edit_globs": ["TASKS.md", "*/TASKS.md", "*_spec.md", "assets/*.json"],
+      "capabilities": [
+        "read",
+        "edit"
+      ],
+      "edit_globs": [
+        "TASKS.md",
+        "*/TASKS.md",
+        "*_spec.md",
+        "assets/*.json"
+      ],
       "shell_commands": [],
       "mcp": [],
-      "subagents": ["gamedev", "generator", "finisher", "reviewer"],
-      "optional_subagents": ["plg-godot4-dev", "plg-blender-artist", "plg-blender-lookdev"],
-      "skills": ["pipeline"]
+      "subagents": [
+        "gamedev",
+        "generator",
+        "finisher",
+        "reviewer"
+      ],
+      "optional_subagents": [
+        "plg-godot4-dev",
+        "plg-blender-artist",
+        "plg-blender-lookdev"
+      ],
+      "skills": [
+        "pipeline"
+      ]
     },
     {
       "id": "gamedev",
@@ -408,11 +478,27 @@
       "prompt": "agents/gen3d-gamedev.md",
       "temperature": 0.35,
       "max_tokens": 6144,
-      "capabilities": ["read", "edit"],
-      "edit_globs": ["*.gd", "*.tscn", "*.tres", "*.cs", "*.cpp", "*.h", "*.json", "*.cfg", "*.md", "*.txt"],
+      "capabilities": [
+        "read",
+        "edit"
+      ],
+      "edit_globs": [
+        "*.gd",
+        "*.tscn",
+        "*.tres",
+        "*.cs",
+        "*.cpp",
+        "*.h",
+        "*.json",
+        "*.cfg",
+        "*.md",
+        "*.txt"
+      ],
       "shell_commands": [],
       "mcp": [],
-      "skills": ["game-assets"]
+      "skills": [
+        "game-assets"
+      ]
     },
     {
       "id": "generator",
@@ -422,12 +508,20 @@
       "prompt": "agents/gen3d-generator.md",
       "temperature": 0.3,
       "max_tokens": 4096,
-      "capabilities": ["read"],
+      "capabilities": [
+        "read"
+      ],
       "edit_globs": [],
       "shell_commands": [],
-      "mcp": ["gen3d"],
-      "denied_tools": ["postprocess_game_asset"],
-      "skills": ["generation"]
+      "mcp": [
+        "gen3d"
+      ],
+      "denied_tools": [
+        "postprocess_game_asset"
+      ],
+      "skills": [
+        "generation"
+      ]
     },
     {
       "id": "finisher",
@@ -437,12 +531,26 @@
       "prompt": "agents/gen3d-finisher.md",
       "temperature": 0.3,
       "max_tokens": 6144,
-      "capabilities": ["read", "edit"],
-      "edit_globs": ["*.py", "*.json", "*.md"],
+      "capabilities": [
+        "read",
+        "edit"
+      ],
+      "edit_globs": [
+        "*.py",
+        "*.json",
+        "*.md"
+      ],
       "shell_commands": [],
-      "mcp": ["gen3d"],
-      "denied_tools": ["start_image_to_3d", "start_text_to_3d"],
-      "skills": ["game-assets"]
+      "mcp": [
+        "gen3d"
+      ],
+      "denied_tools": [
+        "start_image_to_3d",
+        "start_text_to_3d"
+      ],
+      "skills": [
+        "game-assets"
+      ]
     },
     {
       "id": "prompter",
@@ -452,11 +560,15 @@
       "prompt": "agents/gen3d-prompter.md",
       "temperature": 0.3,
       "max_tokens": 4096,
-      "capabilities": ["read"],
+      "capabilities": [
+        "read"
+      ],
       "edit_globs": [],
       "shell_commands": [],
       "mcp": [],
-      "skills": ["prompting"]
+      "skills": [
+        "prompting"
+      ]
     }
   ],
   "stacks": [
@@ -465,7 +577,11 @@
       "label": "3D Model Generator",
       "short_desc": "3D generator agent + prompter with local GPU handoff, BYO cloud APIs, and Blender post-processing",
       "default_agent": "generator",
-      "active_agents": ["generator", "prompter", "session-trace"],
+      "active_agents": [
+        "generator",
+        "prompter",
+        "session-trace"
+      ],
       "local_slots": 1
     },
     {
@@ -473,7 +589,15 @@
       "label": "Game 3D Asset Pipeline",
       "short_desc": "Lead + Game Dev + Generator + Finisher + Reviewer + Prompter for end-to-end game-ready 3D assets",
       "default_agent": "lead",
-      "active_agents": ["lead", "gamedev", "generator", "finisher", "reviewer", "prompter", "session-trace"],
+      "active_agents": [
+        "lead",
+        "gamedev",
+        "generator",
+        "finisher",
+        "reviewer",
+        "prompter",
+        "session-trace"
+      ],
       "local_slots": 1
     }
   ]

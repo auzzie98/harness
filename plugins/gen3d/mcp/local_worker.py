@@ -55,8 +55,8 @@ BACKEND_REQUIREMENTS = {
     "triposg": {
         "packages": ["torch", "PIL", "trimesh", "diffusers", "triposg"],
         "install_hint": (
-            "Install PyTorch (CUDA) + diffusers + trimesh + pillow + TripoSG in GEN3D_LOCAL_PYTHON "
-            "(https://github.com/VAST-AI-Research/TripoSG), or switch GEN3D_BACKEND=byo / set GEN3D_LOCAL_WORKER_URL."
+            "Run: harness plugins setup-runtime gen3d --profile triposg "
+            "(alternatively switch GEN3D_BACKEND=byo or set GEN3D_LOCAL_WORKER_URL)."
         ),
     },
     "sf3d": {
@@ -196,6 +196,39 @@ def _prepare_stability_foreground(image, utils_mod, device="cuda", crop_ratio=0.
     return img
 
 
+def _on_white_square(image, padding=0.1):
+    """Cut out the subject and centre it on white, the framing TripoSG was trained on."""
+    from PIL import Image
+
+    rgba = image.convert("RGBA")
+    if rgba.getextrema()[3][0] == 255:
+        from rembg import remove as rembg_remove
+        rgba = rembg_remove(rgba).convert("RGBA")
+    box = rgba.getchannel("A").point(lambda a: 255 if a > 8 else 0).getbbox()
+    if box:
+        rgba = rgba.crop(box)
+    side = int(max(rgba.size) * (1 + 2 * padding))
+    canvas = Image.new("RGBA", (side, side), (255, 255, 255, 255))
+    canvas.alpha_composite(rgba, ((side - rgba.width) // 2, (side - rgba.height) // 2))
+    return canvas.convert("RGB")
+
+
+def _free_samplers_before_decoding(pipe):
+    """TRELLIS decoding alone can fill 12 GiB, so drop the finished sampling models first."""
+    import torch
+
+    decode = pipe.decode_slat
+
+    def decode_with_room(*args, **kwargs):
+        for name, model in pipe.models.items():
+            if "flow" in name:
+                model.cpu()
+        torch.cuda.empty_cache()
+        return decode(*args, **kwargs)
+
+    pipe.decode_slat = decode_with_room
+
+
 def _normalize_upright_yup(mesh):
     low, high = mesh.bounds
     mesh.apply_translation([-(low[0] + high[0]) / 2, -low[1], -(low[2] + high[2]) / 2])
@@ -324,6 +357,7 @@ def _generate_mesh(args, model_dir, device, image):
 
         emit({"type": "progress", "progress": 0.35, "message": "Loading TripoSR weights..."})
         model = TSR.from_pretrained(str(model_dir), config_name="config.yaml", weight_name="model.ckpt")
+        model.renderer.set_chunk_size(8192)  # unchunked meshing needs more than 12 GiB
         model.to(device)
         emit({"type": "progress", "progress": 0.65, "message": "Reconstructing 3D mesh..."})
         with torch.no_grad():
@@ -395,6 +429,7 @@ def _generate_mesh(args, model_dir, device, image):
                 })
             pipe = TrellisTextTo3DPipeline.from_pretrained(str(model_dir))
             pipe.to(device)
+            _free_samplers_before_decoding(pipe)
             emit({"type": "progress", "progress": 0.65, "message": "Generating 3D asset from text..."})
             outputs = pipe.run(args.input, seed=args.seed if args.seed is not None else 1, formats=run_formats)
         else:
@@ -402,6 +437,7 @@ def _generate_mesh(args, model_dir, device, image):
 
             pipe = TrellisImageTo3DPipeline.from_pretrained(str(model_dir))
             pipe.to(device)
+            _free_samplers_before_decoding(pipe)
             emit({"type": "progress", "progress": 0.65, "message": "Generating 3D asset from image..."})
             outputs = pipe.run(image, seed=args.seed if args.seed is not None else 1, formats=run_formats)
 
@@ -575,13 +611,28 @@ def _generate_mesh(args, model_dir, device, image):
         }
 
     if backend == "triposg":
-        fail(
-            f"Direct local CLI execution for backend '{backend}' requires its repository runner script "
-            "or a dedicated GEN3D_LOCAL_WORKER_URL HTTP worker wrapping it. "
-            "Configure GEN3D_LOCAL_WORKER_URL or switch GEN3D_BACKEND=byo.",
-            install_hint=BACKEND_REQUIREMENTS[backend]["install_hint"],
-            exit_code=4,
-        )
+        import numpy as np
+        import torch
+        import trimesh
+        from triposg.pipelines.pipeline_triposg import TripoSGPipeline
+
+        emit({"type": "progress", "progress": 0.3, "message": "Loading TripoSG pipeline..."})
+        pipe = TripoSGPipeline.from_pretrained(str(model_dir))
+        pipe.to(device, torch.float16 if device == "cuda" else torch.float32)
+        emit({"type": "progress", "progress": 0.65, "message": "Generating 3D shape..."})
+        generator = torch.Generator(device=device).manual_seed(args.seed if args.seed is not None else 42)
+        vertices, faces = pipe(image=_on_white_square(image), generator=generator).samples[0]
+        mesh = trimesh.Trimesh(vertices.astype(np.float32), np.ascontiguousarray(faces))
+        if args.target_triangles and len(mesh.faces) > args.target_triangles:
+            import pymeshlab
+            meshes = pymeshlab.MeshSet()
+            meshes.add_mesh(pymeshlab.Mesh(vertex_matrix=mesh.vertices, face_matrix=mesh.faces))
+            meshes.meshing_decimation_quadric_edge_collapse(targetfacenum=args.target_triangles)
+            low = meshes.current_mesh()
+            mesh = trimesh.Trimesh(low.vertex_matrix(), low.face_matrix())
+        _normalize_upright_yup(mesh)
+        out_path = export_mesh(mesh, args.output, args.format)
+        return out_path, {"device": device, "backend": backend, "textured": False}
 
     fail(f"Unsupported local backend: {backend}", exit_code=4)
 

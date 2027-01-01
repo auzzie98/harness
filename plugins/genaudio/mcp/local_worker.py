@@ -17,14 +17,34 @@ def emit(kind, **fields):
     print(json.dumps(dict(type=kind, **fields), allow_nan=False), flush=True)
 
 
+def load_stable_audio_3(model_dir, device):
+    """Load Stable Audio 3 from the downloaded folder; the library's from_pretrained only reads the Hub."""
+    from stable_audio_3.loading_utils import load_diffusion_cond
+    from stable_audio_3.model import StableAudioModel
+
+    config = json.loads((model_dir / 'model_config.json').read_text(encoding='utf-8'))
+    for conditioner in config['model']['conditioning']['configs']:
+        if conditioner['type'] == 't5gemma':
+            conditioner['config']['repo_id'] = str(model_dir)
+    half = device == 'cuda'
+    model = load_diffusion_cond(config, str(model_dir / 'model.safetensors'), device=device, model_half=half)
+    model.use_lora, model.lora_names = False, []
+    return StableAudioModel(model, config, device, half)
+
+
 def generate(o):
     backend = o['backend']
-    required = (['torchsde'] if backend == 'stable-audio' else []) + ['torch', 'numpy'] + (['diffusers', 'transformers', 'accelerate', 'sentencepiece'] if backend in ('stable-audio', 'audioldm2') else ['kokoro'] if backend == 'kokoro' else ['transformers', 'sentencepiece'])
+    if backend == 'stable-audio-3':
+        required = ['stable_audio_3', 'torch', 'numpy', 'transformers', 'sentencepiece']
+    else:
+        required = (['torchsde'] if backend == 'stable-audio' else []) + ['torch', 'numpy'] + (['diffusers', 'transformers', 'accelerate', 'sentencepiece'] if backend in ('stable-audio', 'audioldm2') else ['kokoro'] if backend == 'kokoro' else ['transformers', 'sentencepiece'])
     missing = [name for name in required if importlib.util.find_spec(name) is None]
     if missing:
-        profile = 'stable-audio' if backend == 'stable-audio' else 'kokoro' if backend == 'kokoro' else 'core'
+        profile = backend if backend == 'stable-audio-3' else 'stable-audio' if backend == 'stable-audio' else 'kokoro' if backend == 'kokoro' else 'core'
         emit('error', error='Required audio runtime packages are missing.', missing_packages=missing, install_hint=f'harness plugins setup-runtime genaudio --profile {profile}')
         return 1
+    if backend == 'stable-audio-3':
+        os.environ['HF_HUB_OFFLINE'] = '1'
     import numpy as np
     import torch
     model_dir = Path(o.get('model_dir') or '')
@@ -39,7 +59,14 @@ def generate(o):
     prompt = o['prompt']
     seconds = o.get('duration_sec', 10)
     emit('progress', progress=0.1, message=f'Loading {backend} on {device}')
-    if backend in ('stable-audio', 'audioldm2'):
+    if backend == 'stable-audio-3':
+        model = load_stable_audio_3(model_dir, device)
+        emit('progress', progress=0.3, message='Generating audio')
+        audio = model.generate(prompt=prompt, negative_prompt=o.get('negative_prompt') or None,
+                               duration=min(seconds, 120), steps=o.get('steps', 8), seed=seed % 99999)
+        audio = audio[0].float().cpu().numpy().T
+        rate = model.model.sample_rate
+    elif backend in ('stable-audio', 'audioldm2'):
         if backend == 'stable-audio':
             from diffusers import StableAudioPipeline as cls
         else:

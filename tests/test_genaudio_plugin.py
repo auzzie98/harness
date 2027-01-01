@@ -64,7 +64,7 @@ class TestGenaudioManifestAndCatalog(unittest.TestCase):
         m = hp.validate_manifest(manifest())
         self.assertEqual(m["id"], "genaudio")
         self.assertTrue(m["gpu_handoff"])
-        self.assertEqual(len(m["models"]), 8)
+        self.assertEqual(len(m["models"]), 9)
         self.assertEqual({x["pool"] for x in m["models"]}, {"audio-gen"})
         stable = next(x for x in m["models"] if x["id"] == "stable-audio-open-1.0")
         self.assertIs(stable["starter"], True)
@@ -79,7 +79,7 @@ class TestGenaudioManifestAndCatalog(unittest.TestCase):
         self.assertEqual(len(m["settings"]), 9)
         self.assertEqual({x["id"] for x in m["agents"]}, {"lead", "gamedev", "generator", "finisher", "prompter"})
         self.assertEqual({x["id"] for x in m["stacks"]}, {"genaudio", "genaudio-game-team"})
-        self.assertEqual([x["id"] for x in m["runtime_installer"]["profiles"]], ["core", "stable-audio", "kokoro", "all"])
+        self.assertEqual([x["id"] for x in m["runtime_installer"]["profiles"]], ["core", "stable-audio", "kokoro", "stable-audio-3", "all"])
 
     def test_dotted_model_paths_and_traversal_guards(self):
         m = manifest()
@@ -134,7 +134,7 @@ class TestGenaudioManifestAndCatalog(unittest.TestCase):
             hp.install(str(GENAUDIO_DIR), ws, local=True)
             audio = hp.get_plugin_models("audio-gen", ws)
             three_d = hp.get_plugin_models("3d-gen", HARNESS_ROOT, include_catalog_fallback=True)
-            self.assertEqual(len(audio), 8)
+            self.assertEqual(len(audio), 9)
             self.assertEqual(len(three_d), 9)
             self.assertFalse({m["id"] for m in audio} & {m["id"] for m in three_d})
             self.assertFalse({m["id"] for m in audio} & {m["id"] for m in hs.BUILTIN_LOCAL_MODELS})
@@ -217,6 +217,10 @@ class TestGenaudioLifecycle(unittest.TestCase):
                 if profile == "stable-audio":
                     self.assertTrue(any("torchsde" in line for line in logs))
                 self.assertEqual(hp.get_plugin_settings("genaudio")["GENAUDIO_LOCAL_PYTHON"], "")
+            logs = []
+            result = hp.run_plugin_runtime_installer("genaudio", profile="stable-audio-3", workspace=ws, log=logs.append, dry_run=True)
+            self.assertNotIn("python_path", result)
+            self.assertTrue(any("venv-sa3" in line for line in logs))
             fake_python = str(root / "venv" / "bin" / "python")
             script = hp.STORE_DIR / "genaudio" / "scripts" / "setup_local_runtime.py"
             script.write_text("import json\nprint('<<<HARNESS_RUNTIME_JSON>>>' + json.dumps(" + repr({"ok": True, "python_path": fake_python}) + ") + '<<<END_HARNESS_RUNTIME_JSON>>>')\n")
@@ -224,6 +228,28 @@ class TestGenaudioLifecycle(unittest.TestCase):
             self.assertTrue(result["ok"])
             self.assertEqual(result["saved_setting"], "GENAUDIO_LOCAL_PYTHON")
             self.assertEqual(hp.get_plugin_settings("genaudio")["GENAUDIO_LOCAL_PYTHON"], fake_python)
+
+    def test_downloading_a_model_installs_its_runtime_once(self):
+        with plugin_workspace() as (_, ws):
+            model = {"plugin_id": "genaudio", "backend": "kokoro"}
+            with mock.patch.object(hp, "run_plugin_runtime_installer") as installer:
+                self.assertEqual(hp.ensure_model_runtime(model), "")  # plugin not installed yet
+                hp.install(str(GENAUDIO_DIR), ws, local=True)
+                self.assertEqual(hp.ensure_model_runtime(model), "kokoro")
+                installer.assert_called_once_with("genaudio", "kokoro", log=None, cancel=None)
+                ready = hp.STORE_DIR / "genaudio" / ".runtime" / "ready"
+                ready.mkdir(parents=True)
+                (ready / "kokoro").touch()
+                self.assertEqual(hp.ensure_model_runtime(model), "")
+                installer.assert_called_once()
+
+    def test_every_bundled_model_maps_to_a_runtime_profile(self):
+        for plugin in ("genaudio", "gen3d"):
+            data = json.loads((GENAUDIO_DIR.parent / plugin / "harness-plugin.json").read_text())
+            profiles = {p["id"] for p in data["runtime_installer"]["profiles"]}
+            for model in data["models"]:
+                with self.subTest(model=model["id"]):
+                    self.assertIn(hp.model_runtime_profile({**model, "plugin_id": plugin})[1], profiles)
 
 
 class McpSession:
@@ -303,7 +329,7 @@ class TestGenaudioMcpServer(unittest.TestCase):
                 self.assertTrue(caps["byo"]["providers"]["elevenlabs"])
                 self.assertTrue(any("OOM" in w for w in caps["warnings"]))
                 models = client.call("list_audio_models")["models"]
-                self.assertEqual(len(models), 8)
+                self.assertEqual(len(models), 9)
                 self.assertTrue(next(m for m in models if m["id"] == stable["id"])["installed"])
                 self.assertEqual([m["id"] for m in client.call("list_audio_models", {"installed_only": True})["models"]], [stable["id"]])
                 for task in ("text-to-sfx", "text-to-music", "text-to-speech", "text-to-audio"):
@@ -567,8 +593,8 @@ class TestGuiSmoke(unittest.TestCase):
             parent = hg.QWidget()
             dlg = hg.ModelCatalogDialog(parent, initial_pool="audio-gen")
             self.assertEqual(dlg.pool_combo.currentData(), "audio-gen")
-            self.assertEqual(dlg.table.rowCount(), 8)
-            self.assertTrue(any("stable-audio-open-1.0" in dlg.table.item(i, 0).text() for i in range(8)))
+            self.assertEqual(dlg.table.rowCount(), 9)
+            self.assertTrue(any("stable-audio-open-1.0" in dlg.table.item(i, 0).text() for i in range(9)))
             dlg._set_plugin_default({"plugin_id": "genaudio", "id": "stable-audio-open-1.0"})
             self.assertEqual(hp.get_plugin_settings("genaudio")["GENAUDIO_DEFAULT_MODEL"], "stable-audio-open-1.0")
             dlg.deleteLater()

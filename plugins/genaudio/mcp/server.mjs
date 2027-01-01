@@ -56,9 +56,11 @@ export async function resolveExecutionTarget(requestedBackend,requestedProvider,
   // Local Only: no cloud upload unless the owner set GENAUDIO_BACKEND=byo. A tool call cannot opt in.
  const byoBlocked=(process.env.HARNESS_RUN_MODE||'').trim().toLowerCase()==='local'&&process.env.GENAUDIO_BACKEND!=='byo';
  if(byoBlocked&&backend==='byo')throw Error('BYO providers are disabled in Local Only mode. The owner can opt in by setting GENAUDIO_BACKEND=byo.');
- const local=getLocalAvailability(),byo=byoBlocked?{}:getByoAvailability();
- const autoByo=backend==='auto'&&byo[provider]&&!local.ready_via_worker&&!(local.ready_via_python&&models.some(m=>m.installed&&matches(m,task)));
- if(!modelId){const preferred=models.find(m=>m.id===(process.env.GENAUDIO_DEFAULT_MODEL||'audioldm2'));model=(preferred&&matches(preferred,task)&&(preferred.installed||local.ready_via_worker||backend==='byo'||autoByo)?preferred:null)||models.find(m=>m.installed&&matches(m,task))||models.find(m=>m.starter&&matches(m,task)&&!m.gated)||models.find(m=>m.starter&&matches(m,task));}
+ const shared=getLocalAvailability(),byo=byoBlocked?{}:getByoAvailability();
+ const runtimeFor=m=>m?.backend==='stable-audio-3'?getLocalAvailability(m.backend):shared;
+ const autoByo=backend==='auto'&&byo[provider]&&!shared.ready_via_worker&&!models.some(m=>m.installed&&matches(m,task)&&runtimeFor(m).ready_via_python);
+ if(!modelId){const preferred=models.find(m=>m.id===(process.env.GENAUDIO_DEFAULT_MODEL||'audioldm2'));model=(preferred&&matches(preferred,task)&&(preferred.installed||shared.ready_via_worker||backend==='byo'||autoByo)?preferred:null)||models.find(m=>m.installed&&matches(m,task))||models.find(m=>m.starter&&matches(m,task)&&!m.gated)||models.find(m=>m.starter&&matches(m,task));}
+ const local=runtimeFor(model);
  const ready=Boolean(model&&(local.ready_via_worker||(local.ready_via_python&&model.installed)));
  const resolved=backend==='auto'?(ready?'local':byo[provider]?'byo':'local'):backend;
  if(resolved==='byo'){if(!byo[provider])throw Error(`Configure the ${provider} provider in Harness plugin settings.`);return {backend:'byo',provider,model_id:modelId||model?.id,model_backend:model?.backend};}

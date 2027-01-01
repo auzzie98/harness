@@ -76,7 +76,7 @@ class TestGen3dManifestAndCatalog(unittest.TestCase):
         self.assertIsNotNone(inst)
         self.assertEqual(inst["script"], "scripts/setup_local_runtime.py")
         self.assertEqual(inst["setting_key"], "GEN3D_LOCAL_PYTHON")
-        self.assertEqual([p["id"] for p in inst["profiles"]], ["hunyuan3d", "triposr", "trellis", "stable-fast"])
+        self.assertEqual([p["id"] for p in inst["profiles"]], ["hunyuan3d", "triposr", "trellis", "stable-fast", "triposg"])
         by_id = {m["id"]: m for m in manifest["models"]}
         for mid in ("sf3d", "spar3d"):
             self.assertTrue(by_id[mid]["gated"])
@@ -822,7 +822,7 @@ class TestGuiSmoke(unittest.TestCase):
                 sdlg = hg.PluginSettingsDialog(parent, plugin)
                 self.assertTrue(sdlg.warning_label.isHidden())
                 self.assertIsNotNone(sdlg.runtime_profile_combo)
-                self.assertEqual(sdlg.runtime_profile_combo.count(), 4)
+                self.assertEqual(sdlg.runtime_profile_combo.count(), 5)
                 self.assertIsNotNone(sdlg.btn_runtime_install)
                 # Uncheck GPU handoff -> amber warning visible
                 sdlg.widgets["GEN3D_GPU_HANDOFF"].setChecked(False)

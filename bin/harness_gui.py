@@ -2872,7 +2872,17 @@ class _PluginModelDownloadThread(_ModelDownloadThread):
         except Exception as exc:
             ok, self._last_message = False, str(exc) or type(exc).__name__
         if ok:
-            self.finished_result.emit(True, "Download complete.")
+            message = "Download complete."
+            try:
+                if hp.model_runtime_profile(self.model)[0]:
+                    self._on_status("Installing what this model needs to run (can take several minutes)...")
+                    if hp.ensure_model_runtime(self.model, log=self._on_status, cancel=self._cancel):
+                        message = "Download complete. The model is ready to use."
+            except Exception as exc:
+                message = f"Downloaded, but its dependencies failed to install: {str(exc) or type(exc).__name__}"
+                self.finished_result.emit(False, message)
+                return
+            self.finished_result.emit(True, message)
         elif self._cancel.is_set():
             self.finished_result.emit(False, "Download cancelled.")
         else:

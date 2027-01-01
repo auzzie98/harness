@@ -4148,6 +4148,17 @@ def inspect_hf_plugin_model(model: dict, token: str = "") -> dict:
             "all_verified": all(f["verified"] for f in files)}
 
 
+def install_model_runtime(model: dict) -> None:
+    """Install a downloaded 3D/audio model's dependencies."""
+    import harness_plugins as hp
+    try:
+        if hp.model_runtime_profile(model)[0]:
+            print("Checking what this model needs to run...")
+            hp.ensure_model_runtime(model, log=print)
+    except (OSError, ValueError) as exc:
+        print(f"Dependencies failed to install: {exc}")
+
+
 def download_plugin_model(model: dict, models_dir: Path, *, confirmed: bool = False,
                           progress_cb=None, cancel_event=None, status_cb=None) -> bool:
     report = status_cb or print
@@ -4660,7 +4671,9 @@ def run_model_installer_menu(
             if raw == "p":
                 pool_index = (pool_index + 1) % (len(pools) + 1)
             elif raw.isdecimal() and len(raw) <= 9 and 1 <= int(raw) <= len(pool["models"]):
-                download_plugin_model(pool["models"][int(raw) - 1], models_dir)
+                chosen_model = pool["models"][int(raw) - 1]
+                if download_plugin_model(chosen_model, models_dir):
+                    install_model_runtime(chosen_model)
                 pause_enter()
             continue
         badges: dict[str, str] = {}

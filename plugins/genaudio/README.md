@@ -10,6 +10,7 @@ Node.js 18+; the MCP server has zero external npm dependencies. Python ML depend
 harness plugins setup-runtime genaudio --profile core
 harness plugins setup-runtime genaudio --profile stable-audio
 harness plugins setup-runtime genaudio --profile kokoro
+harness plugins setup-runtime genaudio --profile stable-audio-3
 harness plugins setup-runtime genaudio --profile all
 ```
 
@@ -17,11 +18,14 @@ The GUI exposes the same profiles under Plugins → Audio Generator → Configur
 
 Accept the Stable Audio Open license on Hugging Face and supply **HF_TOKEN** through the normal Harness model downloader before downloading its gated repository. Weights belong in `<HARNESS_MODELS_DIR>/plugins/audio-gen/<model-id>/`. Workers load installed weights locally; the runtime installer does not download weights. Review each model license before commercial use.
 
+`stable-audio-3` installs into its own `venv-sa3` (torch 2.7.1, transformers 5), so `all` does not include it. Accept the terms for `stabilityai/stable-audio-3-small-sfx` on Hugging Face before downloading. It makes 44.1 kHz stereo up to 120 s, and ignores `negative_prompt` at its fixed guidance of 1.
+
 ## Local models
 
 | Model | Task | GiB | VRAM | License | Gated |
 | --- | --- | --- | --- | --- | --- |
 | `stable-audio-open-1.0` | text-to-audio | 4.95 | ~8-12 GiB VRAM | Stability AI Community | Yes |
+| `stable-audio-3-small-sfx` | text-to-sfx | 3.25 | ~2-4 GiB VRAM (CPU OK) | Stability AI Community + Gemma Terms | Yes |
 | `audioldm2` | text-to-sfx | 4.17 | ~6-8 GiB VRAM | CC-BY-NC-SA-4.0 | No |
 | `musicgen-stereo-small` | text-to-music | 1.14 | ~4-6 GiB VRAM | CC-BY-NC-4.0 | No |
 | `kokoro-82m` | text-to-speech | 0.31 | ~1-2 GiB VRAM (CPU OK) | Apache-2.0 | No |

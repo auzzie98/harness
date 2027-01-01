@@ -38,6 +38,10 @@
         "label": "Kokoro-82M TTS (Lightweight / fastest speech & dialogue, CPU or GPU)"
       },
       {
+        "id": "stable-audio-3",
+        "label": "Stable Audio 3 Small SFX (separate venv, not part of All \u2014 gated HF repo)"
+      },
+      {
         "id": "all",
         "label": "All Audio Profiles (Core + Stable Audio + Kokoro)"
       }
@@ -108,6 +112,7 @@
       "default": "audioldm2",
       "options": [
         "stable-audio-open-1.0",
+        "stable-audio-3-small-sfx",
         "audioldm2",
         "musicgen-stereo-small",
         "musicgen-small",
@@ -185,6 +190,36 @@
         "vae/diffusion_pytorch_model.safetensors"
       ],
       "label": "stable-audio-open-1.0",
+      "pool": "audio-gen",
+      "pool_label": "Audio Generation",
+      "hf_revision": "main"
+    },
+    {
+      "id": "stable-audio-3-small-sfx",
+      "hf_repo": "stabilityai/stable-audio-3-small-sfx",
+      "size_gib": 3.25,
+      "min_vram_gib": 4,
+      "vram_hint": "~2-4 GiB VRAM (CPU OK)",
+      "task": "text-to-sfx",
+      "backend": "stable-audio-3",
+      "starter": false,
+      "gated": true,
+      "license": "Stability AI Community + Gemma Terms",
+      "hf_files": [
+        "model_config.json",
+        "model.safetensors",
+        "t5gemma-b-b-ul2/config.json",
+        "t5gemma-b-b-ul2/generation_config.json",
+        "t5gemma-b-b-ul2/model.safetensors",
+        "t5gemma-b-b-ul2/special_tokens_map.json",
+        "t5gemma-b-b-ul2/tokenizer.json",
+        "t5gemma-b-b-ul2/tokenizer.model",
+        "t5gemma-b-b-ul2/tokenizer_config.json",
+        "LICENSE.md",
+        "LICENSE_GEMMA.md",
+        "NOTICE"
+      ],
+      "label": "stable-audio-3-small-sfx",
       "pool": "audio-gen",
       "pool_label": "Audio Generation",
       "hf_revision": "main"

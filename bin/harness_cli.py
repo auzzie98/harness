@@ -6667,6 +6667,7 @@ PLUGINS_USAGE = """Usage: harness plugins <command>
                                         Reset settings or edit values (empty secret removes it)
   setup-runtime <id> [--profile <name>] [--dry-run]
                                         Install or repair a plugin's isolated local runtime
+  setup-runtime <id> --downloaded       Install what your downloaded 3D/audio models need
   uninstall <id> [--force]              Remove a plugin (edited files are backed up)
   add-model <gen3d|genaudio> --id ID --backend B --task T (--from DIR | --repo OWNER/NAME)
                                         Add your own 3D or audio model (add-model -h for more)
@@ -6850,6 +6851,21 @@ def _setup_plugin_runtime(pid: str, profile: str = "", *, dry_run: bool = False)
         for warn in result.get("warnings") or []:
             hs.notice(f"WARNING: {_strip_control(str(warn))}")
     return 0
+
+
+def _setup_downloaded_runtimes(pid: str, *, dry_run: bool = False) -> int:
+    """Install the runtime profiles needed by the models already on disk."""
+    models_dir = get_models_dir(load_env_vars())
+    try:
+        needed = sorted({hp.model_runtime_profile(m)[1]
+                         for pool in hp.get_plugin_model_pools() for m in pool["models"]
+                         if hp.model_runtime_profile(m)[0] == pid and hs.is_plugin_model_installed(m, models_dir)})
+    except (OSError, ValueError) as exc:
+        hs.notice(f"ERROR: {_strip_control(str(exc))}", file=sys.stderr)
+        return 1
+    if not needed:
+        print(f"No downloaded models for '{pid}'.")
+    return max([_setup_plugin_runtime(pid, profile, dry_run=dry_run) for profile in needed] or [0])
 
 
 def _configure_plugin_menu(plugin: dict) -> None:
@@ -7077,6 +7093,8 @@ def _handle_plugins_command(rest: list[str], assume_yes: bool = False) -> int:
             return 0
         args = ["list"]
     sub = args[0].strip().lower()
+    if sub == "setup-runtime" and "--downloaded" in flags:
+        return _setup_downloaded_runtimes(args[1] if len(args) == 2 else "", dry_run="--dry-run" in flags)
     if sub == "setup-runtime":
         command = [a for a in rest if a != "--dry-run"]
         profile = ""

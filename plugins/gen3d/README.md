@@ -15,12 +15,24 @@ Includes headless Blender post-processing to normalize scale, place the mesh bas
 - Optional: **Blender** for `postprocess_game_asset`, `create_textured_prop_in_blender`, and gated `open_blender_live_view`.
 - Optional: **Python + PyTorch/CUDA** isolated runtime installed right inside the plugin (`~/.config/opencode/harness-plugins/gen3d/.runtime/venv`) — no changes to Harness core.
 
+### Dependencies install with the model
+
+Downloading a 3D or audio model in Harness also installs the runtime that model needs. For models downloaded earlier:
+
+```sh
+harness plugins setup-runtime gen3d --downloaded
+harness plugins setup-runtime genaudio --downloaded
+```
+
+Each 3D profile has its own environment (`.runtime/venv-<profile>`) because their torch and library versions conflict. TRELLIS uses Python 3.11, which `uv` provides. Expect several GB per profile.
+
 ### One-Click Isolated Local Runtime Installer
 
 - **GUI:** **Settings → Plugins → 3D Model Generator → Configure… → Local 3D Python Runtime** → pick a profile → **Install / Repair Local Runtime**
 - **CLI:**
   ```sh
   harness plugins setup-runtime gen3d --profile hunyuan3d    # recommended, no nvcc needed
+  harness plugins setup-runtime gen3d --profile triposg      # TripoSG, no nvcc needed
   harness plugins setup-runtime gen3d --profile triposr      # fastest / lightest, no nvcc needed
   harness plugins setup-runtime gen3d --profile trellis      # full extensions require CUDA toolkit (nvcc)
   harness plugins setup-runtime gen3d --profile stable-fast  # SF3D + SPAR3D (requires nvcc + gated HF license/HF_TOKEN)

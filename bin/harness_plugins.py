@@ -737,11 +737,13 @@ MEDIA_BACKENDS = {
         "hunyuan3d": (("image-to-3d",), ("hunyuan3d-dit*", "hunyuan3d-vae*")),
         "trellis": (("image-to-3d", "text-to-3d"), ("pipeline.json",)),
         "triposr": (("image-to-3d",), ("model.ckpt", "config.yaml")),
+        "triposg": (("image-to-3d",), ("model_index.json",)),
         "sf3d": (("image-to-3d",), ("model.safetensors", "config.yaml")),
         "spar3d": (("image-to-3d",), ("model.safetensors", "config.yaml")),
     },
     "genaudio": {
         "stable-audio": (("text-to-audio", "text-to-sfx", "text-to-music"), ("model_index.json",)),
+        "stable-audio-3": (("text-to-sfx", "text-to-music"), ("model_config.json", "model.safetensors", "t5gemma-b-b-ul2/*")),
         "audioldm2": (("text-to-sfx", "text-to-music"), ("model_index.json",)),
         "musicgen": (("text-to-music",), ("config.json",)),
         "bark": (("text-to-speech",), ("config.json",)),
@@ -1501,12 +1503,19 @@ def _write_wrapper(root: Path, name: str, target: str) -> None:
         _atomic_write(bin_dir / name, f'#!/bin/sh\nexec {shlex.quote(target)} "$@"\n', 0o755)
 
 
+def _runtime_artifacts(runtime: Path) -> list[str]:
+    """Managed entries of a plugin's .runtime folder that survive updates."""
+    fixed = ["repos", "mcp", "ready", "legacy-venv-profile"]
+    found = [p.name for pattern in ("venv*", "runtime-info*.json") for p in runtime.glob(pattern)]
+    return fixed + sorted(found)
+
+
 def _provision(entry: dict, previous_root: Optional[Path], cancel=None, progress: Optional[Callable] = None,
                log: Optional[Callable] = None) -> None:
     root = STORE_DIR / entry["id"]
     # Move only managed top-level artifacts; internal venv links must survive.
     if previous_root and (previous_root / ".runtime").is_dir() and not (previous_root / ".runtime").is_symlink():
-        for name in ("venv", "repos", "mcp", "runtime-info.json"):
+        for name in _runtime_artifacts(previous_root / ".runtime"):
             old = previous_root / ".runtime" / name
             if not old.exists() and not old.is_symlink():
                 continue
@@ -1988,7 +1997,40 @@ def run_plugin_runtime_installer(
     if not dry_run and setting_key and isinstance(python_path, str) and python_path.strip():
         set_plugin_settings(pid, {setting_key: python_path.strip()})
         result["saved_setting"] = setting_key
+    if not dry_run and selected:
+        marker = runtime_dir / "ready" / selected
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.touch()
     return result
+
+
+# Which runtime profile each bundled 3D/audio model family needs.
+MODEL_RUNTIME_PROFILES = {
+    "gen3d": {"hunyuan3d": "hunyuan3d", "triposr": "triposr", "trellis": "trellis", "triposg": "triposg",
+              "sf3d": "stable-fast", "spar3d": "stable-fast", "sdxl-turbo": "hunyuan3d"},
+    "genaudio": {"stable-audio": "stable-audio", "stable-audio-3": "stable-audio-3", "audioldm2": "core",
+                 "musicgen": "core", "bark": "core", "kokoro": "kokoro"},
+}
+
+
+def model_runtime_profile(model: dict) -> tuple[str, str]:
+    """(plugin id, profile) a model needs, or ("", "") when it needs none."""
+    pid = model.get("plugin_id") or model.get("plugin") or ""
+    profile = MODEL_RUNTIME_PROFILES.get(pid, {}).get(model.get("backend"), "")
+    return (pid, profile) if profile else ("", "")
+
+
+def ensure_model_runtime(model: dict, *, log: Optional[Callable[[str], None]] = None, cancel=None) -> str:
+    """Install the dependencies a model needs if they are missing; return the profile installed."""
+    pid, profile = model_runtime_profile(model)
+    if not pid or pid not in load_registry()["plugins"]:
+        return ""
+    ready = STORE_DIR / pid / ".runtime" / "ready"
+    # SDXL Turbo runs inside whichever 3D runtime exists.
+    if (ready / profile).exists() or (model.get("backend") == "sdxl-turbo" and ready.is_dir() and any(ready.iterdir())):
+        return ""
+    run_plugin_runtime_installer(pid, profile, log=log, cancel=cancel)
+    return profile
 
 
 def resolve_source_preview(source: str, workspace: Optional[Path] = None) -> dict:
@@ -2099,7 +2141,7 @@ def _deploy(spec: dict, ws: Path, registry: dict, previous: Optional[dict], prog
                 _say(log or print, f"WARNING: Rollback could not restore plugin secrets: {exc}")
             try:
                 # Put moved runtimes back before rolling the install back.
-                for name in ("venv", "repos", "mcp", "runtime-info.json"):
+                for name in _runtime_artifacts(root / ".runtime"):
                     artifact = root / ".runtime" / name
                     saved = old_root / ".runtime" / name
                     if (artifact.exists() or artifact.is_symlink()) and old_root.is_dir() \

@@ -47,20 +47,31 @@ export async function checkModelInstalled(model) {
   return { installed: missing.length === 0, model_dir: modelDir, missing_files: missing };
 }
 
-function getManagedVenvPython() {
+const BACKEND_PROFILES = {
+  hunyuan3d: 'hunyuan3d', triposr: 'triposr', trellis: 'trellis', triposg: 'triposg',
+  sf3d: 'stable-fast', spar3d: 'stable-fast',
+};
+
+// Each runtime profile has its own venv; `venv` is the shared one from earlier installs.
+function getManagedVenvPython(backend) {
   const runtimeDir = (process.env.GEN3D_RUNTIME_DIR || '').trim();
   if (!runtimeDir) return null;
-  const rel = process.platform === 'win32' ? path.join('venv', 'Scripts', 'python.exe') : path.join('venv', 'bin', 'python');
-  return path.join(path.resolve(runtimeDir), rel);
+  const rel = process.platform === 'win32' ? path.join('Scripts', 'python.exe') : path.join('bin', 'python');
+  const python = (venv) => path.join(path.resolve(runtimeDir), venv, rel);
+  const own = BACKEND_PROFILES[backend] && python(`venv-${BACKEND_PROFILES[backend]}`);
+  return own && existsSync(own) ? own : python('venv');
 }
 
-function findPython() {
+function findPython(backend) {
   const configured = (process.env.GEN3D_LOCAL_PYTHON || '').trim();
-  if (configured) {
+  const runtimeDir = (process.env.GEN3D_RUNTIME_DIR || '').trim();
+  // The installer saves its own venv in this setting; only a user's Python overrides the per-model choice.
+  const managedSetting = configured && runtimeDir && path.resolve(configured).startsWith(path.resolve(runtimeDir) + path.sep);
+  if (configured && !(managedSetting && backend)) {
     const ok = existsSync(configured);
     return { command: configured, configured: true, managed: false, available: ok };
   }
-  const managed = getManagedVenvPython();
+  const managed = getManagedVenvPython(backend);
   if (managed && existsSync(managed)) {
     return { command: managed, configured: false, managed: true, available: true };
   }
@@ -86,8 +97,11 @@ export function getLocalAvailability() {
       workerError = err.message;
     }
   }
-  const python = findPython();
-  const managedVenvPath = getManagedVenvPython();
+  // Without a model in hand, report whichever managed venv exists.
+  const runtimeDir = (process.env.GEN3D_RUNTIME_DIR || '').trim();
+  const backend = Object.keys(BACKEND_PROFILES).find((b) => runtimeDir && getManagedVenvPython(b) !== getManagedVenvPython());
+  const python = findPython(backend);
+  const managedVenvPath = getManagedVenvPython(backend);
   const modelsRoot = getModelsRoot();
   return {
     worker_url_present: Boolean(rawWorker),
@@ -227,7 +241,7 @@ async function runViaHttpWorker(rawUrl, opts) {
 }
 
 async function runViaPythonWorker(opts) {
-  const python = findPython();
+  const python = findPython(opts.model_backend);
   if (!python.available || !python.command) {
     throw Error(
       'No Python interpreter found for local 3D generation. Set GEN3D_LOCAL_PYTHON to a venv with PyTorch/CUDA and 3D dependencies, configure GEN3D_LOCAL_WORKER_URL, or switch GEN3D_BACKEND=byo.'

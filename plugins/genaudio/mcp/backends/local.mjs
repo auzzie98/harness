@@ -10,8 +10,10 @@ const script=fileURLToPath(new URL('../local_worker.py',import.meta.url));
 export function getModelsRoot(){return process.env.HARNESS_MODELS_DIR ? path.join(path.resolve(process.env.HARNESS_MODELS_DIR),'plugins','audio-gen') : null;}
 export function resolveModelDir(id){if(!/^[a-z0-9][a-z0-9-]*(?:\.[a-z0-9][a-z0-9-]*)*$/.test(id || '')) throw Error('Invalid model ID.');return getModelsRoot() ? path.join(getModelsRoot(),id) : null;}
 export async function checkModelInstalled(model){const dir=resolveModelDir(model.id),missing=[];for(const f of model.hf_files){try{const s=await stat(path.join(dir || '/nonexistent',f));if(!dir || !s.isFile() || !s.size)missing.push(f);}catch{missing.push(f);}}return {installed:!missing.length,model_dir:dir,missing_files:missing};}
-function managedPython(){return process.env.GENAUDIO_RUNTIME_DIR ? path.join(process.env.GENAUDIO_RUNTIME_DIR,'venv',process.platform==='win32'?'Scripts/python.exe':'bin/python') : null;}
-export function findPython(){const configured=process.env.GENAUDIO_LOCAL_PYTHON;const managed=managedPython();for(const command of [configured,managed,'python3','python'].filter(Boolean)){const p=spawnSync(command,['--version'],{shell:false,timeout:4000,stdio:'ignore',windowsHide:true,env:sanitizedChildEnv()});if(p.status===0)return {command,available:true,configured:command===configured,managed:command===managed};if(command===configured)return {command,available:false,configured:true,managed:false};}return {command:null,available:false};}
+function managedPython(venv='venv'){return process.env.GENAUDIO_RUNTIME_DIR ? path.join(process.env.GENAUDIO_RUNTIME_DIR,venv,process.platform==='win32'?'Scripts/python.exe':'bin/python') : null;}
+// Stable Audio 3 only runs from its own venv; the configured and system Pythons cannot load it.
+export function findPython(backend){
+  if(backend==='stable-audio-3'){const command=managedPython('venv-sa3');return command&&existsSync(command)?{command,available:true,configured:false,managed:true}:{command:null,available:false};}const configured=process.env.GENAUDIO_LOCAL_PYTHON;const managed=managedPython();for(const command of [configured,managed,'python3','python'].filter(Boolean)){const p=spawnSync(command,['--version'],{shell:false,timeout:4000,stdio:'ignore',windowsHide:true,env:sanitizedChildEnv()});if(p.status===0)return {command,available:true,configured:command===configured,managed:command===managed};if(command===configured)return {command,available:false,configured:true,managed:false};}return {command:null,available:false};}
 const torchProbes = new Map();
 function pythonReady(py) {
  if (!py.available) return false;
@@ -23,11 +25,11 @@ function pythonReady(py) {
  torchProbes.set(py.command, {ready,at:Date.now()});
  return ready;
 }
-export function getLocalAvailability(){let url=null,error=null;try{if(process.env.GENAUDIO_LOCAL_WORKER_URL)url=validateEndpointUrl(process.env.GENAUDIO_LOCAL_WORKER_URL,'GENAUDIO_LOCAL_WORKER_URL');}catch(e){error=e.message;}const py=findPython(),managed=managedPython();return {worker_url:url,worker_url_error:error,python:py,python_available:py.available,managed_venv_path:managed,managed_venv_installed:Boolean(managed&&existsSync(managed)),setup_command:'harness plugins setup-runtime genaudio --profile core',models_root:getModelsRoot(),ready_via_worker:Boolean(url),ready_via_python:pythonReady(py)&&existsSync(script)};}
+export function getLocalAvailability(backend){let url=null,error=null;try{if(process.env.GENAUDIO_LOCAL_WORKER_URL)url=validateEndpointUrl(process.env.GENAUDIO_LOCAL_WORKER_URL,'GENAUDIO_LOCAL_WORKER_URL');}catch(e){error=e.message;}const py=findPython(backend),managed=managedPython(backend==='stable-audio-3'?'venv-sa3':'venv');return {worker_url:url,worker_url_error:error,python:py,python_available:py.available,managed_venv_path:managed,managed_venv_installed:Boolean(managed&&existsSync(managed)),setup_command:'harness plugins setup-runtime genaudio --profile '+(backend==='stable-audio-3'?backend:'core'),models_root:getModelsRoot(),ready_via_worker:Boolean(url),ready_via_python:pythonReady(py)&&existsSync(script)};}
 async function localGeneration(opts){
   opts.signal?.throwIfAborted();
   if(process.env.GENAUDIO_LOCAL_WORKER_URL){const base=validateEndpointUrl(process.env.GENAUDIO_LOCAL_WORKER_URL);const {onProgress,signal,...payload}=opts;const r=await request(base+'/generate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({...payload,backend:opts.model_backend,model_dir:resolveModelDir(opts.model_id)}),signal});return consumeAudioResponse(r,{...opts,allow_local_path:true},{},base);}
-  const py=findPython();if(!py.available)throw Error('Install runtime: harness plugins setup-runtime genaudio --profile core');
+  const py=findPython(opts.model_backend);if(!py.available)throw Error('Install runtime: harness plugins setup-runtime genaudio --profile '+(opts.model_backend==='stable-audio-3'?opts.model_backend:'core'));
   await mkdir(path.dirname(opts.output_path),{recursive:true});
   return new Promise((resolve,reject)=>{
     let result,error,stderr='',timedOut=false,aborted=false,force;

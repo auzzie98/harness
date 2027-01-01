@@ -50,11 +50,25 @@ CORE_PACKAGES = [
     "onnxruntime",
 ]
 
+TORCH_26 = ["torch==2.6.0", "torchvision==0.21.0"]
+
 PROFILES = {
+    "triposg": {
+        "repo_url": "https://github.com/VAST-AI-Research/TripoSG.git",
+        "commit": "a2fce33522cebc080247ad35ab811aeeedc19581",
+        "repo_dir": "TripoSG",
+        "torch_packages": TORCH_26,
+        "extra_packages": ["peft", "jaxtyping", "typeguard", "pymeshlab", "tqdm"],
+        "pth_name": "harness_gen3d_triposg.pth",
+        "check_module": "triposg",
+        "probe_import": "triposg.pipelines.pipeline_triposg",
+        "needs_nvcc": False,
+    },
     "hunyuan3d": {
         "repo_url": "https://github.com/Tencent/Hunyuan3D-2.git",
         "commit": "f8db63096c8282cb27354314d896feba5ba6ff8a",
         "repo_dir": "Hunyuan3D-2",
+        "torch_packages": TORCH_26,
         "extra_packages": ["pygltflib", "pymeshlab", "xatlas", "tqdm"],
         "pth_name": "harness_gen3d_hunyuan3d.pth",
         "check_module": "hy3dgen",
@@ -65,7 +79,11 @@ PROFILES = {
         "repo_url": "https://github.com/VAST-AI-Research/TripoSR.git",
         "commit": "107cefdc244c39106fa830359024f6a2f1c78871",
         "repo_dir": "TripoSR",
-        "extra_packages": ["imageio", "tqdm"],
+        "torch_packages": TORCH_26,
+        "extra_packages": ["imageio", "tqdm", "setuptools<81", "wheel", "pybind11", "scikit-build-core"],
+        "no_build_isolation_packages": [
+            "git+https://github.com/tatsy/torchmcubes.git@a9ac95aa329957ba646e7bb057f825f5dfa77f38",
+        ],
         "pth_name": "harness_gen3d_triposr.pth",
         "check_module": "tsr",
         "probe_import": "tsr.system",
@@ -75,7 +93,14 @@ PROFILES = {
         "repo_url": "https://github.com/microsoft/TRELLIS.git",
         "commit": "193e0502b5cb3eb5997ec457d5340e95d09b158e",
         "repo_dir": "TRELLIS",
+        "torch_packages": ["torch==2.4.0", "torchvision==0.19.0"],
+        "python": "3.11",  # spconv has no wheels for newer Pythons
+        "cuda_wheel": "cu121",
+        "constraints": "constraints-trellis.txt",
         "extra_packages": [
+            "setuptools<81",
+            "wheel",
+            "ninja",
             "easydict",
             "plyfile",
             "imageio",
@@ -88,9 +113,15 @@ PROFILES = {
             "igraph",
             "git+https://github.com/EasternJournalist/utils3d.git@9a4eb15e4021b67b12c460c7057d642626897ec8",
         ],
-        "cuda_index_packages": ["xformers"],
-        "find_links_packages": [("kaolin", "https://nvidia-kaolin.s3.us-east-2.amazonaws.com/torch-2.6.0_cu124.html")],
-        "optional_packages": ["spconv-cu124"],
+        "cuda_index_packages": ["xformers==0.0.27.post2"],
+        "find_links_packages": [("kaolin==0.17.0", "https://nvidia-kaolin.s3.us-east-2.amazonaws.com/torch-2.4.0_cu121.html")],
+        "cuda_packages": ["spconv-cu120"],
+        # Compiled CUDA rasterizers used for texture baking.
+        "cuda_build_packages": [
+            "git+https://github.com/NVlabs/nvdiffrast.git@253ac4fcea7de5f396371124af597e6cc957bfae",
+            "git+https://github.com/JeffreyXiang/diffoctreerast.git@b09c20b84ec3aace4729e6e18a613112320eca3a",
+            "git+https://github.com/autonomousvision/mip-splatting.git@dda02ab5ecf45d6edb8c540d9bb65c7e451345a9#subdirectory=submodules/diff-gaussian-rasterization",
+        ],
         "pth_name": "harness_gen3d_trellis.pth",
         "check_module": "trellis",
         "probe_import": "trellis.pipelines",
@@ -353,9 +384,32 @@ def probe_runtime(
     return json.loads(proc.stdout.strip().splitlines()[-1])
 
 
+def profile_venv(runtime_dir: Path, profile_id: str, dry_run: bool) -> Path:
+    """Each profile gets its own venv; their torch and library pins conflict.
+
+    Installs made before this kept one shared `venv`, which stays with the profile
+    it was last built for so it is not downloaded again.
+    """
+    shared = runtime_dir / "venv"
+    owner_file = runtime_dir / "legacy-venv-profile"
+    owner = ""
+    try:
+        owner = owner_file.read_text(encoding="utf-8").strip()
+    except OSError:
+        try:
+            info = json.loads((runtime_dir / "runtime-info.json").read_text(encoding="utf-8"))
+            if info.get("ok") and venv_python_path(shared).is_file():
+                owner = str(info.get("profile") or "")
+                if owner and not dry_run:
+                    owner_file.write_text(owner + "\n", encoding="utf-8")
+        except (OSError, ValueError, AttributeError):
+            pass
+    return shared if owner == profile_id else runtime_dir / f"venv-{profile_id}"
+
+
 def install_runtime(runtime_dir: Path, profile_id: str, device: str, dry_run: bool) -> dict:
     spec = PROFILES[profile_id]
-    venv_dir = runtime_dir / "venv"
+    venv_dir = profile_venv(runtime_dir, profile_id, dry_run)
     repos_dir = runtime_dir / "repos"
     py_exe = venv_python_path(venv_dir)
     uv = detect_uv()
@@ -365,7 +419,7 @@ def install_runtime(runtime_dir: Path, profile_id: str, device: str, dry_run: bo
 
     use_cuda = (device == "cuda") or (device == "auto" and has_gpu)
     torch_index = (
-        "https://download.pytorch.org/whl/cu124"
+        f"https://download.pytorch.org/whl/{spec.get('cuda_wheel', 'cu124')}"
         if use_cuda
         else "https://download.pytorch.org/whl/cpu"
     )
@@ -408,9 +462,11 @@ def install_runtime(runtime_dir: Path, profile_id: str, device: str, dry_run: bo
         repos_dir.mkdir(parents=True, exist_ok=True)
 
     # 1. Create isolated venv
+    if spec.get("python") and not uv and not py_exe.is_file():
+        raise RuntimeError(f"Profile {profile_id} needs Python {spec['python']}; install uv so it can be provided.")
     if not py_exe.is_file():
         if uv:
-            run_cmd([uv, "venv", "--python", "3.12", str(venv_dir)], dry_run=dry_run)
+            run_cmd([uv, "venv", "--python", spec.get("python", "3.12"), str(venv_dir)], dry_run=dry_run)
         else:
             run_cmd([sys.executable, "-m", "venv", str(venv_dir)], dry_run=dry_run)
     else:
@@ -432,7 +488,7 @@ def install_runtime(runtime_dir: Path, profile_id: str, device: str, dry_run: bo
             allow_fail=allow_fail,
         )
 
-    pip_install((use_cuda and spec.get("torch_packages")) or ["torch", "torchvision"], ["--index-url", torch_index])
+    pip_install(spec.get("torch_packages") or ["torch", "torchvision"], ["--index-url", torch_index])
     # After the PyTorch index step: that index does not carry every pinned version.
     if use_cuda and spec.get("constraints"):
         constraint_args += ["-c", str(Path(__file__).resolve().with_name(spec["constraints"]))]
@@ -448,6 +504,12 @@ def install_runtime(runtime_dir: Path, profile_id: str, device: str, dry_run: bo
             rc = pip_install([fl_pkg], ["-f", fl_url], allow_fail=True)
             if rc != 0:
                 warnings.append(f"Optional package '{fl_pkg}' failed to install from {fl_url}; skipping.")
+    if use_cuda:
+        for package in spec.get("cuda_packages") or []:
+            pip_install([package])
+        if has_nvcc:
+            for package in spec.get("cuda_build_packages") or []:
+                pip_install([package], ["--no-build-isolation"])
     for opt_pkg in spec.get("optional_packages") or []:
         rc = pip_install([opt_pkg], allow_fail=True)
         if rc != 0:
