@@ -394,7 +394,7 @@
     },
     {
       "id": "gamedev",
-      "name": "plg-gen3d-gamedev",
+      "name": "3D Game Dev",
       "description": "Game developer specialist: defines asset dimensions, pivot, triangle budgets, LODs, engine export axes, and integrates finished assets into game scenes/code.",
       "mode": "subagent",
       "prompt": "agents/gen3d-gamedev.md",
@@ -408,7 +408,7 @@
     },
     {
       "id": "generator",
-      "name": "plg-gen3d-generator",
+      "name": "3D Generator",
       "description": "3D model generation specialist: checks backend capabilities and installed models, runs image-to-3D and text-to-3D jobs with GPU handoff awareness, and tracks job completion.",
       "mode": "primary",
       "prompt": "agents/gen3d-generator.md",
@@ -422,7 +422,7 @@
     },
     {
       "id": "finisher",
-      "name": "plg-gen3d-finisher",
+      "name": "3D Finisher",
       "description": "Game-asset finisher: normalizes raw generated meshes in headless Blender (scale, Z=0 base pivot, decimation, LODs, engine-axis exports) and opens gated Live View when enabled.",
       "mode": "subagent",
       "prompt": "agents/gen3d-finisher.md",
@@ -436,7 +436,7 @@
     },
     {
       "id": "prompter",
-      "name": "3D Gen Prompter",
+      "name": "3D Prompter",
       "description": "3D generation prompt architect: transforms rough ideas into crisp text-to-3D and 2-stage image-to-3D prompts with style, silhouette, material, and asset-budget details.",
       "mode": "primary",
       "prompt": "agents/gen3d-prompter.md",

@@ -19,18 +19,18 @@ Always pass **`wait_sec: 15`** to `get_job_status` instead of polling in a tight
 
 | Stage | Owner | Output | Gate to Advance |
 | --- | --- | --- | --- |
-| 1. Spec | `gamedev` (`plg-gen3d-gamedev`) | Asset spec (engine, height m, pivot, triangle budget, LODs, format, silhouette constraints) | Concrete target parameters locked |
-| 2. Generate | `generator` (`plg-gen3d-generator`) | Raw mesh (`glb`/`fbx`/`obj`) + `job_id` + warnings | `get_job_status` reports `succeeded` (or `create_textured_prop_in_blender` returns `ok`), file exists and is non-empty |
-| 3. Finish | `finisher` (`plg-gen3d-finisher`) | Normalized, decimated, engine-axis export + optional `LOD1`/`LOD2` | `postprocess_game_asset` succeeds; tris and dimensions match spec |
+| 1. Spec | `3D Game Dev` | Asset spec (engine, height m, pivot, triangle budget, LODs, format, silhouette constraints) | Concrete target parameters locked |
+| 2. Generate | `3D Generator` | Raw mesh (`glb`/`fbx`/`obj`) + `job_id` + warnings | `get_job_status` reports `succeeded` (or `create_textured_prop_in_blender` returns `ok`), file exists and is non-empty |
+| 3. Finish | `3D Finisher` | Normalized, decimated, engine-axis export + optional `LOD1`/`LOD2` | `postprocess_game_asset` succeeds; tris and dimensions match spec |
 | 4. Review | `reviewer` | Read-only check of spec compliance, file sizes, warnings, and integration diffs | No critical defects or missing LODs |
-| 5. Integrate | `gamedev` (or optional `plg-godot4-dev`) | Scene/code wiring referencing exported paths | Paths valid; unverified runtime checks noted |
+| 5. Integrate | `3D Game Dev` (or optional `Godot Dev`) | Scene/code wiring referencing exported paths | Paths valid; unverified runtime checks noted |
 
 ## Optional Peer Collaboration
 
 When these peer subagents are active in the session, you may hand off specialized work:
-- `plg-godot4-dev`: Godot 4 scene/material/collision integration.
-- `plg-blender-artist`: complex manual cleanup, UV repair, or kitbashing beyond automated decimation.
-- `plg-blender-lookdev`: studio turntable previews, Principled BSDF baking, or lighting checks.
+- `Godot Dev`: Godot 4 scene/material/collision integration.
+- `Blender Artist`: complex manual cleanup, UV repair, or kitbashing beyond automated decimation.
+- `Blender Lookdev`: studio turntable previews, Principled BSDF baking, or lighting checks.
 
 ## Operational Safeguards
 

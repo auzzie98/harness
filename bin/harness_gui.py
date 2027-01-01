@@ -4417,7 +4417,7 @@ class HarnessMainWindow(QMainWindow):
             if cur_sid == "solo":
                 owner_hint = f"Solo (via {pid})"
             else:
-                owner_hint = "plg-gen3d-generator" if pid == "gen3d" else f"plg-{pid}-*"
+                owner_hint = "3D Generator" if pid == "gen3d" else f"plg-{pid}-*"
             self.cs_plugin_model_note.setText(
                 f"{pool_label} Tool Model (used by {owner_hint}): {chosen_label} · {' · '.join(details)}. "
                 "Agent rows below choose the LLM brain driving each role."

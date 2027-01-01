@@ -48,7 +48,7 @@
   "agents": [
     {
       "id": "dev",
-      "name": "plg-godot4-dev",
+      "name": "Godot Dev",
       "description": "Godot 4 game development engineer: builds, launches/runs (plg-godot4_run_project), and verifies playable 2D/3D games with GDScript, scenes, starter assets, Godot MCP, and headless verification.",
       "mode": "primary",
       "prompt": "agents/godot4-dev.md",
@@ -86,7 +86,7 @@
     {
       "id": "godot4",
       "label": "Godot 4",
-      "short_desc": "Godot 4 Dev + Godot Prompter with MCP & headless verification",
+      "short_desc": "Godot Dev + Godot Prompter with MCP & headless verification",
       "default_agent": "dev",
       "active_agents": ["dev", "prompter", "session-trace"],
       "local_slots": 1
@@ -94,7 +94,7 @@
     {
       "id": "godot4-team",
       "label": "Godot 4 Team",
-      "short_desc": "Chief + Godot 4 Dev + Reviewer + Godot Prompter (optimal Godot multi-agent stack)",
+      "short_desc": "Chief + Godot Dev + Reviewer + Godot Prompter (optimal Godot multi-agent stack)",
       "default_agent": "chief-of-staff",
       "active_agents": ["chief-of-staff", "dev", "reviewer", "prompter", "session-trace"],
       "local_slots": 2

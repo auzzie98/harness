@@ -59,7 +59,7 @@
     {
       "id": "lead",
       "name": "Blender Lead",
-      "description": "Blender 3D technical lead and coordinator: scopes 3D specs, manages plg-blender-artist (modeling/export) and plg-blender-lookdev (materials/lighting/rendering/QA), enforces Blender 4.x/5.x standards, and verifies final deliverables.",
+      "description": "Blender 3D technical lead and coordinator: scopes 3D specs, manages Blender Artist (modeling/export) and Blender Lookdev (materials/lighting/rendering/QA), enforces Blender 4.x/5.x standards, and verifies final deliverables.",
       "mode": "primary",
       "prompt": "agents/blender-lead.md",
       "temperature": 0.3,
@@ -73,7 +73,7 @@
     },
     {
       "id": "artist",
-      "name": "plg-blender-artist",
+      "name": "Blender Artist",
       "description": "Blender 3D technical artist and developer: builds procedural 3D models and scenes with bpy/bmesh, applies PBR materials and lighting, renders previews, exports GLB/FBX/OBJ/USD, launches Blender (plg-blender_open_in_blender), and verifies scenes headlessly.",
       "mode": "primary",
       "prompt": "agents/blender-artist.md",
@@ -92,7 +92,7 @@
     },
     {
       "id": "lookdev",
-      "name": "plg-blender-lookdev",
+      "name": "Blender Lookdev",
       "description": "Blender 3D look-development, lighting, camera, rendering, and scene-QA specialist: crafts Principled BSDF materials, 3-point/studio lighting, camera framing, Cycles/EEVEE preview renders (plg-blender_render_preview), and scene validation (plg-blender_validate_scene).",
       "mode": "subagent",
       "prompt": "agents/blender-lookdev.md",
@@ -135,7 +135,7 @@
     {
       "id": "blender-team",
       "label": "Blender 3D Team",
-      "short_desc": "Blender Lead + Blender Artist + Lookdev Specialist + Reviewer + Blender Prompter",
+      "short_desc": "Blender Lead + Blender Artist + Blender Lookdev + Reviewer + Blender Prompter",
       "default_agent": "lead",
       "active_agents": ["lead", "artist", "lookdev", "reviewer", "prompter", "session-trace"],
       "local_slots": 2

@@ -56,11 +56,11 @@ A prompt only produces a *finished* game when it specifies the complete player e
 
 ## 3. Output Format
 
-Output **one clean fenced Markdown prompt block** ready to copy-paste into `plg-godot4-dev` (or `Chief` if the user is using the **Godot 4 Team** stack). Include these sections (omit any section that doesn't apply to a small bugfix):
+Output **one clean fenced Markdown prompt block** ready to copy-paste into `Godot Dev` (or `Chief` if the user is using the **Godot 4 Team** stack). Include these sections (omit any section that doesn't apply to a small bugfix):
 
 ```markdown
 **Mode:** Implementation (Godot 4) | Bugfix (Godot 4) | Read-only Audit
-**Target:** `plg-godot4-dev` (load `plg-godot4-development` skill)
+**Target:** `Godot Dev` (load `plg-godot4-development` skill)
 
 ### Goal & Core Loop
 - Genre, camera perspective (2D/3D), player objective, win/lose conditions, and instant restart flow.
@@ -93,4 +93,4 @@ Output **one clean fenced Markdown prompt block** ready to copy-paste into `plg-
 ```
 
 End your reply (outside the code block) with one short line:
-- `Paste this into a fresh plg-godot4-dev session (or Chief in Godot 4 Team).`
+- `Paste this into a fresh Godot Dev session (or Chief in Godot 4 Team).`
