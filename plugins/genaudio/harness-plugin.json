@@ -1,0 +1,613 @@
+{
+  "schema": 1,
+  "id": "genaudio",
+  "name": "Audio Generator",
+  "version": "1.0.0",
+  "description": "Local AI audio, music and speech with GPU handoff, five BYO providers, procedural UI synthesis and game audio finishing.",
+  "author": "Harness",
+  "license": "MIT",
+  "platforms": [
+    "linux",
+    "windows",
+    "darwin"
+  ],
+  "gpu_handoff": true,
+  "requires": [
+    {
+      "kind": "binary",
+      "name": "node",
+      "min_version": "18"
+    }
+  ],
+  "runtime_installer": {
+    "script": "scripts/setup_local_runtime.py",
+    "label": "Local Audio Python Runtime",
+    "description": "Creates an isolated audio ML venv inside the plugin runtime folder.",
+    "setting_key": "GENAUDIO_LOCAL_PYTHON",
+    "profiles": [
+      {
+        "id": "core",
+        "label": "Core Audio Suite (MusicGen + AudioLDM2 + Bark \u2014 Recommended, no nvcc needed)"
+      },
+      {
+        "id": "stable-audio",
+        "label": "Stable Audio Open 1.0 (44.1 kHz stereo SFX/music via diffusers \u2014 gated HF repo)"
+      },
+      {
+        "id": "kokoro",
+        "label": "Kokoro-82M TTS (Lightweight / fastest speech & dialogue, CPU or GPU)"
+      },
+      {
+        "id": "all",
+        "label": "All Audio Profiles (Core + Stable Audio + Kokoro)"
+      }
+    ]
+  },
+  "secrets": [
+    {
+      "key": "ELEVENLABS_API_KEY",
+      "prompt": "Optional BYO API key: ELEVENLABS_API_KEY",
+      "required": false
+    },
+    {
+      "key": "FAL_KEY",
+      "prompt": "Optional BYO API key: FAL_KEY",
+      "required": false
+    },
+    {
+      "key": "REPLICATE_API_TOKEN",
+      "prompt": "Optional BYO API key: REPLICATE_API_TOKEN",
+      "required": false
+    },
+    {
+      "key": "OPENAI_API_KEY",
+      "prompt": "Optional BYO API key: OPENAI_API_KEY",
+      "required": false
+    },
+    {
+      "key": "GENAUDIO_CUSTOM_API_KEY",
+      "prompt": "Optional BYO API key: GENAUDIO_CUSTOM_API_KEY",
+      "required": false
+    }
+  ],
+  "settings": [
+    {
+      "key": "GENAUDIO_BACKEND",
+      "label": "Backend",
+      "type": "select",
+      "default": "auto",
+      "options": [
+        "auto",
+        "local",
+        "byo"
+      ]
+    },
+    {
+      "key": "GENAUDIO_BYO_PROVIDER",
+      "label": "Byo Provider",
+      "type": "select",
+      "default": "elevenlabs",
+      "options": [
+        "elevenlabs",
+        "fal",
+        "replicate",
+        "openai",
+        "custom"
+      ]
+    },
+    {
+      "key": "GENAUDIO_BYO_BASE_URL",
+      "label": "Byo Base Url",
+      "type": "string",
+      "default": ""
+    },
+    {
+      "key": "GENAUDIO_DEFAULT_MODEL",
+      "label": "Default Model",
+      "type": "select",
+      "default": "audioldm2",
+      "options": [
+        "stable-audio-open-1.0",
+        "audioldm2",
+        "musicgen-stereo-small",
+        "musicgen-small",
+        "kokoro-82m",
+        "bark-small",
+        "audioldm2-music",
+        "musicgen-medium"
+      ]
+    },
+    {
+      "key": "GENAUDIO_DEFAULT_FORMAT",
+      "label": "Default Format",
+      "type": "select",
+      "default": "wav",
+      "options": [
+        "wav",
+        "ogg",
+        "mp3",
+        "flac"
+      ]
+    },
+    {
+      "key": "GENAUDIO_GPU_HANDOFF",
+      "label": "Gpu Handoff",
+      "type": "bool",
+      "default": true,
+      "warning_on_false": "WARNING: Keeping llama-server resident can cause CUDA OOM on <=16 GiB GPUs."
+    },
+    {
+      "key": "GENAUDIO_AUTO_PLAY",
+      "label": "Auto Play",
+      "type": "bool",
+      "default": false,
+      "description": "Play finished audio with the system audio player when enabled."
+    },
+    {
+      "key": "GENAUDIO_LOCAL_WORKER_URL",
+      "label": "Local Worker Url",
+      "type": "string",
+      "default": ""
+    },
+    {
+      "key": "GENAUDIO_LOCAL_PYTHON",
+      "label": "Local Python",
+      "type": "string",
+      "default": ""
+    }
+  ],
+  "models": [
+    {
+      "id": "stable-audio-open-1.0",
+      "hf_repo": "stabilityai/stable-audio-open-1.0",
+      "size_gib": 4.95,
+      "min_vram_gib": 8,
+      "vram_hint": "~8-12 GiB VRAM",
+      "task": "text-to-audio",
+      "backend": "stable-audio",
+      "starter": true,
+      "gated": true,
+      "license": "Stability AI Community",
+      "hf_files": [
+        "model_index.json",
+        "projection_model/config.json",
+        "projection_model/diffusion_pytorch_model.safetensors",
+        "scheduler/scheduler_config.json",
+        "text_encoder/config.json",
+        "text_encoder/model.safetensors",
+        "tokenizer/special_tokens_map.json",
+        "tokenizer/spiece.model",
+        "tokenizer/tokenizer.json",
+        "tokenizer/tokenizer_config.json",
+        "transformer/config.json",
+        "transformer/diffusion_pytorch_model.safetensors",
+        "vae/config.json",
+        "vae/diffusion_pytorch_model.safetensors"
+      ],
+      "label": "stable-audio-open-1.0",
+      "pool": "audio-gen",
+      "pool_label": "Audio Generation",
+      "hf_revision": "main"
+    },
+    {
+      "id": "audioldm2",
+      "hf_repo": "cvssp/audioldm2",
+      "size_gib": 4.17,
+      "min_vram_gib": 6,
+      "vram_hint": "~6-8 GiB VRAM",
+      "task": "text-to-sfx",
+      "backend": "audioldm2",
+      "starter": true,
+      "gated": false,
+      "license": "CC-BY-NC-SA-4.0",
+      "hf_files": [
+        "model_index.json",
+        "feature_extractor/preprocessor_config.json",
+        "language_model/config.json",
+        "language_model/model.safetensors",
+        "projection_model/config.json",
+        "projection_model/diffusion_pytorch_model.safetensors",
+        "scheduler/scheduler_config.json",
+        "text_encoder/config.json",
+        "text_encoder/model.safetensors",
+        "text_encoder_2/config.json",
+        "text_encoder_2/model.safetensors",
+        "tokenizer/merges.txt",
+        "tokenizer/special_tokens_map.json",
+        "tokenizer/tokenizer.json",
+        "tokenizer/tokenizer_config.json",
+        "tokenizer/vocab.json",
+        "tokenizer_2/special_tokens_map.json",
+        "tokenizer_2/spiece.model",
+        "tokenizer_2/tokenizer.json",
+        "tokenizer_2/tokenizer_config.json",
+        "unet/config.json",
+        "unet/diffusion_pytorch_model.safetensors",
+        "vae/config.json",
+        "vae/diffusion_pytorch_model.safetensors",
+        "vocoder/config.json",
+        "vocoder/model.safetensors"
+      ],
+      "label": "audioldm2",
+      "pool": "audio-gen",
+      "pool_label": "Audio Generation",
+      "hf_revision": "main"
+    },
+    {
+      "id": "musicgen-stereo-small",
+      "hf_repo": "facebook/musicgen-stereo-small",
+      "size_gib": 1.14,
+      "min_vram_gib": 4,
+      "vram_hint": "~4-6 GiB VRAM",
+      "task": "text-to-music",
+      "backend": "musicgen",
+      "starter": true,
+      "gated": false,
+      "license": "CC-BY-NC-4.0",
+      "hf_files": [
+        "config.json",
+        "generation_config.json",
+        "preprocessor_config.json",
+        "model.safetensors",
+        "special_tokens_map.json",
+        "spiece.model",
+        "tokenizer.json",
+        "tokenizer_config.json"
+      ],
+      "label": "musicgen-stereo-small",
+      "pool": "audio-gen",
+      "pool_label": "Audio Generation",
+      "hf_revision": "main"
+    },
+    {
+      "id": "kokoro-82m",
+      "hf_repo": "hexgrad/Kokoro-82M",
+      "size_gib": 0.31,
+      "min_vram_gib": 1,
+      "vram_hint": "~1-2 GiB VRAM (CPU OK)",
+      "task": "text-to-speech",
+      "backend": "kokoro",
+      "starter": true,
+      "gated": false,
+      "license": "Apache-2.0",
+      "hf_files": [
+        "config.json",
+        "kokoro-v1_0.pth",
+        "voices/af_heart.pt",
+        "voices/am_adam.pt"
+      ],
+      "label": "kokoro-82m",
+      "pool": "audio-gen",
+      "pool_label": "Audio Generation",
+      "hf_revision": "main"
+    },
+    {
+      "id": "musicgen-small",
+      "hf_repo": "facebook/musicgen-small",
+      "size_gib": 2.21,
+      "min_vram_gib": 4,
+      "vram_hint": "~4-6 GiB VRAM",
+      "task": "text-to-music",
+      "backend": "musicgen",
+      "starter": false,
+      "gated": false,
+      "license": "CC-BY-NC-4.0",
+      "hf_files": [
+        "config.json",
+        "generation_config.json",
+        "preprocessor_config.json",
+        "model.safetensors",
+        "special_tokens_map.json",
+        "spiece.model",
+        "tokenizer.json",
+        "tokenizer_config.json"
+      ],
+      "label": "musicgen-small",
+      "pool": "audio-gen",
+      "pool_label": "Audio Generation",
+      "hf_revision": "main"
+    },
+    {
+      "id": "bark-small",
+      "hf_repo": "suno/bark-small",
+      "size_gib": 1.57,
+      "min_vram_gib": 4,
+      "vram_hint": "~4-6 GiB VRAM",
+      "task": "text-to-speech",
+      "backend": "bark",
+      "starter": false,
+      "gated": false,
+      "license": "MIT",
+      "hf_files": [
+        "config.json",
+        "generation_config.json",
+        "pytorch_model.bin",
+        "speaker_embeddings_path.json",
+        "special_tokens_map.json",
+        "tokenizer.json",
+        "tokenizer_config.json",
+        "vocab.txt"
+      ],
+      "label": "bark-small",
+      "pool": "audio-gen",
+      "pool_label": "Audio Generation",
+      "hf_revision": "main"
+    },
+    {
+      "id": "audioldm2-music",
+      "hf_repo": "cvssp/audioldm2-music",
+      "size_gib": 4.17,
+      "min_vram_gib": 6,
+      "vram_hint": "~6-8 GiB VRAM",
+      "task": "text-to-music",
+      "backend": "audioldm2",
+      "starter": false,
+      "gated": false,
+      "license": "CC-BY-NC-SA-4.0",
+      "hf_files": [
+        "model_index.json",
+        "feature_extractor/preprocessor_config.json",
+        "language_model/config.json",
+        "language_model/model.safetensors",
+        "projection_model/config.json",
+        "projection_model/diffusion_pytorch_model.safetensors",
+        "scheduler/scheduler_config.json",
+        "text_encoder/config.json",
+        "text_encoder/model.safetensors",
+        "text_encoder_2/config.json",
+        "text_encoder_2/model.safetensors",
+        "tokenizer/merges.txt",
+        "tokenizer/special_tokens_map.json",
+        "tokenizer/tokenizer.json",
+        "tokenizer/tokenizer_config.json",
+        "tokenizer/vocab.json",
+        "tokenizer_2/special_tokens_map.json",
+        "tokenizer_2/spiece.model",
+        "tokenizer_2/tokenizer.json",
+        "tokenizer_2/tokenizer_config.json",
+        "unet/config.json",
+        "unet/diffusion_pytorch_model.safetensors",
+        "vae/config.json",
+        "vae/diffusion_pytorch_model.safetensors",
+        "vocoder/config.json",
+        "vocoder/model.safetensors"
+      ],
+      "label": "audioldm2-music",
+      "pool": "audio-gen",
+      "pool_label": "Audio Generation",
+      "hf_revision": "main"
+    },
+    {
+      "id": "musicgen-medium",
+      "hf_repo": "facebook/musicgen-medium",
+      "size_gib": 7.49,
+      "min_vram_gib": 10,
+      "vram_hint": "~10-12 GiB VRAM",
+      "task": "text-to-music",
+      "backend": "musicgen",
+      "starter": false,
+      "gated": false,
+      "license": "CC-BY-NC-4.0",
+      "hf_files": [
+        "config.json",
+        "generation_config.json",
+        "preprocessor_config.json",
+        "pytorch_model.bin",
+        "special_tokens_map.json",
+        "spiece.model",
+        "tokenizer.json",
+        "tokenizer_config.json"
+      ],
+      "label": "musicgen-medium",
+      "pool": "audio-gen",
+      "pool_label": "Audio Generation",
+      "hf_revision": "main"
+    }
+  ],
+  "mcp": [
+    {
+      "id": "genaudio",
+      "runner": "node",
+      "package": "mcp/server.mjs",
+      "args": [],
+      "env": {
+        "GENAUDIO_RUNTIME_DIR": "${RUNTIME_DIR}"
+      },
+      "tools": [
+        "get_audio_capabilities",
+        "list_audio_models",
+        "start_text_to_sfx",
+        "start_text_to_music",
+        "start_text_to_speech",
+        "get_job_status",
+        "cancel_job",
+        "inspect_audio_asset",
+        "postprocess_game_audio",
+        "synthesize_ui_sfx"
+      ]
+    }
+  ],
+  "skills": [
+    {
+      "id": "pipeline",
+      "path": "skills/genaudio-pipeline/SKILL.md",
+      "description": "Coordinate audio specifications, generation, finishing and review."
+    },
+    {
+      "id": "generation",
+      "path": "skills/genaudio-generation/SKILL.md",
+      "description": "Select audio models and execute local or BYO audio jobs."
+    },
+    {
+      "id": "game-audio",
+      "path": "skills/genaudio-game-audio/SKILL.md",
+      "description": "Finish and integrate game audio with measured output."
+    },
+    {
+      "id": "prompting",
+      "path": "skills/genaudio-prompting/SKILL.md",
+      "description": "Write clear audio, music and dialogue prompts."
+    }
+  ],
+  "agents": [
+    {
+      "id": "lead",
+      "name": "Audio Pipeline Lead",
+      "description": "Audio Pipeline Lead specialist for game audio production.",
+      "mode": "primary",
+      "prompt": "agents/genaudio-lead.md",
+      "temperature": 0.3,
+      "max_tokens": 4096,
+      "capabilities": [
+        "read",
+        "edit"
+      ],
+      "edit_globs": [
+        "TASKS.md",
+        "*/TASKS.md",
+        "*_spec.md",
+        "assets/*.json",
+        "audio/*.json"
+      ],
+      "shell_commands": [],
+      "mcp": [],
+      "subagents": [
+        "gamedev",
+        "generator",
+        "finisher",
+        "reviewer"
+      ],
+      "optional_subagents": [
+        "plg-godot4-dev",
+        "plg-gen3d-generator",
+        "plg-gen3d-gamedev"
+      ],
+      "skills": [
+        "pipeline"
+      ]
+    },
+    {
+      "id": "gamedev",
+      "name": "Audio Game Dev",
+      "description": "Audio Game Dev specialist for game audio production.",
+      "mode": "subagent",
+      "prompt": "agents/genaudio-gamedev.md",
+      "temperature": 0.35,
+      "max_tokens": 6144,
+      "capabilities": [
+        "read",
+        "edit"
+      ],
+      "edit_globs": [
+        "*.gd",
+        "*.tscn",
+        "*.tres",
+        "*.cs",
+        "*.cpp",
+        "*.h",
+        "*.json",
+        "*.cfg",
+        "*.md",
+        "*.txt"
+      ],
+      "shell_commands": [],
+      "mcp": [],
+      "skills": [
+        "game-audio"
+      ]
+    },
+    {
+      "id": "generator",
+      "name": "Audio Generator",
+      "description": "Audio Generator specialist for game audio production.",
+      "mode": "primary",
+      "prompt": "agents/genaudio-generator.md",
+      "temperature": 0.3,
+      "max_tokens": 4096,
+      "capabilities": [
+        "read"
+      ],
+      "edit_globs": [],
+      "shell_commands": [],
+      "mcp": [
+        "genaudio"
+      ],
+      "skills": [
+        "generation"
+      ]
+    },
+    {
+      "id": "finisher",
+      "name": "Audio Finisher",
+      "description": "Audio Finisher specialist for game audio production.",
+      "mode": "subagent",
+      "prompt": "agents/genaudio-finisher.md",
+      "temperature": 0.3,
+      "max_tokens": 6144,
+      "capabilities": [
+        "read",
+        "edit"
+      ],
+      "edit_globs": [
+        "*.py",
+        "*.json",
+        "*.md"
+      ],
+      "shell_commands": [],
+      "mcp": [
+        "genaudio"
+      ],
+      "skills": [
+        "game-audio"
+      ]
+    },
+    {
+      "id": "prompter",
+      "name": "Audio Prompter",
+      "description": "Audio Prompter specialist for game audio production.",
+      "mode": "primary",
+      "prompt": "agents/genaudio-prompter.md",
+      "temperature": 0.3,
+      "max_tokens": 4096,
+      "capabilities": [
+        "read"
+      ],
+      "edit_globs": [],
+      "shell_commands": [],
+      "mcp": [],
+      "skills": [
+        "prompting"
+      ]
+    }
+  ],
+  "stacks": [
+    {
+      "id": "genaudio",
+      "label": "Audio Generator",
+      "short_desc": "Generate, finish and integrate game audio assets.",
+      "default_agent": "generator",
+      "active_agents": [
+        "generator",
+        "prompter",
+        "session-trace"
+      ],
+      "local_slots": 1
+    },
+    {
+      "id": "genaudio-game-team",
+      "label": "Game Audio Asset Pipeline",
+      "short_desc": "Generate, finish and integrate game audio assets.",
+      "default_agent": "lead",
+      "active_agents": [
+        "lead",
+        "gamedev",
+        "generator",
+        "finisher",
+        "reviewer",
+        "prompter",
+        "session-trace"
+      ],
+      "local_slots": 1
+    }
+  ]
+}

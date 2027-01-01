@@ -27,6 +27,15 @@
       "repo": "auzzie98/harness-plugin-gen3d",
       "ref": "main",
       "local_fallback": "plugins/gen3d"
+    },
+    {
+      "id": "genaudio",
+      "name": "Audio Generator",
+      "description": "Local AI audio, music and speech with GPU handoff, five BYO providers, procedural UI synthesis and game audio finishing.",
+      "platforms": ["linux", "windows", "darwin"],
+      "repo": "auzzie98/harness-plugin-genaudio",
+      "ref": "main",
+      "local_fallback": "plugins/genaudio"
     }
   ]
 }

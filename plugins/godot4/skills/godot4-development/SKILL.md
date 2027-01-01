@@ -204,9 +204,11 @@ Run these as **separate, bare `godot4` shell commands** (do NOT wrap them in `cd
 
 ```sh
 godot4 --version
-godot4 --headless --path <project_dir> --import
-godot4 --headless --path <project_dir> --quit-after 120
+godot4 --headless --path . --import
+godot4 --headless --path . --quit-after 120
 ```
+
+Run these from the project root; only these exact forms are permitted. For a project in a subdirectory, use the MCP `run_project` and `get_debug_output` tools instead.
 
 Confirm a 4.x version. Inspect exit status and output for parse errors, missing resources, invalid node paths, and script errors even after a successful exit. Fix the first underlying error and repeat affected steps. For invisible actors check camera, transforms, and visibility. For missed contacts check shape resources, layers, masks, monitoring, and signal connections.
 

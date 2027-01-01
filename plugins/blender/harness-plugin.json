@@ -82,7 +82,6 @@
       "capabilities": ["read", "edit", "shell"],
       "edit_globs": ["*.py", "*.json", "*.md", "*.txt", "*.cfg", "*.toml", "*.yaml", "*.yml", "*.mtl", "*.obj", "*.svg"],
       "shell_commands": [
-        "blender *",
         "blender --version",
         "blender -b --factory-startup --python *",
         "blender -b * --python *"
@@ -101,7 +100,6 @@
       "capabilities": ["read", "edit", "shell"],
       "edit_globs": ["*.py", "*.json", "*.md", "*.txt", "*.cfg"],
       "shell_commands": [
-        "blender *",
         "blender --version",
         "blender -b * --python *"
       ],

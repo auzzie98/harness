@@ -1591,12 +1591,11 @@ def _pid_matches_schedule_runner(pid: int, schedule_id: str) -> bool:
         return False
     if sys.platform.startswith("linux"):
         try:
-            cmdline = Path(f"/proc/{pid}/cmdline").read_bytes().decode("utf-8", errors="replace")
-            if "harness_cli.py" in cmdline and "schedule" in cmdline:
-                return True
-            if schedule_id and schedule_id in cmdline:
-                return True
-            return False
+            args = Path(f"/proc/{pid}/cmdline").read_bytes().decode("utf-8", errors="replace").split("\0")
+            # Exact argv elements of "harness_cli.py ... schedule run <id>"; substrings match strangers.
+            return (any(Path(a).name == "harness_cli.py" for a in args)
+                    and any(args[i:i + 3] in (["schedule", "run", schedule_id], ["schedules", "run", schedule_id])
+                            for i in range(len(args))))
         except OSError:
             pass
     return _is_named_lock_held(f"schedule-{schedule_id}") or _is_named_lock_held(f"dispatch-{schedule_id}")
@@ -1684,7 +1683,7 @@ def stop_scheduled_task(schedule_id: str, *, wait_seconds: float = 3.0) -> tuple
         deadline = time.monotonic() + max(0.2, float(wait_seconds))
         while time.monotonic() < deadline and _pid_alive(pid):
             time.sleep(0.1)
-        if _pid_alive(pid):
+        if _pid_matches_schedule_runner(pid, schedule_id):
             with contextlib.suppress(OSError):
                 os.kill(pid, signal.SIGKILL)
             end_kill = time.monotonic() + 1.0
@@ -2300,8 +2299,24 @@ def _sync_windows(
                 if VALID_ID_RE.match(sid):
                     existing_ids.add(sid)
 
+    def owned(sid: str) -> bool:
+        """Only tasks that run this scheduler's own command may be overwritten or deleted."""
+        res = subprocess.run(
+            ["schtasks", "/Query", "/TN", f"{WIN_TASK_FOLDER}{sid}", "/XML"],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=15,
+            env=child_env,
+        )
+        return (res.returncode == 0 and "harness_cli.py" in res.stdout
+                and re.search(rf"schedule run {re.escape(sid)}\s*</Arguments>", res.stdout) is not None)
+
     for sched in enabled:
         sid = sched["id"]
+        if sid in existing_ids and not owned(sid):
+            warnings.append(f"create {sid}: a task not created by Harness already uses this name; left unchanged")
+            continue
         try:
             xml_text = compile_windows_task_xml(sched, python_exe, harness_cli_path)
         except ValueError as exc:
@@ -2329,6 +2344,8 @@ def _sync_windows(
 
     synced_set = set(synced)
     for sid in sorted(existing_ids - synced_set):
+        if not owned(sid):
+            continue
         res = subprocess.run(
             ["schtasks", "/Delete", "/TN", f"{WIN_TASK_FOLDER}{sid}", "/F"],
             capture_output=True,

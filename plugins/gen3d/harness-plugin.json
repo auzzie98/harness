@@ -19,7 +19,8 @@
     "profiles": [
       { "id": "hunyuan3d", "label": "Hunyuan3D-2 (Recommended — no CUDA toolkit / nvcc needed)" },
       { "id": "triposr", "label": "TripoSR (Lightweight / fastest — no CUDA toolkit / nvcc needed)" },
-      { "id": "trellis", "label": "TRELLIS (Advanced — CUDA toolkit / nvcc needed for full extensions)" }
+      { "id": "trellis", "label": "TRELLIS (Advanced — CUDA toolkit / nvcc needed for full extensions)" },
+      { "id": "stable-fast", "label": "Stable Fast 3D + SPAR3D (Gated HF — CUDA toolkit / nvcc needed)" }
     ]
   },
   "secrets": [
@@ -119,6 +120,13 @@
       "type": "string",
       "default": "",
       "description": "Optional URL for an external local HTTP 3D worker (e.g. ComfyUI wrapper or dedicated GPU daemon on loopback or HTTPS)."
+    },
+    {
+      "key": "GEN3D_EXTRA_PATH_ROOTS",
+      "label": "Extra Allowed File Folders",
+      "type": "string",
+      "default": "",
+      "description": "Absolute folders, besides the project directory, that 3D tools may read from or write to (separate with ':' or ';' on Windows)."
     },
     {
       "key": "GEN3D_LOCAL_PYTHON",
@@ -282,7 +290,7 @@
       "pool_label": "3D Generation",
       "hf_repo": "stabilityai/stable-fast-3d",
       "hf_revision": "main",
-      "hf_files": ["model.safetensors"],
+      "hf_files": ["model.safetensors", "config.yaml"],
       "size_gib": 3.75,
       "vram_hint": "~6-8 GiB VRAM",
       "min_vram_gib": 6.0,
@@ -300,7 +308,7 @@
       "pool_label": "3D Generation",
       "hf_repo": "stabilityai/stable-point-aware-3d",
       "hf_revision": "main",
-      "hf_files": ["model.safetensors"],
+      "hf_files": ["model.safetensors", "config.yaml"],
       "size_gib": 6.82,
       "vram_hint": "~10-12 GiB VRAM",
       "min_vram_gib": 10.0,
@@ -418,6 +426,7 @@
       "edit_globs": [],
       "shell_commands": [],
       "mcp": ["gen3d"],
+      "denied_tools": ["postprocess_game_asset"],
       "skills": ["generation"]
     },
     {
@@ -432,6 +441,7 @@
       "edit_globs": ["*.py", "*.json", "*.md"],
       "shell_commands": [],
       "mcp": ["gen3d"],
+      "denied_tools": ["start_image_to_3d", "start_text_to_3d"],
       "skills": ["game-assets"]
     },
     {

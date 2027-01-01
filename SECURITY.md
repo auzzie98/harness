@@ -7,6 +7,7 @@ Harness is an **early public beta** and is **not security-hardened yet**.
 - **Do not run Harness on untrusted repositories.**
 - **Do not expose production credentials, live API keys, or sensitive secret stores** on machines where shell-capable agents run.
 - **Role permissions are guardrails, not an OS sandbox.** Shell-capable agents (`Solo`, `worker`, `developer`) execute with your OS user account's authority.
+- **Plugins run as you.** Local plugin MCP servers and runtime installers are ordinary subprocesses under your account, even when the agents using them have no shell access. Install only plugins you trust.
 
 Open hardening work and known limitations are tracked publicly on [GitHub Issues](https://github.com/auzzie98/harness/issues) under the `hardening`, `known-limitation`, and `awaiting-retest` labels.
 

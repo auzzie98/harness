@@ -253,14 +253,16 @@ def _is_broad_wildcard(resource: str) -> bool:
 
 def _check_shell_command(command: str) -> str:
     words = command.split()
-    head = words[0].rsplit("/", 1)[-1].lower()
+    head = words[0].rsplit("/", 1)[-1].lower().removesuffix(".exe")
+    family = re.sub(r"[-.\d]+$", "", head)  # python3.11 -> python
     unsafe = (
         _is_broad_wildcard(command)
         or "*" in words[0] or "?" in words[0]
         or re.search(r"[;&|`<>]|\$\(", command)
         or head in ("sh", "bash", "zsh", "fish", "cmd", "cmd.exe", "powershell", "pwsh", "sudo", "env",
                     "eval", "exec", "xargs", "nohup")
-        or (head in ("python", "python3", "node", "perl", "ruby") and len(words) > 1
+        or (family in ("python", "pythonw", "pypy", "node", "nodejs", "perl", "ruby", "php", "lua", "deno", "bun", "py")
+            and len(words) > 1
             and (words[1].startswith("-") or set(words[1]) <= {"*", "?"}))
     )
     if unsafe:
@@ -304,7 +306,15 @@ def _setting_specs(raw: dict) -> list[dict]:
 
 def _model_specs(raw: dict) -> list[dict]:
     models = _objects(raw.get("models"), "models")
-    _unique_ids(models, "model")
+    # Model versions may contain dots (e.g. stable-audio-open-1.0).
+    # Keep model IDs single safe path components; other plugin IDs remain slugs.
+    model_ids = [m.get("id") for m in models]
+    if any(not isinstance(mid, str) or not re.fullmatch(
+            r"[a-z0-9][a-z0-9-]*(?:\.[a-z0-9][a-z0-9-]*)*", mid) or len(mid) > 64
+           for mid in model_ids):
+        raise PluginError("Model ids must use lowercase letters, digits, hyphens, and version dots.")
+    if len(set(model_ids)) != len(model_ids):
+        raise PluginError("Duplicate model id.")
     specs = []
     for m in models:
         repo, rev = m.get("hf_repo"), m.get("hf_revision", "main")
@@ -385,6 +395,8 @@ def validate_manifest(raw: object) -> dict:
         "settings": settings, "models": _model_specs(raw),
         "runtime_installer": _runtime_installer_spec(raw, settings),
     }
+    if out["assets_dir"]:
+        _inside(Path("/plugin"), out["assets_dir"])
     if not set(out["platforms"]) <= set(PLATFORMS):
         raise PluginError(f"platforms must be drawn from {', '.join(PLATFORMS)}.")
 
@@ -476,9 +488,12 @@ def validate_manifest(raw: object) -> dict:
         globs = _strings(agent.get("edit_globs"), f"{label} edit_globs")
         if any(_is_broad_wildcard(g) for g in globs):
             raise PluginError(f"{label} edit_globs may not be a bare wildcard.")
+        if any(g.startswith(("/", "~", "$")) or "\\" in g or ":" in g or ".." in g.split("/") for g in globs):
+            raise PluginError(f"{label} edit_globs must be relative paths inside the workspace.")
         commands = [_check_shell_command(c) for c in _strings(agent.get("shell_commands"), "shell_commands")]
         uses_mcp = _strings(agent.get("mcp"), f"{label} mcp")
         uses_skills = _strings(agent.get("skills"), f"{label} skills")
+        denied_tools = _strings(agent.get("denied_tools"), f"{label} denied_tools")
         subagents = _strings(agent.get("subagents"), f"{label} subagents")
         optional = [_slug(t, "optional subagent") for t in _items(agent.get("optional_subagents"), "optional_subagents")]
         if (subagents or optional) and agent.get("mode") != "primary":
@@ -502,6 +517,7 @@ def validate_manifest(raw: object) -> dict:
             "description": _text(agent.get("description"), "agent description", required=True),
             "temperature": temperature, "max_tokens": max_tokens, "capabilities": caps,
             "edit_globs": globs, "shell_commands": commands, "mcp": uses_mcp, "skills": uses_skills,
+            "denied_tools": denied_tools,
             "subagents": subagents, "optional_subagents": optional,
         })
 
@@ -771,8 +787,9 @@ def _rule_lines(action: str, resource: str, effect: str) -> list[str]:
 
 
 def _tools_for(entry_servers: dict, key: str, server: dict) -> list[str]:
+    """Tools to grant: the manifest list is the ceiling; discovery can only narrow it."""
     discovered = (entry_servers.get(key) or {}).get("discovered_tools") or []
-    return [t for t in (discovered or server["tools"]) if TOOL_RE.match(t)]
+    return [t for t in server["tools"] if TOOL_RE.match(t) and (not discovered or t in discovered)]
 
 
 def _agent_rules(pid: str, manifest: dict, agent: dict, servers: dict) -> list[tuple[str, str, str]]:
@@ -784,7 +801,8 @@ def _agent_rules(pid: str, manifest: dict, agent: dict, servers: dict) -> list[t
             rules.append((tool, "*", "allow"))
             rules.extend((tool, res, eff) for res, eff in read_rules)
         if manifest.get("assets_dir"):
-            assets_root = str((STORE_DIR / pid / manifest["assets_dir"]).resolve())
+            # Re-checked against the installed tree: a symlink must not widen the grant.
+            assets_root = str(_inside(STORE_DIR / pid, manifest["assets_dir"]).resolve())
             rules.append(("external_directory", assets_root, "allow"))
             rules.append(("external_directory", f"{assets_root}/*", "allow"))
     if "edit" in caps and agent["edit_globs"]:
@@ -798,7 +816,8 @@ def _agent_rules(pid: str, manifest: dict, agent: dict, servers: dict) -> list[t
     by_id = {s["id"]: s for s in manifest["mcp"]}
     for mcp_id in agent["mcp"]:
         key = _server_key(pid, mcp_id)
-        rules.extend((_mcp_action(key, t), "*", "allow") for t in _tools_for(servers, key, by_id[mcp_id]))
+        rules.extend((_mcp_action(key, t), "*", "allow") for t in _tools_for(servers, key, by_id[mcp_id])
+                     if t not in (agent.get("denied_tools") or []))
     agents_by_id = {a["id"]: a for a in manifest["agents"]}
     for target in agent.get("subagents") or []:
         if target in agents_by_id:
@@ -920,6 +939,11 @@ def _check_collisions(workspace: Path, registry: dict, pid: str, manifest: dict,
     for other_id, other in registry["plugins"].items():
         if other_id != pid and set(other.get("files") or {}) & set(rendered):
             raise PluginError(f"Plugin '{pid}' would overwrite files owned by '{other_id}'.")
+    keys = [_server_key(pid, s["id"]) for s in manifest.get("mcp") or []]
+    used = {_server_key(other_id, s["id"]) for other_id, other in registry["plugins"].items() if other_id != pid
+            for s in (other.get("manifest") or {}).get("mcp") or []}
+    if len(set(keys)) != len(keys) or used & set(keys):
+        raise PluginError(f"Plugin '{pid}' has an MCP server key that collides with another server.")
     for rel in rendered:
         path = _generated_path(workspace, rel)
         if path.exists() and rel not in owned and not _is_unmodified_generated(path):
@@ -1125,6 +1149,9 @@ def _which(name: str) -> Optional[str]:
 
 def _argv(command: list[str]) -> list[str]:
     if hs.IS_WINDOWS and command[0].lower().endswith((".cmd", ".bat")):
+        # cmd.exe re-parses the line; list2cmdline quoting does not neutralise these.
+        if any(re.search(r'[&|<>^%!"\r\n]', str(a)) for a in command[1:]):
+            raise PluginError("Refusing shell metacharacters in arguments to a Windows batch launcher.")
         return ["cmd.exe", "/c", *command]
     return command
 
@@ -1320,6 +1347,27 @@ def _write_wrapper(root: Path, name: str, target: str) -> None:
 def _provision(entry: dict, previous_root: Optional[Path], cancel=None, progress: Optional[Callable] = None,
                log: Optional[Callable] = None) -> None:
     root = STORE_DIR / entry["id"]
+    # Move only managed top-level artifacts; internal venv links must survive.
+    if previous_root and (previous_root / ".runtime").is_dir() and not (previous_root / ".runtime").is_symlink():
+        for name in ("venv", "repos", "mcp", "runtime-info.json"):
+            old = previous_root / ".runtime" / name
+            if not old.exists() and not old.is_symlink():
+                continue
+            if old.is_symlink() and not old.resolve().is_relative_to(previous_root.resolve()):
+                raise PluginError(f"Runtime artifact escapes plugin: {old}")
+            dest = root / ".runtime" / name
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            if dest.exists() or dest.is_symlink():
+                if dest.is_dir() and not dest.is_symlink():
+                    shutil.rmtree(dest)
+                else:
+                    dest.unlink()
+            # npm may modify its prefix during a build. Keep the working copy intact
+            # in previous_root until the whole deployment has passed verification.
+            if name == "mcp":
+                shutil.copytree(old, dest, symlinks=True)
+            else:
+                shutil.move(str(old), str(dest))
     entry["runtime_env"] = {}
     for req in entry["manifest"]["requires"]:
         _check_cancel(cancel)
@@ -1803,7 +1851,7 @@ def _current_platform() -> str:
 
 
 def _deploy(spec: dict, ws: Path, registry: dict, previous: Optional[dict], progress, log, cancel,
-            secrets: Optional[dict]) -> dict:
+            secrets: Optional[dict], *, local_refresh: bool = False) -> dict:
     """Build STORE_DIR/<id> and generated files; roll everything back on any failure."""
     STORE_DIR.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".staging-", dir=STORE_DIR) as staging:
@@ -1828,7 +1876,8 @@ def _deploy(spec: dict, ws: Path, registry: dict, previous: Optional[dict], prog
             raise PluginError(f"Required secrets not provided: {', '.join(absent)}")
 
         root = STORE_DIR / pid
-        old_root = Path(staging) / "previous"
+        # Outside the auto-cleaned staging tree: a failed rollback must not delete the only copy.
+        old_root = STORE_DIR / f".previous-{pid}-{time.time_ns()}"
         if root.is_symlink():
             raise OSError(f"Refusing symlinked plugin store: {root}")
         entry = {
@@ -1837,6 +1886,8 @@ def _deploy(spec: dict, ws: Path, registry: dict, previous: Optional[dict], prog
             "installed_at": previous.get("installed_at") if previous else _now(),
             "updated_at": _now(), "error": "", "files": dict(previous.get("files") or {}) if previous else {},
         }
+        if local_refresh and previous["source"].get("type") == "local":
+            entry["source"] = dict(previous["source"])
         snapshot: dict[str, Optional[bytes]] = {}
         # Move the old install aside before the try: rollback deletes whatever is at root.
         if root.exists():
@@ -1849,6 +1900,12 @@ def _deploy(spec: dict, ws: Path, registry: dict, previous: Optional[dict], prog
             _build_servers(entry, cancel, log)
             _step(progress, 0.75, "Checking MCP servers")
             _verify_servers(entry, values, cancel, log)
+            if local_refresh:
+                for sid, old in (previous.get("servers") or {}).items():
+                    status = str(old.get("status", "")).lower()
+                    if (status and status not in ("failed", "unchecked", "disabled", "unknown")
+                            and entry.get("servers", {}).get(sid, {}).get("status") == "Failed"):
+                        raise PluginError(f"Previously healthy MCP server '{sid}' failed after refresh.")
             _check_cancel(cancel)
             rendered = _render(entry)
             _check_collisions(ws, registry, pid, manifest, rendered)
@@ -1868,20 +1925,37 @@ def _deploy(spec: dict, ws: Path, registry: dict, previous: Optional[dict], prog
             registry["plugins"][pid] = entry
             _save_registry(registry)
         except BaseException:
+            # Each step is independent so one failure cannot skip restoring the install.
             for rel, data in snapshot.items():
                 path = ws / rel
-                if data is None:
-                    with contextlib.suppress(OSError):
+                try:
+                    if data is None:
                         _remove_generated(ws, rel)
-                else:
-                    path.parent.mkdir(parents=True, exist_ok=True)
-                    path.write_bytes(data)
-            with contextlib.suppress(OSError):
+                    else:
+                        path.parent.mkdir(parents=True, exist_ok=True)
+                        path.write_bytes(data)
+                except (OSError, PluginError) as exc:
+                    _say(log or print, f"WARNING: Rollback could not restore {rel}: {exc}")
+            try:
                 _store_secrets(pid, stored or None)
-            shutil.rmtree(root, ignore_errors=True)
-            if old_root.exists():
-                os.replace(old_root, root)
+            except OSError as exc:
+                _say(log or print, f"WARNING: Rollback could not restore plugin secrets: {exc}")
+            try:
+                # Put moved runtimes back before rolling the install back.
+                for name in ("venv", "repos", "mcp", "runtime-info.json"):
+                    artifact = root / ".runtime" / name
+                    saved = old_root / ".runtime" / name
+                    if (artifact.exists() or artifact.is_symlink()) and old_root.is_dir() \
+                            and not saved.exists() and not saved.is_symlink():
+                        saved.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.move(str(artifact), str(saved))
+                shutil.rmtree(root, ignore_errors=True)
+                if old_root.exists():
+                    os.replace(old_root, root)
+            except OSError as exc:
+                _say(log or print, f"WARNING: Rollback incomplete ({exc}). Previous install preserved at {old_root}")
             raise
+        shutil.rmtree(old_root, ignore_errors=True)
     _step(progress, 1.0, "Done")
     return entry
 
@@ -1905,10 +1979,68 @@ def update(plugin_id: str, workspace: Optional[Path] = None, progress: Optional[
         spec = {k: v for k, v in (previous.get("source") or {}).items() if k != "origin"}
         if spec.get("type") == "catalog":
             spec = _parse_source(plugin_id, ws, bool(spec.get("local")))
+            if (previous.get("source", {}).get("origin") == "local"
+                    and spec.get("local_fallback") and _inside(ws, spec["local_fallback"]).is_dir()):
+                spec["local"] = True
         if not spec.get("type"):
             raise PluginError(f"Plugin '{plugin_id}' has no recorded source.")
         _deploy(spec, ws, registry, previous, progress, log, cancel, None)
     return get_plugin(plugin_id, ws)
+
+
+def _content_digest(root: Path) -> str:
+    """Hash deployable source files in a stable order, excluding generated state."""
+    digest = hashlib.sha256()
+    for directory, dirs, files in os.walk(root):
+        base = Path(directory)
+        dirs[:] = sorted(d for d in dirs
+                         if d not in (".runtime", "__pycache__", ".git", ".disabled", "node_modules")
+                         and not (base / d).is_symlink())
+        for name in sorted(files):
+            path = base / name
+            if name in (".runtime", "__pycache__", ".git", ".disabled") or name.endswith(".pyc") or path.is_symlink() or not path.is_file():
+                continue
+            rel = path.relative_to(root).as_posix().encode()
+            data = path.read_bytes()
+            digest.update(len(rel).to_bytes(8, "big") + rel)
+            digest.update(len(data).to_bytes(8, "big") + data)
+    return digest.hexdigest()
+
+
+def refresh_local_plugins(workspace: Optional[Path] = None, log: Optional[Callable] = None) -> list[str]:
+    """Refresh installed local sources without attempting a network fetch."""
+    ws = _workspace(workspace)
+    refreshed = []
+    with _file_lock(REGISTRY_FILE):
+        registry = _read_registry()
+        for pid, previous in list(registry["plugins"].items()):
+            spec = dict(previous.get("source") or {})
+            if spec.pop("origin", None) != "local":
+                continue
+            if spec.get("type") == "catalog":
+                rel = spec.get("local_fallback")
+                if not rel or not _inside(ws, rel).is_dir():
+                    continue
+                spec["local"] = True
+                path = _inside(ws, rel)
+            elif spec.get("type") == "local":
+                bundled = _inside(ws, f"plugins/{pid}")
+                path = bundled if bundled.is_dir() else Path(spec.get("path", "")).expanduser()
+                if not spec.get("path") or not path.is_dir():
+                    continue
+                spec["path"] = str(path.resolve())
+            else:
+                continue
+            try:
+                installed = STORE_DIR / pid
+                if installed.is_dir() and _content_digest(path) == _content_digest(installed):
+                    continue
+                _deploy(spec, ws, registry, previous, None, log, None, None, local_refresh=True)
+            except (PluginError, OSError) as exc:
+                _say(log or print, f"WARNING: Could not refresh local plugin '{pid}': {exc}")
+                continue
+            refreshed.append(pid)
+    return refreshed
 
 
 def enable(plugin_id: str, workspace: Optional[Path] = None) -> dict:
@@ -2217,7 +2349,11 @@ def apply_runtime(config: dict, env: dict, workspace: Optional[Path] = None, *,
                 if not command or not Path(command[0]).is_file():
                     hs.notice(f"WARNING: Plugin MCP '{key}' is unavailable; run plugin doctor.", file=sys.stderr)
                     continue
-                definition = {"type": "local", "command": _argv(command)}
+                try:
+                    definition = {"type": "local", "command": _argv(command)}
+                except PluginError as exc:
+                    hs.notice(f"WARNING: Plugin MCP '{key}' is unavailable: {exc}", file=sys.stderr)
+                    continue
                 field, public, private = "environment", public_env, secret_env
             if public:
                 definition[field] = public

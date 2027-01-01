@@ -1074,6 +1074,19 @@ def _gguf_read_value(fh, val_type: int, keep: bool):
     raise ValueError(f"Unsupported GGUF value type: {val_type}")
 
 
+def _gguf_total_bytes(path: Path, own_size: int) -> int:
+    """Bytes across all shards of a split GGUF; 0 (unknown) if any shard is missing."""
+    match = re.fullmatch(r"(.+)-(\d{5})-of-(\d{5})\.gguf", path.name, re.I)
+    if not match:
+        return own_size
+    prefix, count = match[1], int(match[3])
+    try:
+        return sum(path.with_name(f"{prefix}-{i:05d}-of-{match[3]}.gguf").stat().st_size
+                   for i in range(1, count + 1))
+    except OSError:
+        return 0
+
+
 def read_gguf_metadata(model_path: Optional[Path]) -> Optional[dict]:
     """Read key architectural metadata from a GGUF v2/v3 header using stdlib only."""
     if model_path is None:
@@ -1166,7 +1179,7 @@ def read_gguf_metadata(model_path: Optional[Path]) -> Optional[dict]:
         "n_experts_used": n_experts_used,
         "file_size_bytes": int(st.st_size),
         "file_mtime": int(st.st_mtime),
-        "size_gib": round(st.st_size / (1024 ** 3), 2),
+        "size_gib": round(_gguf_total_bytes(p, st.st_size) / (1024 ** 3), 2),
     }
 
 
@@ -2439,7 +2452,12 @@ def evaluate_model(
     else:
         usable_ram = max(1.0, ram_total_gib - 2.5)
 
-    total_mem = (usable_vram + usable_ram) if (gpu_has_compute and not gpu_is_integrated) else usable_ram
+    if gpu_has_compute and hw_profile.get("gpu_vendor") == "apple":
+        total_mem = max(usable_vram, usable_ram)  # unified memory: one pool, not two
+    elif gpu_has_compute and not gpu_is_integrated:
+        total_mem = usable_vram + usable_ram
+    else:
+        total_mem = usable_ram
 
     base_single = int(model.get("single_ctx") or 65536)
     base_parallel = int(model.get("parallel_ctx") or 32768)

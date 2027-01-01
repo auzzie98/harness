@@ -126,7 +126,7 @@ export async function getGpuStatus() {
   if (!cfg.configured) {
     return { ...base, remote_status: null };
   }
-  const resp = await controlRequest('/status', 'GET', null, null, 5000);
+  const resp = await controlRequest('/gpu/status', 'GET', null, null, 5000);
   if (!resp.ok) {
     return { ...base, remote_status: { reachable: false, error: resp.error } };
   }
@@ -156,14 +156,14 @@ export async function acquireGpu(owner, opts = {}) {
     };
   }
   const resp = await controlRequest(
-    '/acquire',
+    '/gpu/acquire',
     'POST',
     {
       owner,
       plugin: 'gen3d',
       model_id: opts.model_id || null,
       reason: opts.reason || 'local-3d-generation',
-      timeout_sec: opts.timeout_sec ?? 60,
+      timeout_sec: opts.lease_sec ?? opts.timeout_sec ?? 60,
     },
     opts.signal || null,
     Math.max(15000, (opts.timeout_sec ?? 60) * 1000)
@@ -182,7 +182,10 @@ export async function releaseGpu(owner) {
   if (!cfg.configured) {
     return { ok: true, released: false, skipped: true };
   }
-  const resp = await controlRequest('/release', 'POST', { owner, plugin: 'gen3d' }, null, 15000);
+  const resp = await controlRequest('/gpu/release', 'POST', { owner, plugin: 'gen3d' }, null, 15000);
+  if (resp.status === 409) {
+    return { ok: true, released: false, skipped: true }; // Another owner holds the lease, so we do not.
+  }
   if (!resp.ok) {
     process.stderr.write(`[gen3d-mcp] GPU handoff release warning (${owner}): ${resp.error}\n`);
     return { ok: false, released: false, error: resp.error };

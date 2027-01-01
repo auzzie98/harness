@@ -57,11 +57,8 @@
       "capabilities": ["read", "edit", "shell"],
       "edit_globs": ["project.godot", "*/project.godot", "*.godot", "*.gd", "*.tscn", "*.tres", "*.gdshader", "*.svg", "*.cfg", "*.json", "*.md"],
       "shell_commands": [
-        "godot4 *",
         "godot4 --headless --path . --import",
-        "godot4 --headless --path * --import",
         "godot4 --headless --path . --quit-after 120",
-        "godot4 --headless --path * --quit-after *",
         "godot4 --version"
       ],
       "mcp": ["godot4"],

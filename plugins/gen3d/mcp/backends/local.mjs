@@ -262,6 +262,7 @@ async function runViaPythonWorker(opts) {
     let lastError = null;
     let lastResult = null;
     let stderr = '';
+    let abortError = null;
     const finish = (err, val) => {
       if (settled) return;
       settled = true;
@@ -292,21 +293,19 @@ async function runViaPythonWorker(opts) {
       }
     };
 
+    // Settle only once the process has exited, so the GPU is not handed back while it still runs.
     const onAbort = () => {
+      abortError = Error('Job cancelled.');
       killChild();
-      finish(Error('Job cancelled.'));
     };
     if (signal) {
-      if (signal.aborted) {
-        killChild();
-        return finish(Error('Job cancelled.'));
-      }
-      signal.addEventListener('abort', onAbort, { once: true });
+      if (signal.aborted) onAbort();
+      else signal.addEventListener('abort', onAbort, { once: true });
     }
 
     const timer = setTimeout(() => {
+      abortError = Error(`Local 3D generation timed out after ${timeout_sec ?? 600}s.`);
       killChild();
-      finish(Error(`Local 3D generation timed out after ${timeout_sec ?? 600}s.`));
     }, Math.max(30, timeout_sec ?? 600) * 1000);
 
     const rl = createInterface({ input: child.stdout, crlfDelay: Infinity });
@@ -332,6 +331,10 @@ async function runViaPythonWorker(opts) {
     });
 
     child.once('error', err => finish(Error(`Failed to spawn local Python worker: ${err.message}`)));
+
+    child.once('exit', () => {
+      if (abortError) finish(abortError);
+    });
 
     child.once('close', async code => {
       if (settled) return;

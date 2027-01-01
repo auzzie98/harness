@@ -20,9 +20,10 @@ Includes headless Blender post-processing to normalize scale, place the mesh bas
 - **GUI:** **Settings → Plugins → 3D Model Generator → Configure… → Local 3D Python Runtime** → pick a profile → **Install / Repair Local Runtime**
 - **CLI:**
   ```sh
-  harness plugins setup-runtime gen3d --profile hunyuan3d   # recommended, no nvcc needed
-  harness plugins setup-runtime gen3d --profile triposr     # fastest / lightest, no nvcc needed
-  harness plugins setup-runtime gen3d --profile trellis     # full extensions require CUDA toolkit (nvcc)
+  harness plugins setup-runtime gen3d --profile hunyuan3d    # recommended, no nvcc needed
+  harness plugins setup-runtime gen3d --profile triposr      # fastest / lightest, no nvcc needed
+  harness plugins setup-runtime gen3d --profile trellis      # full extensions require CUDA toolkit (nvcc)
+  harness plugins setup-runtime gen3d --profile stable-fast  # SF3D + SPAR3D (requires nvcc + gated HF license/HF_TOKEN)
   ```
 
 The installer automatically saves `GEN3D_LOCAL_PYTHON`, and the MCP server also auto-discovers `<GEN3D_RUNTIME_DIR>/venv/bin/python` when `GEN3D_LOCAL_PYTHON` is unset. You can also point `GEN3D_LOCAL_WORKER_URL` at an external local HTTP worker.
@@ -31,7 +32,7 @@ The installer automatically saves `GEN3D_LOCAL_PYTHON`, and the MCP server also 
 
 | Setting | Default | Description |
 | --- | --- | --- |
-| `GEN3D_BACKEND` | `auto` | `auto`, `local`, or `byo`. |
+| `GEN3D_BACKEND` | `auto` | `auto`, `local`, or `byo`. `auto` prefers local and may otherwise send prompts and reference images to a configured BYO provider, except in Harness Local Only mode, where BYO is used only if this setting is explicitly `byo`. |
 | `GEN3D_BYO_PROVIDER` | `tripo` | `tripo`, `meshy`, `fal`, `replicate`, or `custom`. |
 | `GEN3D_BYO_BASE_URL` | `""` | Base URL for `custom` BYO provider (HTTPS or loopback only). |
 | `GEN3D_DEFAULT_MODEL` | `hunyuan3d-2mini-turbo` | Default local model ID. |
@@ -39,6 +40,7 @@ The installer automatically saves `GEN3D_LOCAL_PYTHON`, and the MCP server also 
 | `GEN3D_BLENDER_LIVE_VIEW` | `false` | Enables experimental interactive Blender GUI preview (extra ~1-2 GiB VRAM). |
 | `GEN3D_OPEN_ON_COMPLETE` | `true` | Automatically launches Blender with the generated model after completion (and GPU handoff release) when Live View is off or unavailable. |
 | `GEN3D_LOCAL_WORKER_URL` | `""` | Optional external local HTTP worker URL (HTTPS or loopback only). |
+| `GEN3D_EXTRA_PATH_ROOTS` | `""` | Extra directories (`:` separated, `;` on Windows) that tool file paths may use besides the project directory. |
 | `GEN3D_LOCAL_PYTHON` | `""` | Optional Python executable inside a venv with PyTorch/CUDA and 3D model libs. |
 
 ## Optional Secrets

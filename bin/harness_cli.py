@@ -79,7 +79,7 @@ AGENT_STACKS: dict[str, dict] = {
         "label": "Solo",
         "short_desc": "1 agent (Solo) with all tools",
         "default_agent": "Solo",
-        "active_agents": ("Solo", "Prompter", "Session Trace"),
+        "active_agents": ("Solo",),
         "api_agents": ("Solo",),
         "local_slots": 1,
         "supports_hybrid": False,
@@ -298,6 +298,8 @@ def load_env_vars() -> dict[str, str]:
         "INTERFACE": "cli",
         "GUI_THEME": "harness",
         "AUTO_UPDATE_CHECK": "true",
+        "UPDATE_SOURCE": "",
+        "UPDATE_LOCAL_WORKING_TREE": "true",
         "SHOW_SPLASH": "true",
     }
     if not ENV_FILE.is_file():
@@ -461,8 +463,22 @@ def _relaunch_in_terminal(
 ) -> bool:
     """When launched without a TTY (e.g. Terminal=false desktop icon) and CLI mode is needed,
     open a terminal window running Harness (matching splash size & position when given)."""
-    if hs.IS_WINDOWS or sys.stdin.isatty():
+    if sys.stdin is not None and sys.stdin.isatty():
         return False
+    if hs.IS_WINDOWS:
+        python = Path(sys.executable)
+        console_python = python.with_name("python.exe")  # pythonw.exe cannot drive a console
+        if python.name.lower() == "pythonw.exe" and console_python.is_file():
+            python = console_python
+        try:
+            subprocess.Popen(
+                [str(python), str(SCRIPT_DIR / "harness_cli.py"), "--pause-on-error", *(extra_args or [])],
+                env=hs.augmented_env(hw.child_env()),
+                creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0x10),
+            )
+        except OSError:
+            return False
+        return True
     harness_bin = str(WORKSPACE / "bin" / "harness")
     args = [harness_bin, "--pause-on-error", *(extra_args or [])]
     geom_spec = ""
@@ -1727,7 +1743,7 @@ class GpuHandoffController:
     """Serialize access to the managed llama server for one OpenCode session."""
 
     def __init__(self, stop_fn=None, restart_fn=None, status_fn=None, run_mode="local",
-                 settle_sec=0.5, max_lease_sec=1800.0, watchdog_interval_sec=1.0):
+                 settle_sec=0.5, max_lease_sec=2100.0, watchdog_interval_sec=1.0):
         self._stop = stop_fn or _stop_for_handoff
         self._restart = restart_fn or _restart_after_handoff
         self._status = status_fn or (lambda: _managed_server_running() or get_running_model_ids() is not None)
@@ -3216,7 +3232,11 @@ def _permission_blockers(path: Path) -> list[str]:
     for act, res, eff in triples:
         if eff != "allow" or act in allowed:
             continue
-        if act == "subagent" and _is_broad_wildcard(res):
+        if act == "external_directory" and isinstance(res, str) and (
+                _is_broad_wildcard(res)
+                or re.fullmatch(r"(~|\$HOME|/|[A-Za-z]:|/(home|Users)(/[^/*]+)?)([/\\]\*{1,2})*[/\\]?", res.strip())):
+            problems.append(f"broad external_directory grant ('{res}') is allowed")
+        elif act == "subagent" and _is_broad_wildcard(res):
             problems.append(f"broad subagent grant ('{res}') is allowed")
         elif act in ("shell", "edit", "webfetch", "websearch") and _is_broad_wildcard(res):
             problems.append(f"unconstrained '{act}' wildcard ('{res}') is allowed")
@@ -7478,25 +7498,36 @@ def check_for_updates(workspace: Optional[Path] = None, force: bool = False, tim
     now = time.time()
     local = ""
     try:
+        url, source_dir, overlay = _update_source(repo)
         if (repo / ".git").exists():
             head = git("rev-parse", "HEAD")
             if head.returncode == 0:
                 local = head.stdout.strip()
-        if not force:
+        if not force and not source_dir:
             cached = get_cached_update_status(repo)
             if _update_cache_fresh(cached, local):
                 return cached
         if local:
-            remote_ref = git("ls-remote", "--exit-code", "origin", "refs/heads/master")
+            remote_ref = git("ls-remote", "--exit-code", url, "HEAD" if source_dir or load_env_vars().get("UPDATE_SOURCE") else "refs/heads/master")
             if remote_ref.returncode == 2:  # No master branch
-                remote_ref = git("ls-remote", "--exit-code", "origin", "HEAD")
+                remote_ref = git("ls-remote", "--exit-code", url, "HEAD")
             if remote_ref.returncode == 0 and remote_ref.stdout.strip():
                 remote = remote_ref.stdout.split()[0]
                 if re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", remote):
                     current = local == remote or git("merge-base", "--is-ancestor", remote, "HEAD").returncode == 0
-                    status = "up_to_date" if current else "update_available"
+                    dirty_differs = False
+                    if source_dir and overlay:
+                        files, deleted = _local_changes(source_dir)
+                        state = _read_sync_state(repo)
+                        recorded = {**state.get("overlaid_files", {}), **state.get("created_files", {})}
+                        dirty_differs = ({rel: _digest(data) for rel, (data, mode) in files.items()} != recorded
+                                         or deleted != sorted(state.get("deleted_tracked", []))
+                                         or bool(state) and state.get("source") != str(source_dir))
+                    elif source_dir:
+                        dirty_differs = bool(_read_sync_state(repo))
+                    status = "up_to_date" if current and not dirty_differs else "update_available"
                     return _save_update_status(_update_status(status, local, remote, now))
-    except (OSError, subprocess.SubprocessError, UnicodeError):
+    except (OSError, ValueError, subprocess.SubprocessError, UnicodeError):
         pass
     return _save_update_status(_update_status("offline", local, checked_at=now))
 
@@ -7511,9 +7542,9 @@ def start_background_update_check(workspace: Optional[Path] = None) -> None:
         head = (git_dir / "HEAD").read_text(encoding="utf-8").strip() if git_dir.exists() else ""
         if head.startswith("ref: refs/"):
             head = (git_dir / head[5:]).read_text(encoding="ascii").strip()
-        if _update_cache_fresh(cached, head):
+        if not _update_source(workspace or WORKSPACE)[1] and _update_cache_fresh(cached, head):
             return
-    except (OSError, UnicodeError):
+    except (OSError, ValueError, UnicodeError):
         pass
     if not _update_check_lock.acquire(blocking=False):
         return
@@ -7534,171 +7565,399 @@ def _record_successful_update(repo: Path, upstream: str) -> None:
         _save_update_status(_update_status("up_to_date", shas[0], shas[1], time.time()))
 
 
-def update_harness(workspace: Optional[Path] = None, auto_confirm: bool = False) -> tuple[bool, str]:
-    """Fetch and safely apply Harness updates from git origin.
+def _update_source(repo: Path, source: Optional[str] = None,
+                   include_working_tree: Optional[bool] = None) -> tuple[str, Optional[Path], bool]:
+    cfg = load_env_vars()
+    raw = str(source if source is not None else cfg.get("UPDATE_SOURCE", "")).strip()
+    if not raw:
+        result = _run_git(repo, "remote", "get-url", "origin")
+        if result.returncode or not result.stdout.strip():
+            raise ValueError("No 'origin' git remote is configured.")
+        raw = result.stdout.strip()
+    if raw.lower().startswith("http://"):
+        raise ValueError("Refusing insecure plain HTTP update source.")
+    local = None
+    if raw.startswith("file://") or not ("://" in raw or re.match(r"[^/]+@[^:]+:", raw)):
+        path = Path(raw.removeprefix("file://")).expanduser()
+        if not path.is_absolute():
+            path = repo / path
+        local = path.resolve()
+        if (not local.is_dir() or _run_git(local, "rev-parse", "--git-dir").returncode
+                or not (local / ".git").exists() and _run_git(local, "rev-parse", "--is-bare-repository").stdout.strip() != "true"):
+            raise ValueError(f"Update source must be an existing Git directory: {local}")
+        raw = str(local)
+    elif not raw.startswith(("https://", "ssh://", "git@")):
+        raise ValueError("Update source must be a local Git directory or a trusted HTTPS/SSH Git URL.")
+    if include_working_tree is None:
+        include_working_tree = cfg.get("UPDATE_LOCAL_WORKING_TREE", "true").lower() == "true"
+    return raw, local, bool(local and include_working_tree)
 
-    Works for both standard GitHub installs (fast-forward) and personal installs
-    (merges origin/master while preserving local personal branch commits).
-    Allows untracked custom agents and auto-aborts on merge conflicts.
-    """
-    repo_dir = (workspace or WORKSPACE).resolve()
-    if shutil.which("git") is None:
-        msg = "git is not installed or not on PATH."
-        hs.notice(f"ERROR: {msg}")
-        return (False, msg)
 
-    inside = _run_git(repo_dir, "rev-parse", "--is-inside-work-tree")
-    if inside.returncode != 0 or inside.stdout.strip().lower() != "true":
-        msg = f"{repo_dir} is not a git repository; cannot auto-update."
-        hs.notice(f"ERROR: {msg}")
-        return (False, msg)
+def _sync_path(root: Path, rel: str) -> Path:
+    """Validate both the lexical path and its filesystem resolution before any I/O."""
+    parts = rel.split("/")
+    if (not rel or "\\" in rel or Path(rel).is_absolute() or ":" in rel
+            or any(p in ("", ".", "..", ".git", "__pycache__") for p in parts)
+            or any(p.endswith(".pyc") or (p == ".env" or p.startswith(".env.")) and p != ".env.example"
+                   for p in parts)
+            or rel.startswith(".opencode/agents/plg-")
+            or rel.startswith(".opencode/skills/plg-")):
+        raise ValueError(f"Unsafe or excluded sync path: {rel}")
+    path = root / rel
+    resolved = path.resolve()
+    if not resolved.is_relative_to(root.resolve()) or resolved == root.resolve():
+        raise ValueError(f"Sync path escapes repository: {rel}")
+    resolved_rel = resolved.relative_to(root.resolve()).as_posix()
+    if resolved_rel != rel:
+        # An in-tree alias must not bypass secret or Git metadata exclusions.
+        _sync_path(root, resolved_rel)
+    return path
 
-    branch = _run_git(repo_dir, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip() or "HEAD"
-    short_sha = _run_git(repo_dir, "rev-parse", "--short", "HEAD").stdout.strip()
-    origin_res = _run_git(repo_dir, "remote", "get-url", "origin")
-    if origin_res.returncode != 0 or not origin_res.stdout.strip():
-        msg = "No 'origin' git remote is configured."
-        hs.notice(f"ERROR: {msg}")
-        return (False, msg)
-    origin_url = origin_res.stdout.strip()
-    _trusted_origins = {
-        "https://github.com/auzzie98/harness",
-        "https://github.com/auzzie98/harness.git",
-        "git@github.com:auzzie98/harness.git",
-    }
-    is_local_origin = Path(origin_url).is_dir() or origin_url.startswith("file://")
-    if origin_url.lower().startswith("http://"):
-        msg = f"Refusing insecure plain HTTP update origin: {origin_url}"
-        hs.notice(f"ERROR: {msg}")
-        return (False, msg)
-    if not is_local_origin and origin_url.rstrip("/") not in _trusted_origins:
-        hs.notice(f"WARNING: Untrusted update origin: {origin_url}")
-        if not auto_confirm and not _confirm("Fetch and update from this non-official origin? [y/N]: ", default=False):
-            msg = "Update cancelled (untrusted origin)."
-            print(msg)
-            return (False, msg)
 
-    hs.section("Update Harness")
-    hs.field("Install", repo_dir)
-    hs.field("Branch", f"{branch} ({short_sha})")
-    hs.field("Origin", origin_url)
-    print("Checking for updates...")
+def _local_changes(source: Path) -> tuple[dict[str, tuple[bytes, int]], list[str]]:
+    files = {}
+    if _run_git(source, "rev-parse", "--is-bare-repository").stdout.strip() == "true":
+        return files, []
+    # Include staged changes as well as unstaged and new files.
+    changed = _run_git(source, "ls-files", "-z", "--modified", "--others", "--exclude-standard")
+    staged = _run_git(source, "diff", "--no-renames", "HEAD", "--name-only", "-z")
+    deleted = _run_git(source, "ls-files", "-z", "--deleted")
+    staged_deleted = _run_git(source, "diff", "--no-renames", "HEAD", "--diff-filter=D", "--name-only", "-z")
+    if any(r.returncode for r in (changed, staged, deleted, staged_deleted)):
+        raise ValueError("Cannot inspect local source working tree (bare sources require committed-only mode).")
+    removed = set()
+    for rel in set((deleted.stdout + staged_deleted.stdout).split("\0")) - {""}:
+        try:
+            _sync_path(source, rel)
+        except ValueError:
+            continue
+        removed.add(rel)
+    for rel in set((changed.stdout + staged.stdout).split("\0")) - {""} - removed:
+        try:
+            path = _sync_path(source, rel)
+        except ValueError:
+            continue
+        if path.is_file():
+            files[rel] = (path.read_bytes(), stat.S_IMODE(path.stat().st_mode))
+    return files, sorted(removed)
 
-    fetch = _run_git(repo_dir, "fetch", "origin")
-    if fetch.returncode != 0:
-        err = (fetch.stderr or fetch.stdout or "git fetch failed").strip()
-        hs.notice(f"ERROR: Failed to fetch from origin:\n  {err}")
-        return (False, err)
 
-    upstream = ""
-    up_res = _run_git(repo_dir, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}")
-    if up_res.returncode == 0 and up_res.stdout.strip():
-        upstream = up_res.stdout.strip()
-    else:
-        for candidate in ("origin/master", "origin/main"):
-            chk = _run_git(repo_dir, "rev-parse", "--verify", candidate)
-            if chk.returncode == 0:
-                upstream = candidate
-                break
-    if not upstream:
-        msg = "Could not determine upstream branch on origin (expected origin/master or origin/main)."
-        hs.notice(f"ERROR: {msg}")
-        return (False, msg)
+def _sync_state_path(repo: Path) -> Path:
+    result = _run_git(repo, "rev-parse", "--absolute-git-dir")
+    if result.returncode:
+        raise ValueError("Cannot locate target Git directory.")
+    return Path(result.stdout.strip()) / "harness-local-sync.json"
 
-    behind_res = _run_git(repo_dir, "rev-list", "--count", f"HEAD..{upstream}")
-    ahead_res = _run_git(repo_dir, "rev-list", "--count", f"{upstream}..HEAD")
+
+def _read_sync_state(repo: Path) -> dict:
+    path = _sync_state_path(repo)
+    if path.is_symlink():
+        raise ValueError("Refusing symlinked local sync state.")
+    state = json.loads(path.read_text()) if path.exists() else {}
+    if (not isinstance(state, dict)
+            or not isinstance(state.get("overlaid_files", {}), dict)
+            or not isinstance(state.get("created_files", {}), dict)
+            or not isinstance(state.get("deleted_tracked", []), list)
+            or any(not isinstance(rel, str) for rel in [*state.get("overlaid_files", {}),
+                   *state.get("created_files", {}), *state.get("deleted_tracked", [])])):
+        raise ValueError("Invalid local sync state; refusing update.")
+    return state
+
+
+def _digest(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _head_file(repo: Path, rel: str) -> Optional[bytes]:
+    result = subprocess.run(["git", "-C", str(repo), "show", f"HEAD:{rel}"], capture_output=True)
+    return result.stdout if result.returncode == 0 else None
+
+
+def _verify_sync_state(repo: Path, state: dict) -> set[str]:
+    paths = set(state.get("overlaid_files", {})) | set(state.get("created_files", {})) | set(state.get("deleted_tracked", []))
+    conflicts = []
+    for rel in sorted(paths):
+        path = _sync_path(repo, rel)
+        if path.is_symlink() or (path.exists() and not path.is_file()):
+            conflicts.append(rel)
+            continue
+        data = path.read_bytes() if path.exists() else None
+        head = _head_file(repo, rel)
+        expected = {**state.get("overlaid_files", {}), **state.get("created_files", {})}.get(rel)
+        if rel in state.get("deleted_tracked", []):
+            clean = data is None or data == head
+        else:
+            clean = (data is not None and _digest(data) == expected) or data == head
+        if not clean:
+            conflicts.append(rel)
+    if conflicts:
+        raise ValueError("User-edited synced files; refusing to overwrite: " + ", ".join(conflicts))
+    return paths
+
+
+def _write_sync_file(path: Path, data: bytes, mode: int) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temp = tempfile.mkstemp(prefix=".harness-sync-", dir=path.parent)
     try:
-        behind = int(behind_res.stdout.strip() or "0")
-        ahead = int(ahead_res.stdout.strip() or "0")
-    except ValueError:
-        behind, ahead = 0, 0
+        with os.fdopen(fd, "wb") as out:
+            out.write(data)
+        os.chmod(temp, mode)
+        os.replace(temp, path)
+    finally:
+        if os.path.exists(temp):
+            os.unlink(temp)
 
-    local_origin_dirty: list[str] = []
-    origin_path = Path(origin_url)
-    if origin_path.is_dir():
-        o_stat = _run_git(origin_path, "status", "--porcelain")
-        if o_stat.returncode == 0 and o_stat.stdout.strip():
-            local_origin_dirty = [ln for ln in o_stat.stdout.splitlines() if ln.strip()]
 
-    if behind == 0:
-        note = f" ({ahead} local commit(s) ahead of {upstream})" if ahead > 0 else ""
-        _record_successful_update(repo_dir, upstream)
-        msg = f"Harness is already up to date ({branch} @ {short_sha}){note}."
+def _remove_sync_file(repo: Path, rel: str) -> None:
+    path = _sync_path(repo, rel)
+    path.unlink(missing_ok=True)
+    parent = path.parent
+    while parent != repo:
+        try:
+            parent.rmdir()
+        except OSError:
+            break
+        parent = parent.parent
+
+
+def _clear_overlay(repo: Path, state: dict) -> None:
+    tracked = []
+    for rel in set(state.get("overlaid_files", {})) | set(state.get("deleted_tracked", [])) | set(state.get("created_files", {})):
+        if _head_file(repo, rel) is not None:
+            tracked.append(rel)
+        else:
+            _remove_sync_file(repo, rel)
+    if tracked:
+        result = _run_git(repo, "checkout", "HEAD", "--", *sorted(tracked))
+        if result.returncode:
+            raise ValueError(result.stderr)
+
+
+def _recover_sync_journal(repo: Path, journal: dict) -> dict:
+    """Recover an interrupted transaction only while its files still match known data."""
+    pre_head = journal.get("pre_head", "")
+    merged_head = journal.get("merged_head", pre_head)
+    head = _run_git(repo, "rev-parse", "HEAD").stdout.strip()
+    if not re.fullmatch(r"[0-9a-f]{40,64}", pre_head) or head not in (pre_head, merged_head):
+        raise ValueError("Interrupted local sync: HEAD changed; inspect .git/harness-local-sync.json before recovery.")
+    backup = journal["backup"]
+    expected = journal["incoming_digests"]
+    # Refuse recovery over new tracked edits outside the transaction.
+    changed = _run_git(repo, "diff", "--name-only", "-z", "HEAD")
+    staged = _run_git(repo, "diff", "--cached", "--quiet")
+    if changed.returncode or staged.returncode or any(rel not in backup for rel in changed.stdout.split("\0") if rel):
+        raise ValueError("Interrupted local sync: target has new edits; inspect .git/harness-local-sync.json before recovery.")
+    for rel, saved in backup.items():
+        path = _sync_path(repo, rel)
+        if path.is_symlink() or (path.exists() and not path.is_file()):
+            raise ValueError(f"Interrupted local sync: user-edited path {rel}; journal retained.")
+        data = path.read_bytes() if path.exists() else None
+        before = bytes.fromhex(saved[0]) if saved is not None else None
+        if data not in (None, before, _head_file(repo, rel)) and _digest(data) != expected.get(rel):
+            raise ValueError(f"Interrupted local sync: user-edited path {rel}; journal retained.")
+    if head != pre_head:
+        reset = _run_git(repo, "reset", "--hard", pre_head)
+        if reset.returncode:
+            raise ValueError("Cannot roll back interrupted merge; journal retained.")
+    for rel, saved in backup.items():
+        if saved is None:
+            _remove_sync_file(repo, rel)
+        else:
+            _write_sync_file(_sync_path(repo, rel), bytes.fromhex(saved[0]), saved[1])
+    previous = journal["previous_state"]
+    if previous:
+        _atomic_write(_sync_state_path(repo), json.dumps(previous) + "\n", 0o600)
+    else:
+        _sync_state_path(repo).unlink(missing_ok=True)
+    return previous
+
+
+def update_harness(workspace: Optional[Path] = None, auto_confirm: bool = False, *,
+                   source: Optional[str] = None, target: Optional[Path] = None,
+                   include_working_tree: Optional[bool] = None) -> tuple[bool, str]:
+    """Merge committed updates, then transactionally overlay a local source's edits."""
+    repo = Path(target or workspace or WORKSPACE).expanduser().resolve()
+    prior_snapshot = {}
+    old_state = {}
+    cleared = False
+    merged = False
+    pre_head = ""
+    try:
+        if _run_git(repo, "rev-parse", "--is-inside-work-tree").stdout.strip() != "true":
+            raise ValueError(f"{repo} is not a Git working tree.")
+        url, local, overlay = _update_source(repo, source, include_working_tree)
+        if local == repo:
+            raise ValueError("Update source and target must be different directories.")
+        official = {"https://github.com/auzzie98/harness", "https://github.com/auzzie98/harness.git", "git@github.com:auzzie98/harness.git"}
+        if not local and url.rstrip("/") not in official and not auto_confirm:
+            if not _confirm(f"Fetch from non-official update source {url}? [y/N]: ", default=False):
+                return False, "cancelled"
+        hs.field("Update source", url)
+        if local:
+            source_branch = _run_git(local, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
+            hs.field("Source branch", source_branch or "HEAD")
+        hs.field("Sync local working tree", "yes" if overlay else "no")
+        incoming, deleted = _local_changes(local) if overlay else ({}, [])
+        old_state = _read_sync_state(repo)
+        if old_state.get("in_progress"):
+            old_state = _recover_sync_journal(repo, old_state)
+        prior_paths = _verify_sync_state(repo, old_state)
+        # Check blockers before removing the previous overlay. Custom agents are allowed,
+        # but collisions with incoming files are checked separately below.
+        status = _run_git(repo, "status", "--porcelain", "-z", "--untracked-files=all")
+        if status.returncode:
+            raise ValueError("Cannot inspect target changes.")
+        blockers = []
+        entries = iter(status.stdout.split("\0"))
+        for entry in entries:
+            if not entry:
+                continue
+            code, rel = entry[:2], entry[3:]
+            if "R" in code or "C" in code:
+                next(entries, None)
+            if rel in prior_paths and code[0] == " ":
+                continue
+            if code == "??" and re.fullmatch(r"\.opencode/agents/[^/]+\.md", rel):
+                continue
+            if rel in prior_paths and code == "??":
+                continue
+            blockers.append(rel)
+        if blockers:
+            raise ValueError("Uncommitted target changes: " + ", ".join(blockers))
+        fetch = _run_git(repo, "fetch", url, "HEAD") if local or source or load_env_vars().get("UPDATE_SOURCE") else _run_git(repo, "fetch", "origin")
+        if fetch.returncode:
+            raise ValueError((fetch.stderr or fetch.stdout).strip())
+        upstream = "FETCH_HEAD"
+        if not (local or source or load_env_vars().get("UPDATE_SOURCE")):
+            for candidate in ("origin/master", "origin/main"):
+                if _run_git(repo, "rev-parse", "--verify", candidate).returncode == 0:
+                    upstream = candidate
+                    break
+        behind = int(_run_git(repo, "rev-list", "--count", f"HEAD..{upstream}").stdout.strip())
+        ahead = int(_run_git(repo, "rev-list", "--count", f"{upstream}..HEAD").stdout.strip())
+        pin = os.environ.get("HARNESS_UPDATE_PIN_COMMIT", "").strip().lower()
+        sha = _run_git(repo, "rev-parse", upstream).stdout.strip()
+        if pin and not sha.lower().startswith(pin):
+            raise ValueError(f"Refusing update: expected pinned commit {pin}, got {sha}.")
+        signature = _run_git(repo, "verify-commit", upstream)
+        print(f"Commit signature: {'verified' if signature.returncode == 0 else 'unsigned or unverified'} ({sha[:12]})")
+        # Validate paths, including parent symlinks, before merge or cleanup.
+        for rel in set(incoming) | set(deleted):
+            path = _sync_path(repo, rel)
+            head = _head_file(repo, rel)
+            if path.is_symlink() or (path.exists() and not path.is_file()):
+                raise ValueError(f"Incoming path collides with target: {rel}")
+            if path.exists() and head is None and rel not in prior_paths:
+                raise ValueError(f"Incoming file collides with user file: {rel}")
+            if head is not None and ahead and not (rel in incoming and incoming[rel][0] == head):
+                # Git handles committed conflicts; overlays must not silently erase personal edits.
+                base = _run_git(repo, "merge-base", "HEAD", upstream).stdout.strip()
+                if base and _run_git(repo, "diff", "--quiet", base, "HEAD", "--", rel).returncode:
+                    raise ValueError(f"Incoming overlay conflicts with personal commit: {rel}")
+        pre_head = _run_git(repo, "rev-parse", "HEAD").stdout.strip()
+        sync_paths = prior_paths | set(incoming) | set(deleted)
+        before_prompt = {}
+        for rel in sync_paths:
+            path = _sync_path(repo, rel)
+            before_prompt[rel] = (path.read_bytes(), stat.S_IMODE(path.stat().st_mode)) if path.is_file() else None
+        if not auto_confirm and not _confirm(f"Apply {behind} committed update(s) and {len(incoming) + len(deleted)} working-tree change(s)? [Y/n]: ", default=True):
+            return False, "cancelled"
+        # The prompt may have waited while an editor (or another Git command) ran.
+        if _run_git(repo, "rev-parse", "HEAD").stdout.strip() != pre_head:
+            raise ValueError("Target HEAD changed during confirmation; retry update.")
+        if _run_git(repo, "status", "--porcelain", "-z", "--untracked-files=all").stdout != status.stdout:
+            raise ValueError("Target files changed during confirmation; retry update.")
+        _verify_sync_state(repo, old_state)
+        for rel, saved in before_prompt.items():
+            path = _sync_path(repo, rel)
+            if path.is_symlink() or (path.exists() and not path.is_file()):
+                raise ValueError(f"Target path changed during confirmation: {rel}")
+            current = (path.read_bytes(), stat.S_IMODE(path.stat().st_mode)) if path.is_file() else None
+            if current != saved:
+                raise ValueError(f"Target file changed during confirmation: {rel}")
+        for rel in prior_paths:
+            path = _sync_path(repo, rel)
+            prior_snapshot[rel] = (path.read_bytes(), stat.S_IMODE(path.stat().st_mode)) if path.is_file() else None
+        journal = {"in_progress": True, "pre_head": pre_head, "previous_state": old_state,
+                   "paths": sorted(sync_paths),
+                   "backup": {rel: [saved[0].hex(), saved[1]] if saved else None
+                              for rel, saved in before_prompt.items()},
+                   "incoming_digests": {rel: _digest(data) for rel, (data, _) in incoming.items()}}
+        _atomic_write(_sync_state_path(repo), json.dumps(journal) + "\n", 0o600)
+        cleared = True
+        _clear_overlay(repo, old_state)
+        if behind:
+            result = _run_git(repo, "merge", "--ff-only" if ahead == 0 else "--no-edit", "--no-overwrite-ignore", upstream)
+            if result.returncode:
+                _run_git(repo, "merge", "--abort")
+                raise ValueError("Merge failed (aborted): " + (result.stderr or result.stdout).strip())
+            merged = True
+            journal["merged_head"] = _run_git(repo, "rev-parse", "HEAD").stdout.strip()
+            _atomic_write(_sync_state_path(repo), json.dumps(journal) + "\n", 0o600)
+        # Capture the post-merge tree so a write failure can undo a partial new overlay.
+        baseline = {}
+        state = {"source": str(local) if local else url, "applied_at": time.time(),
+                 "overlaid_files": {}, "created_files": {}, "deleted_tracked": []}
+        try:
+            for rel in sorted(set(incoming) | set(deleted)):
+                path = _sync_path(repo, rel)
+                baseline[rel] = (path.read_bytes(), stat.S_IMODE(path.stat().st_mode)) if path.is_file() else None
+                head = _head_file(repo, rel)
+                if rel in incoming:
+                    data, mode = incoming[rel]
+                    _write_sync_file(path, data, mode)
+                    state["overlaid_files" if head is not None else "created_files"][rel] = _digest(data)
+                elif head is not None:
+                    _remove_sync_file(repo, rel)
+                    state["deleted_tracked"].append(rel)
+            if incoming or state["deleted_tracked"]:
+                _atomic_write(_sync_state_path(repo), json.dumps(state) + "\n", 0o600)
+            else:
+                _sync_state_path(repo).unlink(missing_ok=True)
+        except BaseException:
+            for rel, saved in baseline.items():
+                if saved is None:
+                    _remove_sync_file(repo, rel)
+                else:
+                    _write_sync_file(_sync_path(repo, rel), *saved)
+            raise
+        cleared = False
+        try:
+            refreshed = hp.refresh_local_plugins(repo)
+            if refreshed:
+                print("Refreshed local plugins: " + ", ".join(refreshed))
+        except Exception as exc:
+            hs.notice(f"WARNING: Harness updated; local plugin refresh failed: {exc}")
+        _record_successful_update(repo, upstream)
+        unchanged = (not old_state and not incoming and not deleted or
+                     old_state.get("source") == state["source"] and
+                     old_state.get("overlaid_files", {}) == state["overlaid_files"] and
+                     old_state.get("created_files", {}) == state["created_files"] and
+                     old_state.get("deleted_tracked", []) == state["deleted_tracked"])
+        msg = ("Harness is already up to date; overlay unchanged." if not behind and unchanged else
+               f"Updated Harness: {behind} committed update(s), {len(incoming) + len(state['deleted_tracked'])} uncommitted file(s) synced.")
         print(msg)
-        if local_origin_dirty:
-            hs.notice(
-                f"NOTE: Local origin ({origin_path}) has {len(local_origin_dirty)} uncommitted file(s). "
-                "Only committed changes are available to the updater."
-            )
-        return (True, msg)
-
-    if local_origin_dirty:
-        hs.notice(
-            f"NOTE: Local origin ({origin_path}) also has {len(local_origin_dirty)} uncommitted file(s) "
-            "(those won't be included until committed in the dev repo)."
-        )
-
-    print(f"\n{behind} new update(s) available from {upstream}:")
-    log_res = _run_git(repo_dir, "log", "--oneline", "-n", "15", f"HEAD..{upstream}")
-    for line in log_res.stdout.splitlines():
-        print(f"  - {line}")
-    if behind > 15:
-        print(f"  ... and {behind - 15} more commit(s)")
-
-    status_res = _run_git(repo_dir, "status", "--porcelain", "--untracked-files=all")
-    if status_res.returncode != 0:
-        msg = f"Cannot check local changes in {repo_dir}: {status_res.stderr.strip()}"
-        hs.notice(f"ERROR: {msg}")
-        return (False, msg)
-    # Harness creates local agent files. Git still refuses an incoming file at the same path.
-    blockers = [
-        line for line in status_res.stdout.splitlines()
-        if not re.fullmatch(r"\?\? \.opencode/agents/[^/]+\.md", line)
-    ]
-    if blockers:
-        msg = f"Uncommitted changes in {repo_dir}. Commit or stash them before updating:\n" + "\n".join(blockers)
-        hs.notice(f"\nWARNING: {msg}")
-        return (False, msg)
-
-    upstream_sha = _run_git(repo_dir, "rev-parse", upstream).stdout.strip()
-    pin_commit = os.environ.get("HARNESS_UPDATE_PIN_COMMIT", "").strip().lower()
-    if pin_commit and not (upstream_sha.lower() == pin_commit or upstream_sha.lower().startswith(pin_commit)):
-        msg = f"Refusing update: {upstream} is at {upstream_sha[:12]}, expected pinned commit {pin_commit}."
-        hs.notice(f"ERROR: {msg}")
-        return (False, msg)
-    sig_res = _run_git(repo_dir, "verify-commit", upstream)
-    if sig_res.returncode == 0:
-        print(f"Commit signature: verified ({upstream_sha[:12]})")
-    else:
-        print(f"Commit signature: unsigned or unverified ({upstream_sha[:12]})")
-
-    if not auto_confirm:
-        mode_note = (
-            f" (will merge into '{branch}' and preserve your {ahead} local commit(s))"
-            if ahead > 0
-            else " (clean fast-forward)"
-        )
-        if not _confirm(f"\nApply update now{mode_note}? [Y/n]: ", default=True):
-            print("Update cancelled." + ("" if sys.stdin.isatty() else " Pass --yes to update without a terminal."))
-            return (False, "cancelled")
-
-    if ahead == 0:
-        merge_res = _run_git(repo_dir, "merge", "--ff-only", "--no-overwrite-ignore", upstream)
-    else:
-        merge_res = _run_git(repo_dir, "merge", "--no-edit", "--no-overwrite-ignore", upstream)
-
-    if merge_res.returncode != 0:
-        _run_git(repo_dir, "merge", "--abort")
-        err = (merge_res.stderr or merge_res.stdout or "merge failed").strip()
-        msg = f"Update could not be applied cleanly (aborted safely so your install is untouched):\n  {err}"
-        hs.notice(f"ERROR: {msg}")
-        return (False, msg)
-
-    _record_successful_update(repo_dir, upstream)
-    new_sha = _run_git(repo_dir, "rev-parse", "--short", "HEAD").stdout.strip()
-    msg = f"Updated Harness to {new_sha} ({branch}). Restart Harness to load the latest code."
-    print(f"\n{msg}")
-    return (True, msg)
+        print("Restart Harness to load the latest code.")
+        return True, msg
+    except BaseException as exc:
+        if cleared:
+            if merged:
+                reset = _run_git(repo, "reset", "--hard", pre_head)
+                if reset.returncode:
+                    raise ValueError("Cannot roll back merge; local sync journal retained.") from exc
+            for rel, saved in prior_snapshot.items():
+                if saved is None:
+                    _remove_sync_file(repo, rel)
+                else:
+                    _write_sync_file(_sync_path(repo, rel), *saved)
+            if old_state:
+                _atomic_write(_sync_state_path(repo), json.dumps(old_state) + "\n", 0o600)
+            else:
+                _sync_state_path(repo).unlink(missing_ok=True)
+        if not isinstance(exc, (OSError, ValueError, subprocess.SubprocessError)):
+            raise
+        hs.notice(f"ERROR: {exc}")
+        return False, str(exc)
 
 
 def default_opencode_db_path() -> Path:
@@ -8150,6 +8409,8 @@ def settings_menu() -> None:
         hs.option(10, "Projects directory")
         hs.option(11, "Models storage directory")
         hs.option(12, "Update Harness (check & pull latest updates)")
+        hs.option(17, f"Update Source (currently: {cfg.get('UPDATE_SOURCE') or 'git origin'})")
+        hs.option(18, f"Sync Local Working Tree (currently: {cfg.get('UPDATE_LOCAL_WORKING_TREE', 'true')})")
         enabled = is_update_check_enabled(cfg)
         hs.option(13, f"Check for updates on startup (currently: {'ON' if enabled else 'OFF'})")
         splash_on = is_splash_enabled(cfg)
@@ -8160,7 +8421,7 @@ def settings_menu() -> None:
         _menu_key("r", "Factory reset (restore default agents, skills, settings, stacks & schedules)", danger=True)
         print("")
         _menu_key("b", "Back")
-        choice = _read_prompt("Choose [1-16, w, r, b]: ").strip().lower()
+        choice = _read_prompt("Choose [1-18, w, r, b]: ").strip().lower()
         if choice == "1":
             select_agent_stack_menu()
         elif choice == "2":
@@ -8207,6 +8468,16 @@ def settings_menu() -> None:
             manage_agents_menu()
         elif choice == "16":
             manage_plugins_menu()
+        elif choice == "17":
+            value = _read_prompt("Update source (local Git folder or trusted URL; blank for origin): ").strip()
+            try:
+                _update_source(WORKSPACE, value)
+                update_env_vars({"UPDATE_SOURCE": value})
+            except ValueError as exc:
+                hs.notice(str(exc))
+                hs.pause_enter()
+        elif choice == "18":
+            update_env_vars({"UPDATE_LOCAL_WORKING_TREE": "false" if cfg.get("UPDATE_LOCAL_WORKING_TREE", "true") == "true" else "true"})
         elif choice == "w":
             _wipe_session_traces_menu()
         elif choice == "r":
@@ -9731,12 +10002,102 @@ def main(argv: list[str]) -> int:
         return 1
 
 
+def restore_harness_from_origin(workspace: Optional[Path] = None, auto_confirm: bool = False) -> tuple[bool, str]:
+    """Reset tracked files back to GitHub origin, clearing any local sync overlay."""
+    repo = Path(workspace or WORKSPACE).expanduser().resolve()
+    try:
+        if _run_git(repo, "rev-parse", "--is-inside-work-tree").stdout.strip() != "true":
+            raise ValueError(f"{repo} is not a Git working tree.")
+        origin = _run_git(repo, "remote", "get-url", "origin")
+        if origin.returncode or not origin.stdout.strip():
+            raise ValueError("No 'origin' git remote is configured.")
+        origin_url = origin.stdout.strip()
+        if origin_url.lower().startswith("http://"):
+            raise ValueError("Refusing insecure plain HTTP origin URL.")
+        fetch = _run_git(repo, "fetch", "origin")
+        if fetch.returncode:
+            raise ValueError((fetch.stderr or fetch.stdout).strip())
+        upstream = "FETCH_HEAD"
+        for candidate in ("origin/master", "origin/main"):
+            if _run_git(repo, "rev-parse", "--verify", candidate).returncode == 0:
+                upstream = candidate
+                break
+        sha = _run_git(repo, "rev-parse", upstream).stdout.strip()
+        ahead = int(_run_git(repo, "rev-list", "--count", f"{upstream}..HEAD").stdout.strip())
+        behind = int(_run_git(repo, "rev-list", "--count", f"HEAD..{upstream}").stdout.strip())
+        hs.field("GitHub origin", origin_url)
+        hs.field("Target ref", f"{upstream} ({sha[:12]})")
+        if not auto_confirm:
+            prompt = (
+                f"Restore Harness tracked files to {upstream} ({sha[:12]})?\n"
+                f"This clears any local sync overlay and discards {ahead} local commit(s) "
+                f"(applying {behind} upstream commit(s)). Custom untracked agents and settings are kept. [y/N]: "
+            )
+            if not _confirm(prompt, default=False):
+                return False, "cancelled"
+        state_path = _sync_state_path(repo)
+        if state_path.exists() and not state_path.is_symlink():
+            try:
+                old_state = _read_sync_state(repo)
+                _clear_overlay(repo, old_state)
+            except Exception:
+                # Best-effort overlay cleanup when recovering from a broken local update.
+                pass
+            state_path.unlink(missing_ok=True)
+        reset = _run_git(repo, "reset", "--hard", upstream)
+        if reset.returncode:
+            raise ValueError("Reset failed: " + (reset.stderr or reset.stdout).strip())
+        try:
+            refreshed = hp.refresh_local_plugins(repo)
+            if refreshed:
+                print("Refreshed local plugins: " + ", ".join(refreshed))
+        except Exception as exc:
+            hs.notice(f"WARNING: Harness restored; local plugin refresh failed: {exc}")
+        _record_successful_update(repo, upstream)
+        msg = f"Restored Harness to {upstream} ({sha[:12]}). Restart Harness to load the GitHub version."
+        print(msg)
+        return True, msg
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        hs.notice(f"ERROR: {exc}")
+        return False, str(exc)
+
+
+def _handle_update_command(argv: list[str], assume_yes: bool = False) -> int:
+    global _PAUSE_ON_ERROR
+    parser = argparse.ArgumentParser(prog="harness update")
+    parser.add_argument("--yes", "-y", action="store_true", default=assume_yes)
+    parser.add_argument("--source")
+    parser.add_argument("--target", type=Path)
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--working-tree", dest="working_tree", action="store_true")
+    group.add_argument("--committed-only", dest="working_tree", action="store_false")
+    parser.set_defaults(working_tree=None)
+    parser.add_argument("--push-local", action="store_true")
+    parser.add_argument("--restore-origin", action="store_true")
+    parser.add_argument("--pause-on-error", action="store_true")
+    args = parser.parse_args(argv)
+    _PAUSE_ON_ERROR = _PAUSE_ON_ERROR or args.pause_on_error
+    if args.restore_origin:
+        ok, _ = restore_harness_from_origin(workspace=args.target, auto_confirm=args.yes)
+        return 0 if ok else 1
+    if args.push_local:
+        args.source = str(WORKSPACE)
+        args.target = Path.home() / ".local" / "share" / "harness-personal"
+        if not args.target.is_dir() or args.target.resolve() == WORKSPACE.resolve():
+            hs.notice("ERROR: --push-local requires a separate existing personal install.")
+            return 1
+    ok, _ = update_harness(auto_confirm=args.yes, source=args.source, target=args.target,
+                           include_working_tree=args.working_tree)
+    return 0 if ok else 1
+
+
 def _main(argv: list[str]) -> int:
     global _PAUSE_ON_ERROR
     assume_yes = False
     hs.configure_windows_console(WORKSPACE)
     cmd = ""
     cli_target_dir = None
+    cli_update_args: list[str] = []
     blank_dir_flag = None
     cli_stack = ""
     cli_exec = ""
@@ -9753,12 +10114,21 @@ def _main(argv: list[str]) -> int:
     while i < len(argv):
         arg = argv[i]
         flag, sep, value = arg.partition("=")
-        if sep and flag in ("--dir", "--project", "--stack", "--exec-mode", "--local-model",
+        if sep and flag in ("--source", "--target", "--dir", "--project", "--stack", "--exec-mode", "--local-model",
                             "--api-profile", "--api-model", "--agents", "--default-agent", "--agent-model"):
             argv[i:i + 1] = [flag, value]
             continue
         if arg in ("--yes", "-y"):
             assume_yes = True
+            i += 1
+        elif arg in ("--source", "--target"):
+            if i + 1 >= len(argv):
+                hs.notice(f"ERROR: {arg} requires a path.", file=sys.stderr)
+                return 1
+            cli_update_args.extend(argv[i:i + 2])
+            i += 2
+        elif arg in ("--working-tree", "--committed-only", "--push-local"):
+            cli_update_args.append(arg)
             i += 1
         elif arg in ("--dir", "--project"):
             if i + 1 >= len(argv):
@@ -9935,6 +10305,9 @@ def _main(argv: list[str]) -> int:
             usage()
             return 1
 
+    if cli_update_args and cmd != "update":
+        hs.notice("ERROR: Update options require the update command.", file=sys.stderr)
+        return 1
     # Ensure non-empty help/doctor/setup/models/test/bench/settings never trigger recursive auto-setup.
     if cmd == "doctor":
         cfg = load_env_vars()
@@ -9998,8 +10371,7 @@ def _main(argv: list[str]) -> int:
         settings_menu()
         return 0
     if cmd == "update":
-        ok, _msg = update_harness(auto_confirm=assume_yes)
-        return 0 if ok else 1
+        return _handle_update_command(cli_update_args, assume_yes)
     if cmd == "factory-reset":
         if not assume_yes:
             if not _confirm(
@@ -10058,9 +10430,8 @@ def _main(argv: list[str]) -> int:
             splash_geo = None
             if plain and not skip_splash and is_splash_enabled(cfg):
                 splash_geo = hs.show_launch_splash(require_tty=False)
-            relaunch_args = ["--no-splash"]
-            if force_cli:
-                relaunch_args.append("--cli")
+            # Forward the whole invocation (--dir, --stack, --local-model, --exec-mode, ...).
+            relaunch_args = ["--no-splash", *(a for a in argv if a != "--no-splash")]
             if _relaunch_in_terminal(relaunch_args, geometry=splash_geo):
                 return 0
         if cli_stack or cli_exec:

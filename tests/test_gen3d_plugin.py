@@ -76,7 +76,11 @@ class TestGen3dManifestAndCatalog(unittest.TestCase):
         self.assertIsNotNone(inst)
         self.assertEqual(inst["script"], "scripts/setup_local_runtime.py")
         self.assertEqual(inst["setting_key"], "GEN3D_LOCAL_PYTHON")
-        self.assertEqual([p["id"] for p in inst["profiles"]], ["hunyuan3d", "triposr", "trellis"])
+        self.assertEqual([p["id"] for p in inst["profiles"]], ["hunyuan3d", "triposr", "trellis", "stable-fast"])
+        by_id = {m["id"]: m for m in manifest["models"]}
+        for mid in ("sf3d", "spar3d"):
+            self.assertTrue(by_id[mid]["gated"])
+            self.assertEqual(by_id[mid]["hf_files"], ["model.safetensors", "config.yaml"])
 
     def test_runtime_installer_manifest_rejects_bad_paths_and_keys(self) -> None:
         base = json.loads(GEN3D_MANIFEST.read_text(encoding="utf-8"))
@@ -166,7 +170,7 @@ class TestGen3dManifestAndCatalog(unittest.TestCase):
             "pool": "3d-gen",
             "hf_repo": "stabilityai/stable-point-aware-3d",
             "hf_revision": "main",
-            "hf_files": ["model.safetensors"],
+            "hf_files": ["model.safetensors", "config.yaml"],
             "gated": True,
         }
         for code in (401, 403):
@@ -198,6 +202,17 @@ class TestGen3dManifestAndCatalog(unittest.TestCase):
                     ok = hs.download_plugin_model(model, Path(tmp), confirmed=True, status_cb=messages.append)
             self.assertFalse(ok)
             self.assertTrue(any("HF_TOKEN" in m and "stabilityai/stable-point-aware-3d" in m for m in messages))
+
+    def test_hf_token_reads_env_then_token_file_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tok_file = Path(tmp) / "token"
+            tok_file.write_text("hf_cached_file_token\n", encoding="utf-8")
+            with mock.patch.dict(os.environ, {"HF_TOKEN": "hf_env_token", "HF_TOKEN_PATH": str(tok_file)}, clear=False):
+                self.assertEqual(hs._hf_token(), "hf_env_token")
+            clean_env = {k: v for k, v in os.environ.items() if k not in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN")}
+            clean_env["HF_TOKEN_PATH"] = str(tok_file)
+            with mock.patch.dict(os.environ, clean_env, clear=True):
+                self.assertEqual(hs._hf_token(), "hf_cached_file_token")
 
 
 class TestPluginSettingsSecretsAndLifecycle(unittest.TestCase):
@@ -341,6 +356,20 @@ class TestPluginSettingsSecretsAndLifecycle(unittest.TestCase):
         self.assertTrue(res["dry_run"])
         self.assertEqual(res["profile"], "hunyuan3d")
         self.assertTrue(any("[dry-run]" in line for line in logs))
+
+        sf_logs: list[str] = []
+        sf_res = hp.run_plugin_runtime_installer(
+            "gen3d",
+            profile="stable-fast",
+            workspace=self.ws,
+            log=sf_logs.append,
+            dry_run=True,
+        )
+        self.assertTrue(sf_res["ok"])
+        self.assertEqual(sf_res["profile"], "stable-fast")
+        self.assertTrue(any("stable-fast-3d" in line for line in sf_logs))
+        self.assertTrue(any("stable-point-aware-3d" in line for line in sf_logs))
+        self.assertTrue(any("--no-build-isolation" in line for line in sf_logs))
         # Dry run must NOT persist GEN3D_LOCAL_PYTHON
         self.assertEqual(hp.get_plugin_settings("gen3d")["GEN3D_LOCAL_PYTHON"], "")
 
@@ -516,6 +545,7 @@ class TestGen3dMcpServer(unittest.TestCase):
                 for r in self._mcp_session(
                     reqs,
                     {
+                        "GEN3D_EXTRA_PATH_ROOTS": tmp,
                         "HARNESS_MODELS_DIR": str(models_dir),
                         "HARNESS_RUN_MODE": "local",
                         "HARNESS_GPU_CONTROL_URL": "http://127.0.0.1:41234",
@@ -573,6 +603,7 @@ class TestGen3dMcpServer(unittest.TestCase):
                 for r in self._mcp_session(
                     reqs,
                     {
+                        "GEN3D_EXTRA_PATH_ROOTS": tmp,
                         "HARNESS_RUN_MODE": "local",
                         "GEN3D_BLENDER_LIVE_VIEW": "true",
                     },
@@ -645,6 +676,7 @@ class TestGen3dMcpServer(unittest.TestCase):
         threading.Thread(target=worker.serve_forever, daemon=True).start()
         env = {
             **os.environ,
+            "GEN3D_EXTRA_PATH_ROOTS": tempfile.gettempdir(),
             "GEN3D_LOCAL_WORKER_URL": f"http://127.0.0.1:{worker.server_address[1]}",
             "GEN3D_BACKEND": "local",
             "GEN3D_GPU_HANDOFF": "false",
@@ -663,7 +695,7 @@ class TestGen3dMcpServer(unittest.TestCase):
         try:
             with tempfile.TemporaryDirectory() as tmp:
                 image = Path(tmp) / "ref.png"
-                image.write_bytes(b"png")
+                image.write_bytes(b"\x89PNG")
                 send(self._call(1, "start_image_to_3d", {"image_path": str(image), "output_path": str(Path(tmp) / "o.glb")}))
                 job_id = self._payload(json.loads(proc.stdout.readline()))["job_id"]
                 started = time.monotonic()
@@ -710,7 +742,8 @@ class TestGen3dMcpServer(unittest.TestCase):
             try:
                 replies = {
                     r["id"]: self._payload(r)
-                    for r in self._mcp_session(reqs, {"BLENDER_PATH": str(fake), "DISPLAY": ":99"})
+                    for r in self._mcp_session(
+                        reqs, {"BLENDER_PATH": str(fake), "DISPLAY": ":99", "GEN3D_EXTRA_PATH_ROOTS": tmp})
                 }
                 self.assertTrue(replies[1]["ok"])
                 self.assertNotIn("already_open", replies[1])
@@ -745,7 +778,7 @@ class TestGen3dMcpServer(unittest.TestCase):
                     },
                 )
             ]
-            result = self._payload(self._mcp_session(reqs, {}, timeout=240)[0])
+            result = self._payload(self._mcp_session(reqs, {"GEN3D_EXTRA_PATH_ROOTS": tmp}, timeout=240)[0])
             self.assertTrue(result["ok"], result)
             self.assertTrue(out.is_file())
             self.assertGreater(out.stat().st_size, 10 * 1024)
@@ -789,7 +822,7 @@ class TestGuiSmoke(unittest.TestCase):
                 sdlg = hg.PluginSettingsDialog(parent, plugin)
                 self.assertTrue(sdlg.warning_label.isHidden())
                 self.assertIsNotNone(sdlg.runtime_profile_combo)
-                self.assertEqual(sdlg.runtime_profile_combo.count(), 3)
+                self.assertEqual(sdlg.runtime_profile_combo.count(), 4)
                 self.assertIsNotNone(sdlg.btn_runtime_install)
                 # Uncheck GPU handoff -> amber warning visible
                 sdlg.widgets["GEN3D_GPU_HANDOFF"].setChecked(False)
@@ -824,6 +857,181 @@ class TestGuiSmoke(unittest.TestCase):
                     win.deleteLater()
                 parent.deleteLater()
                 app.processEvents()
+
+
+class TestLocalWorkerStabilityBackends(unittest.TestCase):
+    def test_sf3d_and_spar3d_backends_in_local_worker(self) -> None:
+        import importlib.util
+        import types
+
+        worker_path = GEN3D_DIR / "mcp" / "local_worker.py"
+        spec = importlib.util.spec_from_file_location("gen3d_local_worker_test", worker_path)
+        assert spec and spec.loader
+        lw = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(lw)
+
+        class FakeMesh:
+            bounds = [[0.0, -1.0, 0.0], [2.0, 1.0, 2.0]]
+
+            def __init__(self) -> None:
+                self.translated = None
+
+            def apply_translation(self, vec: list[float]) -> None:
+                self.translated = vec
+
+            def export(self, out_path: str, file_type: str = "glb") -> None:
+                Path(out_path).write_bytes(b"glTF-fake-pbr-" + file_type.encode("utf-8"))
+
+        fake_torch = types.ModuleType("torch")
+        fake_torch.cuda = types.SimpleNamespace(
+            is_available=lambda: True,
+            manual_seed_all=lambda _s: None,
+            get_device_properties=lambda _idx: types.SimpleNamespace(total_memory=12 * 1024**3),
+        )
+        fake_torch.manual_seed = lambda _s: None
+
+        class _NoGrad:
+            def __enter__(self) -> None:
+                return None
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+        fake_torch.no_grad = lambda: _NoGrad()
+
+        fake_pil = types.ModuleType("PIL")
+        fake_pil_img = types.ModuleType("PIL.Image")
+
+        class _FakeImg:
+            mode = "RGBA"
+
+            def convert(self, _mode: str) -> "_FakeImg":
+                return self
+
+            def getextrema(self) -> tuple[tuple[int, int], ...]:
+                return ((0, 255), (0, 255), (0, 255), (0, 255))
+
+        fake_pil_img.open = lambda _p: _FakeImg()
+        fake_pil.Image = fake_pil_img
+
+        recorded: dict[str, dict] = {}
+
+        class FakeSF3D:
+            @classmethod
+            def from_pretrained(cls, model_dir: str, config_name: str, weight_name: str) -> "FakeSF3D":
+                recorded["sf3d_load"] = {"dir": model_dir, "cfg": config_name, "wt": weight_name}
+                return cls()
+
+            def eval(self) -> "FakeSF3D":
+                return self
+
+            def to(self, _dev: str) -> "FakeSF3D":
+                return self
+
+            def run_image(self, _img: object, bake_resolution: int = 1024, remesh: str = "none", vertex_count: int = -1):
+                recorded["sf3d_run"] = {
+                    "is_list": isinstance(_img, list),
+                    "bake": bake_resolution,
+                    "remesh": remesh,
+                    "verts": vertex_count,
+                }
+                return FakeMesh(), {}
+
+        class FakeSPAR3D:
+            @classmethod
+            def from_pretrained(
+                cls, model_dir: str, config_name: str, weight_name: str, low_vram_mode: bool = False
+            ) -> "FakeSPAR3D":
+                recorded["spar3d_load"] = {
+                    "dir": model_dir,
+                    "cfg": config_name,
+                    "wt": weight_name,
+                    "low_vram": low_vram_mode,
+                }
+                return cls()
+
+            def eval(self) -> "FakeSPAR3D":
+                return self
+
+            def to(self, _dev: str) -> "FakeSPAR3D":
+                return self
+
+            def run_image(self, _img: object, bake_resolution: int = 1024, remesh: str = "none", vertex_count: int = -1):
+                recorded["spar3d_run"] = {
+                    "is_list": isinstance(_img, list),
+                    "bake": bake_resolution,
+                    "remesh": remesh,
+                    "verts": vertex_count,
+                }
+                return FakeMesh(), {}
+
+        sf3d_pkg = types.ModuleType("sf3d")
+        sf3d_sys = types.ModuleType("sf3d.system")
+        sf3d_sys.SF3D = FakeSF3D
+        sf3d_ut = types.ModuleType("sf3d.utils")
+        sf3d_ut.resize_foreground = lambda img, _r: img
+        sf3d_pkg.system = sf3d_sys
+        sf3d_pkg.utils = sf3d_ut
+
+        spar3d_pkg = types.ModuleType("spar3d")
+        spar3d_sys = types.ModuleType("spar3d.system")
+        spar3d_sys.SPAR3D = FakeSPAR3D
+        spar3d_ut = types.ModuleType("spar3d.utils")
+        spar3d_ut.foreground_crop = lambda img, _r: img
+        spar3d_pkg.system = spar3d_sys
+        spar3d_pkg.utils = spar3d_ut
+
+        fake_mods = {
+            "torch": fake_torch,
+            "PIL": fake_pil,
+            "PIL.Image": fake_pil_img,
+            "sf3d": sf3d_pkg,
+            "sf3d.system": sf3d_sys,
+            "sf3d.utils": sf3d_ut,
+            "spar3d": spar3d_pkg,
+            "spar3d.system": spar3d_sys,
+            "spar3d.utils": spar3d_ut,
+        }
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(sys.modules, fake_mods), mock.patch.dict(
+            os.environ, {k: v for k, v in os.environ.items() if k != "SPAR3D_LOW_VRAM"}, clear=True
+        ):
+            root = Path(tmp)
+            ref_img = root / "in.png"
+            ref_img.write_bytes(b"png")
+
+            for mid, backend in (("sf3d", "sf3d"), ("spar3d", "spar3d")):
+                mdir = root / mid
+                mdir.mkdir()
+                (mdir / "model.safetensors").write_bytes(b"weights")
+                (mdir / "config.yaml").write_text("system: {}\n", encoding="utf-8")
+                out_glb = root / f"{mid}.glb"
+                args = types.SimpleNamespace(
+                    model_id=mid,
+                    backend=backend,
+                    model_dir=str(mdir),
+                    concept_model_dir="",
+                    concept_output="",
+                    task="image-to-3d",
+                    input=str(ref_img),
+                    output=str(out_glb),
+                    seed=42,
+                    format="glb",
+                    negative_prompt="",
+                    target_triangles=4000,
+                    texture_size=2048,
+                )
+                out_path, meta = lw.run_backend(args)
+                self.assertEqual(out_path, str(out_glb))
+                self.assertTrue(out_glb.is_file())
+                self.assertTrue(meta["textured"])
+                self.assertEqual(meta["texture_size"], 2048)
+
+            self.assertEqual(recorded["sf3d_load"]["cfg"], "config.yaml")
+            self.assertEqual(recorded["sf3d_run"], {"is_list": True, "bake": 2048, "remesh": "triangle", "verts": 2000})
+            # 12 GiB GPU must auto-enable low_vram_mode=True on SPAR3D
+            self.assertTrue(recorded["spar3d_load"]["low_vram"])
+            self.assertEqual(recorded["spar3d_run"], {"is_list": True, "bake": 2048, "remesh": "triangle", "verts": 2000})
 
 
 if __name__ == "__main__":

@@ -251,6 +251,8 @@ class TestSyncBackends(TempScheduleEnv):
 
         def fake_run(cmd, **kwargs):
             calls.append(list(cmd))
+            if cmd[:2] == ["schtasks", "/Query"] and "/XML" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, r'<Arguments>"C:\h\harness_cli.py" schedule run stale-one</Arguments>', "")
             if cmd[:2] == ["schtasks", "/Query"]:
                 return subprocess.CompletedProcess(cmd, 0, '"\\Harness\\stale-one","Ready"\n"\\Other\\keep","Ready"\n', "")
             return subprocess.CompletedProcess(cmd, 0, "", "")

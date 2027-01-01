@@ -127,10 +127,8 @@ def _save_harness_env_key(key: str, value: str) -> None:
 def _save_harness_env_key_locked(key: str, value: str) -> None:
     lines: list[str] = []
     if HARNESS_ENV_FILE.is_file():
-        try:
-            lines = HARNESS_ENV_FILE.read_text(encoding="utf-8", errors="replace").splitlines()
-        except OSError:
-            lines = []
+        # An unreadable file raises: treating it as empty would discard every other setting.
+        lines = HARNESS_ENV_FILE.read_text(encoding="utf-8", errors="surrogateescape").splitlines()
     new_line = f"export {key}={_shell_quote(value)}"
     replaced = False
     out_lines: list[str] = []
@@ -148,7 +146,7 @@ def _save_harness_env_key_locked(key: str, value: str) -> None:
     content = "\n".join(out_lines) + "\n"
     fd, tmp_name = tempfile.mkstemp(prefix=".cloud-coder.env.", dir=str(HARNESS_ENV_FILE.parent))
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        with os.fdopen(fd, "w", encoding="utf-8", errors="surrogateescape") as fh:
             fh.write(content)
         if not IS_WINDOWS:
             os.chmod(tmp_name, 0o600)
@@ -2758,7 +2756,17 @@ def parse_hf_source_input(text: str) -> dict:
 
 
 def _hf_token() -> str:
-    return (os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN") or "").strip()
+    tok = (os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN") or "").strip()
+    if tok:
+        return tok
+    hf_home = Path(os.environ.get("HF_HOME") or (Path.home() / ".cache" / "huggingface"))
+    tok_file = Path(os.environ.get("HF_TOKEN_PATH") or (hf_home / "token"))
+    try:
+        if tok_file.is_file() and not tok_file.is_symlink():
+            return tok_file.read_text(encoding="utf-8").strip()
+    except OSError:
+        pass
+    return ""
 
 
 def _hf_tree(repo: str, revision: str, folder: str, token: str) -> list:
@@ -3948,7 +3956,10 @@ def _plugin_child(root: Path, relative: str) -> Optional[Path]:
 
 def plugin_model_dir(model: dict, models_dir: Path) -> Optional[Path]:
     pool, mid = model.get("pool"), model.get("id")
-    if not all(isinstance(v, str) and re.fullmatch(r"[a-z0-9][a-z0-9-]{0,63}", v) for v in (pool, mid)):
+    if not isinstance(pool, str) or not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,63}", pool):
+        return None
+    if (not isinstance(mid, str) or len(mid) > 64
+            or not re.fullmatch(r"[a-z0-9][a-z0-9-]*(?:\.[a-z0-9][a-z0-9-]*)*", mid)):
         return None
     root = Path(models_dir)
     try:

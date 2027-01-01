@@ -338,7 +338,7 @@ Harness is an **early public beta** and is **not security-hardened yet**. Do **n
 
 Current known limitations and residuals (tracked publicly in pinned issue [#52](https://github.com/auzzie98/harness/issues/52)):
 
-- **Guardrails, not an OS sandbox ([#11](https://github.com/auzzie98/harness/issues/11)):** Shell-capable agents (`Solo`, `worker`, `developer`) execute with your OS user account's full authority. Permission rules reduce accidental access, not a determined sandbox escape.
+- **Guardrails, not an OS sandbox ([#11](https://github.com/auzzie98/harness/issues/11)):** Shell-capable agents (`Solo`, `worker`, `developer`) execute with your OS user account's full authority. Permission rules reduce accidental access, not a determined sandbox escape. Local plugin MCP servers and installers also run under your account, so install only plugins you trust.
 - **Best-effort secret guards and redaction:** Secret-file denies, symlink/hardlink checks, write-target checks, and output redaction are actively being hardened and verified, but cannot guarantee protection against renamed/obfuscated secret files or arbitrary host-level commands.
 - **Hardening patches awaiting independent VM retest:** Several hardening fixes are already merged on `master` and labeled `hardening` + `awaiting-retest` in [GitHub Issues](https://github.com/auzzie98/harness/issues) pending full VM verification.
 - **Supply-chain residuals ([#12](https://github.com/auzzie98/harness/issues/12)):** Built-in Hugging Face catalog entries currently default to `main` without per-file SHA-256 hashes (custom entries support optional revision/SHA-256 pins). Core tool installers (`OpenCode`, `llama.cpp`, `uv`, `Pandoc`, `Typst`) download pinned GitHub releases with verified SHA-256 checksums.

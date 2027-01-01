@@ -594,7 +594,7 @@ async function launchBlenderViewer(resolved) {
   }
 
   const { tempDir, scriptPath } = await writeViewerScript(resolved, ext);
-  const argv = ext === '.blend' ? [resolved, '--python', scriptPath] : ['--python', scriptPath];
+  const argv = ext === '.blend' ? ['--disable-autoexec', resolved, '--python', scriptPath] : ['--disable-autoexec', '--python', scriptPath];
 
   const child = spawn(blender.binary, argv, {
     shell: false,
@@ -664,11 +664,11 @@ export async function openBlenderLiveView(opts = {}) {
     }
     const ext = path.extname(assetPath).toLowerCase();
     if (ext === '.blend') {
-      argv = [assetPath];
+      argv = ['--disable-autoexec', assetPath];
     } else if (SUPPORTED_INPUT_EXTS.has(ext)) {
       const viewer = await writeViewerScript(assetPath, ext);
       tempDir = viewer.tempDir;
-      argv = ['--python', viewer.scriptPath];
+      argv = ['--disable-autoexec', '--python', viewer.scriptPath];
     } else {
       return {
         ok: false,

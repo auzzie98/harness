@@ -4,7 +4,9 @@
  * Never logs or returns API key values.
  */
 
+import { lookup } from 'node:dns/promises';
 import { mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { BlockList, isIP } from 'node:net';
 import path from 'node:path';
 
 const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '[::1]']);
@@ -138,8 +140,43 @@ function sleep(ms, signal) {
   });
 }
 
-async function fetchJson(url, options = {}, signal = null) {
-  const res = await fetch(url, { ...options, signal });
+const PRIVATE_NETS = new BlockList();
+for (const [net, bits] of [['0.0.0.0', 8], ['10.0.0.0', 8], ['100.64.0.0', 10], ['127.0.0.0', 8],
+  ['169.254.0.0', 16], ['172.16.0.0', 12], ['192.168.0.0', 16], ['224.0.0.0', 3]]) PRIVATE_NETS.addSubnet(net, bits);
+for (const [net, bits] of [['::', 127], ['fc00::', 7], ['fe80::', 10], ['ff00::', 8]]) PRIVATE_NETS.addSubnet(net, bits, 'ipv6');
+
+/**
+ * Fetch a provider URL. Credentials and non-public destinations are allowed only on the
+ * configured origin; every redirect hop is re-checked. (DNS can still change after lookup.)
+ */
+async function providerFetch(rawUrl, options, trustedBase) {
+  const trusted = new URL(trustedBase).origin;
+  let url = new URL(rawUrl);
+  let opts = { ...options, redirect: 'manual' };
+  for (let hop = 0; hop <= 5; hop += 1) {
+    if (url.origin !== trusted) {
+      validateEndpointUrl(url.href, 'Provider URL');
+      const host = url.hostname.replace(/^\[|\]$/g, '');
+      const addresses = isIP(host) ? [{ address: host }] : await lookup(host, { all: true });
+      if (url.protocol !== 'https:' || addresses.some(a => PRIVATE_NETS.check(a.address, isIP(a.address) === 6 ? 'ipv6' : 'ipv4'))) {
+        throw Error('Provider returned a URL pointing at a private or non-HTTPS destination.');
+      }
+      const headers = new Headers(opts.headers);
+      headers.delete('authorization');
+      opts = { ...opts, headers };
+    }
+    const res = await fetch(url, opts);
+    const location = res.status >= 300 && res.status < 400 ? res.headers.get('location') : null;
+    if (!location) return res;
+    // A redirected request never re-sends the body.
+    url = new URL(location, url);
+    opts = { ...opts, method: 'GET', body: undefined };
+  }
+  throw Error('Provider redirected too many times.');
+}
+
+async function fetchJson(url, options = {}, signal = null, trustedBase = url) {
+  const res = await providerFetch(url, { ...options, signal }, trustedBase);
   const text = await res.text();
   let data = null;
   if (text) {
@@ -157,9 +194,9 @@ async function fetchJson(url, options = {}, signal = null) {
   return data;
 }
 
-async function downloadAsset(rawUrl, outputPath, signal, headers = {}) {
+async function downloadAsset(rawUrl, outputPath, signal, trustedBase, headers = {}) {
   const url = validateEndpointUrl(rawUrl, 'Download URL');
-  const res = await fetch(url, { method: 'GET', headers, signal });
+  const res = await providerFetch(url, { method: 'GET', headers, signal }, trustedBase);
   if (!res.ok) {
     throw Error(`Failed to download generated 3D asset (HTTP ${res.status}).`);
   }
@@ -240,7 +277,7 @@ async function runTripo(cfg, opts) {
       const modelUrl = data.output?.pbr_model || data.output?.model || data.output?.rendered_image;
       if (!modelUrl) throw Error('Tripo3D task succeeded without a model URL.');
       onProgress?.(0.92, 'Downloading generated mesh from Tripo3D...');
-      return downloadAsset(modelUrl, output_path, signal);
+      return downloadAsset(modelUrl, output_path, signal, cfg.baseUrl);
     }
     if (status === 'failed' || status === 'cancelled' || status === 'banned' || status === 'expired') {
       throw Error(`Tripo3D task ${status}.`);
@@ -294,7 +331,7 @@ async function runMeshy(cfg, opts) {
       const modelUrl = urls[format] || urls.glb || urls.fbx || urls.obj;
       if (!modelUrl) throw Error('Meshy task succeeded without a downloadable model URL.');
       onProgress?.(0.92, 'Downloading generated mesh from Meshy...');
-      return downloadAsset(modelUrl, output_path, signal);
+      return downloadAsset(modelUrl, output_path, signal, cfg.baseUrl);
     }
     if (data?.status === 'FAILED' || data?.status === 'EXPIRED' || data?.status === 'CANCELED') {
       throw Error(`Meshy task ${data.status}: ${data.task_error?.message || 'unknown error'}`);
@@ -340,9 +377,9 @@ async function runFal(cfg, opts) {
 
   while (Date.now() < deadline) {
     await sleep(3000, signal);
-    const status = await fetchJson(statusUrl, { headers: { Authorization: `Key ${cfg.apiKey}` } }, signal);
+    const status = await fetchJson(statusUrl, { headers: { Authorization: `Key ${cfg.apiKey}` } }, signal, cfg.baseUrl);
     if (status?.status === 'COMPLETED') {
-      const result = await fetchJson(responseUrl, { headers: { Authorization: `Key ${cfg.apiKey}` } }, signal);
+      const result = await fetchJson(responseUrl, { headers: { Authorization: `Key ${cfg.apiKey}` } }, signal, cfg.baseUrl);
       const modelUrl =
         result?.model_mesh?.url ||
         result?.mesh?.url ||
@@ -351,7 +388,7 @@ async function runFal(cfg, opts) {
         result?.output?.url;
       if (!modelUrl) throw Error('fal.ai completed without a mesh download URL.');
       onProgress?.(0.92, 'Downloading generated mesh from fal.ai...');
-      return downloadAsset(modelUrl, output_path, signal);
+      return downloadAsset(modelUrl, output_path, signal, cfg.baseUrl);
     }
     if (status?.status === 'FAILED' || status?.status === 'CANCELLED') {
       throw Error(`fal.ai job ${status.status}.`);
@@ -389,7 +426,7 @@ async function runReplicate(cfg, opts) {
 
   while (Date.now() < deadline) {
     await sleep(3000, signal);
-    const pred = await fetchJson(pollUrl, { headers: { Authorization: `Bearer ${cfg.apiKey}` } }, signal);
+    const pred = await fetchJson(pollUrl, { headers: { Authorization: `Bearer ${cfg.apiKey}` } }, signal, cfg.baseUrl);
     if (pred?.status === 'succeeded') {
       const out = pred.output;
       const modelUrl =
@@ -398,7 +435,7 @@ async function runReplicate(cfg, opts) {
           : out?.model_file || out?.glb || out?.mesh || (Array.isArray(out) ? out.find(v => typeof v === 'string') : null);
       if (!modelUrl) throw Error('Replicate succeeded without an output model URL.');
       onProgress?.(0.92, 'Downloading generated mesh from Replicate...');
-      return downloadAsset(modelUrl, output_path, signal);
+      return downloadAsset(modelUrl, output_path, signal, cfg.baseUrl);
     }
     if (pred?.status === 'failed' || pred?.status === 'canceled') {
       throw Error(`Replicate prediction ${pred.status}: ${pred.error || 'unknown error'}`);
@@ -444,7 +481,7 @@ async function runCustom(cfg, opts) {
   }
   const directUrl = data?.model_url || data?.output_url || data?.download_url;
   if (directUrl) {
-    return downloadAsset(directUrl, output_path, signal, cfg.apiKey ? { Authorization: `Bearer ${cfg.apiKey}` } : {});
+    return downloadAsset(directUrl, output_path, signal, cfg.baseUrl, cfg.apiKey ? { Authorization: `Bearer ${cfg.apiKey}` } : {});
   }
   const statusUrlRaw = data?.status_url || (data?.job_id ? `${cfg.baseUrl}/jobs/${encodeURIComponent(data.job_id)}` : null);
   if (!statusUrlRaw) {
@@ -453,12 +490,12 @@ async function runCustom(cfg, opts) {
   const statusUrl = validateEndpointUrl(statusUrlRaw, 'Custom status_url');
   while (Date.now() < deadline) {
     await sleep(2000, signal);
-    const st = await fetchJson(statusUrl, { headers: cfg.apiKey ? { Authorization: `Bearer ${cfg.apiKey}` } : {} }, signal);
+    const st = await fetchJson(statusUrl, { headers: cfg.apiKey ? { Authorization: `Bearer ${cfg.apiKey}` } : {} }, signal, cfg.baseUrl);
     if (typeof st?.progress === 'number') onProgress?.(Math.min(0.95, Math.max(0.2, st.progress)), st.message || st.status || 'Running');
     if (st?.status === 'succeeded' || st?.status === 'completed') {
       const url = st.model_url || st.output_url || st.download_url;
       if (!url) throw Error('Custom endpoint completed without a model URL.');
-      return downloadAsset(url, output_path, signal, cfg.apiKey ? { Authorization: `Bearer ${cfg.apiKey}` } : {});
+      return downloadAsset(url, output_path, signal, cfg.baseUrl, cfg.apiKey ? { Authorization: `Bearer ${cfg.apiKey}` } : {});
     }
     if (st?.status === 'failed' || st?.status === 'cancelled') {
       throw Error(`Custom endpoint job ${st.status}: ${st.error || 'unknown error'}`);

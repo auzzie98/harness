@@ -667,7 +667,7 @@ async function startLiveSession({ blend_path, watch_file = true, shading = 'MATE
   await writeFile(configPath, JSON.stringify({
     token, ready_path: readyPath, watch_file, shading, blend_path: blend_path || null,
   }), { mode: 0o600 });
-  const argv = [...(blend_path ? [blend_path] : []), '--python', bridgePath, '--', configPath];
+  const argv = ['--disable-autoexec', ...(blend_path ? [blend_path] : []), '--python', bridgePath, '--', configPath];
   const child = launch(argv, false);
   let exitedEarly = false;
   let exitCode = null;
@@ -774,7 +774,7 @@ async function call(name, input) {
   if (args.script_path && !(await stat(args.script_path)).isFile()) throw Error('Expected a .py file');
   if (name === 'open_in_blender') {
     if (args.live) return startLiveSession(args);
-    const argv = args.blend_path ? [args.blend_path] : [];
+    const argv = ['--disable-autoexec', ...(args.blend_path ? [args.blend_path] : [])];
     const child = launch(argv, false);
     await once(child, 'spawn');
     return { pid: child.pid, live: false, command: [binary, ...argv] };

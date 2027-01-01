@@ -1157,8 +1157,12 @@ class _ApiModelProbeThread(QThread):
         self.api_key = api_key
 
     def run(self) -> None:
-        ok, models, msg = hc.probe_api_models(self.base_url, self.api_key, limit=None)
-        self.finished_probe.emit(bool(ok), list(models), str(msg))
+        try:
+            ok, models, msg = hc.probe_api_models(self.base_url, self.api_key, limit=None)
+        except Exception as exc:
+            ok, models, msg = False, [], str(exc) or type(exc).__name__
+        # Provider and transport errors can echo the credential.
+        self.finished_probe.emit(bool(ok), list(models), hsched.redact_output(str(msg), [self.api_key]))
 
 
 class ApiProfileManagerDialog(QDialog):
@@ -1383,7 +1387,8 @@ class ApiProfileManagerDialog(QDialog):
         self.probe_status.setText(f"Fetching models from {url.rstrip('/')}/models ...")
         self._probe_thread = _ApiModelProbeThread(url, key)
         self._probe_thread.finished_probe.connect(self._on_probe_done)
-        self._probe_thread.start()
+        # Retained globally so closing the dialog cannot destroy a running QThread.
+        _start_thread(self._probe_thread)
 
     def _on_probe_done(self, ok: bool, models: list, msg: str) -> None:
         self.btn_probe.setEnabled(True)
@@ -2229,6 +2234,39 @@ def _plugin_secret_specs(plugin: dict) -> list[dict]:
     return [s for s in specs or plugin.get("secrets") or [] if isinstance(s, dict) and s.get("key")]
 
 
+def _plugin_setting_key(plugin: dict, suffix: str) -> str:
+    """Find a plugin's namespaced setting without assuming its prefix."""
+    return next((str(spec["key"]) for spec in plugin.get("settings") or []
+                 if isinstance(spec, dict) and str(spec.get("key", "")).endswith(suffix)), "")
+
+
+def _plugin_byo_ready(plugin: dict, values: dict) -> bool:
+    provider = str(values.get(_plugin_setting_key(plugin, "_BYO_PROVIDER")) or "")
+    declared = {spec["key"] for spec in plugin.get("secrets") or []
+                if isinstance(spec, dict) and spec.get("key")}
+    configured = declared & set(plugin.get("secrets_configured") or [])
+    if provider == "custom":
+        raw = str(values.get(_plugin_setting_key(plugin, "_BYO_BASE_URL")) or "").strip()
+        try:
+            url = urllib.parse.urlsplit(raw)
+            return bool(url.hostname and not url.username and not url.password
+                        and (url.scheme == "https" or (url.scheme == "http" and url.hostname
+                             in ("localhost", "127.0.0.1", "::1"))) and url.port != 0)
+        except ValueError:
+            return False
+    key = {"tripo": "TRIPO_API_KEY", "meshy": "MESHY_API_KEY",
+           "elevenlabs": "ELEVENLABS_API_KEY", "fal": "FAL_KEY",
+           "replicate": "REPLICATE_API_TOKEN", "openai": "OPENAI_API_KEY"}.get(provider)
+    return key in configured
+
+
+def _plugin_model_owner_hint(plugin: dict, pid: str) -> str:
+    agents = [a for a in plugin.get("agents") or [] if isinstance(a, dict) and a.get("mcp")]
+    generator = next((a for a in agents if a.get("id") == "generator"), None)
+    owner = generator or next(iter(agents), {})
+    return str(owner.get("name") or f"plg-{pid}-*")
+
+
 class _PluginRuntimeInstallThread(QThread):
     log_line = Signal(str)
     finished_result = Signal(bool, dict, str)
@@ -2504,10 +2542,8 @@ class PluginSettingsDialog(QDialog):
             self.runtime_status.setText("Cancelling runtime installation...")
 
     def _runtime_install_finished(self, ok: bool, result: dict, error: str) -> None:
-        thread = self._runtime_thread
+        # _LIVE_THREADS keeps the thread alive until it has actually finished.
         self._runtime_thread = None
-        if thread is not None:
-            thread.deleteLater()
         if self.btn_runtime_install is not None:
             self.btn_runtime_install.setEnabled(True)
         if self.runtime_profile_combo is not None:
@@ -3314,13 +3350,13 @@ class ModelCatalogDialog(_ModelDialog):
             plugin = next((p for p in hp.list_plugins() if p["id"] == pid), {})
             keys = [
                 spec["key"] for spec in plugin.get("settings") or []
-                if str(spec.get("key", "")).endswith("DEFAULT_MODEL")
+                if str(spec.get("key", "")).endswith("_DEFAULT_MODEL")
                 and model["id"] in [_setting_option(o)[0] for o in spec.get("options") or []]
             ]
             if not keys:
                 self.status_label.setText(f"Plugin '{pid}' has no default-model setting that accepts {model['id']}.")
                 return
-            key = "GEN3D_DEFAULT_MODEL" if "GEN3D_DEFAULT_MODEL" in keys else keys[0]
+            key = keys[0]
             hp.set_plugin_settings(pid, {key: model["id"]})
         except Exception as exc:
             QMessageBox.warning(self, "Save Failed", str(exc) or type(exc).__name__)
@@ -3950,6 +3986,12 @@ class HarnessMainWindow(QMainWindow):
         form.addRow(self.launch_plugin_model_label, self.launch_plugin_model_row)
         self.launch_plugin_model_label.hide()
         self.launch_plugin_model_row.hide()
+        self.launch_extra_plugin_models_box = QWidget()
+        self.launch_extra_plugin_models_layout = QFormLayout(self.launch_extra_plugin_models_box)
+        self.launch_extra_plugin_models_layout.setContentsMargins(0, 0, 0, 0)
+        form.addRow(self.launch_extra_plugin_models_box)
+        self.launch_extra_plugin_models_box.hide()
+        self._launch_extra_plugin_model_rows: list[dict] = []
         self._active_launch_pool: Optional[dict] = None
         self._refreshing_launch_plugin_models = False
 
@@ -3998,7 +4040,7 @@ class HarnessMainWindow(QMainWindow):
         self.launch_readiness_label.setObjectName("muted")
         status_layout.addWidget(self.launch_readiness_label)
         self.launch_tips_label = QLabel(
-            "• Solo runs 1 main agent (with Prompter & Session Trace utility roles) in Focused mode.\n"
+            "• Solo runs a single agent with all tools in Focused mode.\n"
             "• Dual / Full Team / Plugin stacks split planning, coding, and review across specialized agents.\n"
             "• Switch Run Mode between Local Only or Hybrid and choose each agent's model in the Agent Stack Builder."
         )
@@ -4393,7 +4435,7 @@ class HarnessMainWindow(QMainWindow):
         matched = []
         for pool in pools:
             pid = str(pool.get("plugin_id") or "")
-            if not pid:
+            if not pid or not pool.get("plugin_enabled"):
                 continue
             prefix = f"plg-{pid}-"
             if (
@@ -4410,171 +4452,195 @@ class HarnessMainWindow(QMainWindow):
         self._refreshing_launch_plugin_models = True
         try:
             pools = self._active_stack_model_pools()
-            if not pools:
-                self._active_launch_pool = None
-                self.launch_plugin_model_label.hide()
-                self.launch_plugin_model_row.hide()
-                self.cs_plugin_model_note.hide()
-                return
-            pool = pools[0]
-            self._active_launch_pool = pool
-            pid = str(pool["plugin_id"])
-            pool_label = str(pool.get("label") or pid)
-            self.launch_plugin_model_label.setText(f"{pool_label} Model:")
-
-            plugin_meta = {}
-            try:
-                plugin_meta = next((p for p in hp.list_plugins() if p["id"] == pid), {})
-            except Exception:
-                plugin_meta = {}
-            setting_specs = [s for s in plugin_meta.get("settings") or [] if isinstance(s, dict) and s.get("key")]
-            setting_values = {}
-            try:
-                setting_values = hp.get_plugin_settings(pid)
-            except Exception:
-                setting_values = dict(plugin_meta.get("setting_values") or {})
-            secrets_configured = set(plugin_meta.get("secrets_configured") or [])
-
-            default_key = ""
-            keys = [str(s["key"]) for s in setting_specs if str(s.get("key", "")).endswith("DEFAULT_MODEL")]
-            if keys:
-                default_key = "GEN3D_DEFAULT_MODEL" if "GEN3D_DEFAULT_MODEL" in keys else keys[0]
-            current_model_id = str(setting_values.get(default_key) or "") if default_key else ""
-            backend_mode = str(setting_values.get("GEN3D_BACKEND") or "auto")
-            has_byo_setting = any(
-                s.get("key") == "GEN3D_BACKEND" and "byo" in [_setting_option(o)[0] for o in s.get("options") or []]
-                for s in setting_specs
-            )
-            byo_provider = str(setting_values.get("GEN3D_BYO_PROVIDER") or "tripo")
-            provider_keys = {
-                "tripo": "TRIPO_API_KEY",
-                "meshy": "MESHY_API_KEY",
-                "fal": "FAL_KEY",
-                "replicate": "REPLICATE_API_TOKEN",
-                "custom": "GEN3D_CUSTOM_API_KEY",
-            }
-            byo_ready = bool(provider_keys.get(byo_provider) in secrets_configured)
-
-            models_dir = hc.get_models_dir(getattr(self, "cfg", None) or hc.load_env_vars())
-            models = list(pool.get("models") or [])
-            installed_models = [m for m in models if _is_pool_model_installed(m, models_dir)]
-            available_models = [m for m in models if not _is_pool_model_installed(m, models_dir)]
-
-            combo = self.launch_plugin_model
-            combo.blockSignals(True)
-            combo.clear()
-            selected_idx = -1
-            for m in installed_models:
-                task = str(m.get("task") or "")
-                suffix = f" [Installed — {task}]" if task else " [Installed]"
-                combo.addItem(f"{m.get('label') or m['id']}{suffix}", ("model", pid, default_key, m["id"]))
-                if backend_mode != "byo" and m["id"] == current_model_id:
-                    selected_idx = combo.count() - 1
-            if not installed_models:
-                combo.addItem("No local models installed — click Download…", ("empty", pid, "", ""))
-            if has_byo_setting:
-                byo_state = "configured" if byo_ready else "set key in Configure…"
-                combo.addItem(f"BYO Cloud API ({byo_provider}) — {byo_state}", ("byo", pid, "GEN3D_BACKEND", "byo"))
-                if backend_mode == "byo":
-                    selected_idx = combo.count() - 1
-            if available_models:
-                for m in available_models:
-                    idx = combo.count()
-                    combo.addItem(
-                        f"{m.get('label') or m['id']} (not installed)",
-                        ("uninstalled", pid, default_key, m["id"]),
-                    )
-                    item = combo.model().item(idx)
-                    if item is not None:
-                        item.setEnabled(False)
-            if selected_idx < 0 and installed_models:
-                selected_idx = 0
-            elif selected_idx < 0:
-                selected_idx = 0
-            combo.setCurrentIndex(selected_idx)
-            combo.blockSignals(False)
-
-            can_configure = bool(pool.get("plugin_installed") and (setting_specs or _plugin_secret_specs(plugin_meta)))
-            self.btn_launch_plugin_configure.setEnabled(can_configure)
-            self.launch_plugin_model_label.show()
-            self.launch_plugin_model_row.show()
-
-            # Compact Stack Builder banner explaining tool model vs LLM brain roles
-            if backend_mode == "byo":
-                chosen_label = f"BYO Cloud API ({byo_provider}, {'key set' if byo_ready else 'key missing'})"
-            else:
-                cur_m = next((m for m in models if m.get("id") == current_model_id), None)
-                if cur_m:
-                    inst_tag = "Installed" if _is_pool_model_installed(cur_m, models_dir) else "Not installed"
-                    chosen_label = f"{cur_m.get('label') or cur_m['id']} [{inst_tag}]"
-                elif installed_models:
-                    chosen_label = f"{installed_models[0].get('label') or installed_models[0]['id']} [Installed]"
+            self._active_launch_pool = pools[0] if pools else None
+            extra_layout = self.launch_extra_plugin_models_layout
+            while extra_layout.rowCount():
+                extra_layout.removeRow(0)
+            self._launch_extra_plugin_model_rows.clear()
+            self.launch_extra_plugin_models_box.setVisible(len(pools) > 1)
+            self.launch_plugin_model_label.setVisible(bool(pools))
+            self.launch_plugin_model_row.setVisible(bool(pools))
+            self.cs_plugin_model_note.setVisible(bool(pools))
+            notes = []
+            for index, pool in enumerate(pools):
+                if index == 0:
+                    label, row, combo, configure = (self.launch_plugin_model_label, self.launch_plugin_model_row,
+                                                   self.launch_plugin_model, self.btn_launch_plugin_configure)
                 else:
-                    chosen_label = "None installed yet (click Download… or pick BYO API)"
-            details = [f"Backend: {backend_mode}"]
-            if "GEN3D_GPU_HANDOFF" in setting_values:
-                details.append(f"GPU Handoff: {'ON' if setting_values['GEN3D_GPU_HANDOFF'] else 'OFF'}")
-            cur_sid = self.launch_stack.currentData() or hc.DEFAULT_STACK
-            if cur_sid == "solo":
-                owner_hint = f"Solo (via {pid})"
-            else:
-                owner_hint = "3D Generator" if pid == "gen3d" else f"plg-{pid}-*"
-            self.cs_plugin_model_note.setText(
-                f"{pool_label} Tool Model (used by {owner_hint}): {chosen_label} · {' · '.join(details)}. "
-                "Agent rows below choose the LLM brain driving each role."
-            )
-            self.cs_plugin_model_note.show()
+                    label, row, combo = QLabel(), QWidget(), QComboBox()
+                    layout = QHBoxLayout(row)
+                    layout.setContentsMargins(0, 0, 0, 0)
+                    layout.setSpacing(6)
+                    combo.setToolTip(self.launch_plugin_model.toolTip())
+                    download, configure = QPushButton("Download…"), QPushButton("Configure…")
+                    layout.addWidget(combo, 1)
+                    layout.addWidget(download)
+                    layout.addWidget(configure)
+                    combo.activated.connect(lambda i, p=pool, c=combo: self._on_launch_plugin_model_selected_for_pool(p, i, c))
+                    download.clicked.connect(lambda _checked=False, p=pool: self._open_plugin_model_catalog(p))
+                    configure.clicked.connect(lambda _checked=False, p=pool: self._configure_plugin_model_plugin(p))
+                    extra_layout.addRow(label, row)
+                    self._launch_extra_plugin_model_rows.append(
+                        {"pool": pool, "label": label, "row": row, "combo": combo,
+                         "download": download, "configure": configure})
+                notes.append(self._populate_launch_plugin_model(pool, label, row, combo, configure))
+            self.cs_plugin_model_note.setText("\n".join(notes))
         finally:
             self._refreshing_launch_plugin_models = False
 
+    def _populate_launch_plugin_model(self, pool: dict, label: QLabel, row: QWidget,
+                                      combo: QComboBox, configure: QPushButton) -> str:
+        pid = str(pool["plugin_id"])
+        pool_label = str(pool.get("label") or pid)
+        label.setText(f"{pool_label} Model:")
+
+        plugin_meta = {}
+        try:
+            plugin_meta = next((p for p in hp.list_plugins() if p["id"] == pid), {})
+        except Exception:
+            plugin_meta = {}
+        setting_specs = [s for s in plugin_meta.get("settings") or [] if isinstance(s, dict) and s.get("key")]
+        setting_values = {}
+        try:
+            setting_values = hp.get_plugin_settings(pid)
+        except Exception:
+            setting_values = dict(plugin_meta.get("setting_values") or {})
+
+        default_key = _plugin_setting_key(plugin_meta, "_DEFAULT_MODEL")
+        backend_key = _plugin_setting_key(plugin_meta, "_BACKEND")
+        provider_key = _plugin_setting_key(plugin_meta, "_BYO_PROVIDER")
+        handoff_key = _plugin_setting_key(plugin_meta, "_GPU_HANDOFF")
+        current_model_id = str(setting_values.get(default_key) or "")
+        backend_mode = str(setting_values.get(backend_key) or "auto")
+        has_byo_setting = any(
+            spec["key"] == backend_key and "byo" in [_setting_option(o)[0] for o in spec.get("options") or []]
+            for spec in setting_specs
+        )
+        byo_provider = str(setting_values.get(provider_key) or "")
+        byo_ready = _plugin_byo_ready(plugin_meta, setting_values)
+
+        models_dir = hc.get_models_dir(getattr(self, "cfg", None) or hc.load_env_vars())
+        models = list(pool.get("models") or [])
+        installed_models = [m for m in models if _is_pool_model_installed(m, models_dir)]
+        available_models = [m for m in models if not _is_pool_model_installed(m, models_dir)]
+
+        combo.blockSignals(True)
+        combo.clear()
+        selected_idx = -1
+        for m in installed_models:
+            task = str(m.get("task") or "")
+            suffix = f" [Installed — {task}]" if task else " [Installed]"
+            combo.addItem(f"{m.get('label') or m['id']}{suffix}", ("model", pid, default_key, m["id"]))
+            if backend_mode != "byo" and m["id"] == current_model_id:
+                selected_idx = combo.count() - 1
+        if not installed_models:
+            combo.addItem("No local models installed — click Download…", ("empty", pid, "", ""))
+        if has_byo_setting:
+            byo_state = "configured" if byo_ready else "set key in Configure…"
+            combo.addItem(f"BYO Cloud API ({byo_provider}) — {byo_state}", ("byo", pid, backend_key, "byo"))
+            if backend_mode == "byo":
+                selected_idx = combo.count() - 1
+        if available_models:
+            for m in available_models:
+                idx = combo.count()
+                combo.addItem(
+                    f"{m.get('label') or m['id']} (not installed)",
+                    ("uninstalled", pid, default_key, m["id"]),
+                )
+                item = combo.model().item(idx)
+                if item is not None:
+                    item.setEnabled(False)
+        if selected_idx < 0:
+            selected_idx = 0
+        combo.setCurrentIndex(selected_idx)
+        combo.blockSignals(False)
+
+        can_configure = bool(pool.get("plugin_installed") and (setting_specs or _plugin_secret_specs(plugin_meta)))
+        configure.setEnabled(can_configure)
+        label.show()
+        row.show()
+
+        # Compact Stack Builder banner explaining tool model vs LLM brain roles
+        if backend_mode == "byo":
+            chosen_label = f"BYO Cloud API ({byo_provider}, {'key set' if byo_ready else 'key missing'})"
+        else:
+            cur_m = next((m for m in models if m.get("id") == current_model_id), None)
+            if cur_m:
+                inst_tag = "Installed" if _is_pool_model_installed(cur_m, models_dir) else "Not installed"
+                chosen_label = f"{cur_m.get('label') or cur_m['id']} [{inst_tag}]"
+            elif installed_models:
+                chosen_label = f"{installed_models[0].get('label') or installed_models[0]['id']} [Installed]"
+            else:
+                chosen_label = "None installed yet (click Download… or pick BYO API)"
+        details = [f"Backend: {backend_mode}"]
+        if handoff_key in setting_values:
+            details.append(f"GPU Handoff: {'ON' if _setting_bool(setting_values[handoff_key]) else 'OFF'}")
+        owner_hint = _plugin_model_owner_hint(plugin_meta, pid)
+        return f"{pool_label} Tool Model (used by {owner_hint}): {chosen_label} · {' · '.join(details)}."
+
     def _on_launch_plugin_model_selected(self, index: int) -> None:
-        data = self.launch_plugin_model.itemData(index)
+        if self._active_launch_pool:
+            self._on_launch_plugin_model_selected_for_pool(self._active_launch_pool, index, self.launch_plugin_model)
+
+    def _on_launch_plugin_model_selected_for_pool(self, pool: dict, index: int, combo: QComboBox) -> None:
+        data = combo.itemData(index)
         if not isinstance(data, tuple) or len(data) != 4:
             return
         kind, pid, key, value = data
         if kind == "empty":
-            self._open_active_plugin_model_catalog()
+            if combo is self.launch_plugin_model:
+                self._open_plugin_model_catalog(pool)
+            else:
+                QTimer.singleShot(0, lambda: self._open_plugin_model_catalog(pool))
             return
         if kind == "model" and key:
             try:
                 updates: dict[str, object] = {key: value}
                 cur = hp.get_plugin_settings(pid)
-                if cur.get("GEN3D_BACKEND") == "byo":
-                    updates["GEN3D_BACKEND"] = "auto"
+                plugin_meta = next((p for p in hp.list_plugins() if p["id"] == pid), {})
+                backend_key = _plugin_setting_key(plugin_meta, "_BACKEND")
+                if backend_key and cur.get(backend_key) == "byo":
+                    updates[backend_key] = "auto"
                 hp.set_plugin_settings(pid, updates)
                 self.status.showMessage(f"Selected {pid} model: {value}", 4000)
             except Exception as exc:
                 QMessageBox.warning(self, "Save Failed", str(exc) or type(exc).__name__)
-            self._refresh_launch_plugin_models()
+            if combo is self.launch_plugin_model:
+                self._refresh_launch_plugin_models()
+            else:
+                QTimer.singleShot(0, self._refresh_launch_plugin_models)
         elif kind == "byo":
             try:
-                hp.set_plugin_settings(pid, {"GEN3D_BACKEND": "byo"})
+                hp.set_plugin_settings(pid, {key: value})
                 plugin_meta = next((p for p in hp.list_plugins() if p["id"] == pid), {})
                 vals = hp.get_plugin_settings(pid)
-                provider = str(vals.get("GEN3D_BYO_PROVIDER") or "tripo")
-                provider_keys = {
-                    "tripo": "TRIPO_API_KEY",
-                    "meshy": "MESHY_API_KEY",
-                    "fal": "FAL_KEY",
-                    "replicate": "REPLICATE_API_TOKEN",
-                    "custom": "GEN3D_CUSTOM_API_KEY",
-                }
-                if provider_keys.get(provider) not in set(plugin_meta.get("secrets_configured") or []):
-                    self._configure_active_plugin_model_plugin()
+                provider = str(vals.get(_plugin_setting_key(plugin_meta, "_BYO_PROVIDER")) or "")
+                if not _plugin_byo_ready(plugin_meta, vals):
+                    if combo is self.launch_plugin_model:
+                        self._configure_plugin_model_plugin(pool)
+                    else:
+                        QTimer.singleShot(0, lambda: self._configure_plugin_model_plugin(pool))
                 else:
                     self.status.showMessage(f"Switched {pid} backend to BYO Cloud API ({provider}).", 4000)
             except Exception as exc:
                 QMessageBox.warning(self, "Save Failed", str(exc) or type(exc).__name__)
-            self._refresh_launch_plugin_models()
+            if combo is self.launch_plugin_model:
+                self._refresh_launch_plugin_models()
+            else:
+                QTimer.singleShot(0, self._refresh_launch_plugin_models)
 
     def _open_active_plugin_model_catalog(self) -> None:
-        pool = self._active_launch_pool
+        self._open_plugin_model_catalog(self._active_launch_pool)
+
+    def _open_plugin_model_catalog(self, pool: Optional[dict]) -> None:
         if not pool:
             return
         self._open_model_catalog(initial_pool=str(pool.get("pool") or "llm"))
 
     def _configure_active_plugin_model_plugin(self) -> None:
-        pool = self._active_launch_pool
+        self._configure_plugin_model_plugin(self._active_launch_pool)
+
+    def _configure_plugin_model_plugin(self, pool: Optional[dict]) -> None:
         if not pool:
             return
         pid = str(pool.get("plugin_id") or "")
@@ -5189,6 +5255,7 @@ class HarnessMainWindow(QMainWindow):
             seen_bases.add(slug)
             ag = by_id.get(slug)
             if ag is None:
+                warnings.append(f"{slug}: no agent file (is its plugin installed and enabled?); it may be skipped")
                 continue
             if ag["error"]:
                 hard_errors.append(f"{ag['id']}: invalid agent file ({ag['error']})")
@@ -8455,6 +8522,20 @@ class HarnessMainWindow(QMainWindow):
         mod_row.addWidget(btn_m)
         form.addRow("Models Directory:", mod_row)
 
+        update_row = QHBoxLayout()
+        self.set_update_source = QLineEdit()
+        origin = hc._run_git(WORKSPACE, "remote", "get-url", "origin")
+        self.set_update_source.setPlaceholderText(origin.stdout.strip() or "git origin")
+        self.set_update_source.setToolTip("Point to a local Harness Git folder to update offline without GitHub.")
+        browse_update = QPushButton("Browse…")
+        browse_update.clicked.connect(lambda: self._browse_dir_into(self.set_update_source))
+        update_row.addWidget(self.set_update_source, 1)
+        update_row.addWidget(browse_update)
+        form.addRow("Update Source (local folder, optional):", update_row)
+        self.set_update_working_tree = QCheckBox("Sync uncommitted working-tree edits from local source")
+        self.set_update_working_tree.setChecked(True)
+        form.addRow("Local Updates:", self.set_update_working_tree)
+
         self.set_auto_update = QCheckBox(
             "Check for updates on startup (once every 24 hours; no personal data sent)"
         )
@@ -8491,8 +8572,16 @@ class HarnessMainWindow(QMainWindow):
         btn_cli = QPushButton("Switch to Terminal Menu && Exit")
         btn_cli.setToolTip("Close this Desktop App and switch back to the text-based Terminal Menu.")
         btn_cli.clicked.connect(self._switch_to_cli)
+        btn_update_local = QPushButton("Update Local")
+        btn_update_local.setToolTip(
+            "Pull updates from your local dev Harness repo (auto-detected if Update Source is blank)."
+        )
+        btn_update_local.clicked.connect(self._update_local_gui)
         btn_update = QPushButton("Update Harness")
-        btn_update.clicked.connect(self._update_harness_gui)
+        btn_update.setToolTip(
+            "Update from GitHub origin, or restore the GitHub version if a local update breaks."
+        )
+        btn_update.clicked.connect(self._update_github_gui)
         btn_wipe = QPushButton("Wipe Session Traces")
         btn_wipe.setObjectName("danger")
         btn_wipe.clicked.connect(self._wipe_traces_gui)
@@ -8506,6 +8595,7 @@ class HarnessMainWindow(QMainWindow):
         btn_row.addWidget(btn_save)
         btn_row.addWidget(btn_cli)
         btn_row.addStretch(1)
+        btn_row.addWidget(btn_update_local)
         btn_row.addWidget(btn_update)
         btn_row.addWidget(btn_wipe)
         btn_row.addWidget(btn_factory)
@@ -8836,6 +8926,8 @@ class HarnessMainWindow(QMainWindow):
             "projects_dir": self.set_projects_dir.text().strip(),
             "models_dir": self.set_models_dir.text().strip(),
             "auto_update": self.set_auto_update.isChecked(),
+            "update_source": self.set_update_source.text().strip(),
+            "update_working_tree": self.set_update_working_tree.isChecked(),
             "show_splash": self.set_show_splash.isChecked(),
         }
 
@@ -9022,6 +9114,8 @@ class HarnessMainWindow(QMainWindow):
             "projects_dir": "PROJECTS_DIR",
             "models_dir": "MODELS_DIR",
             "auto_update": "AUTO_UPDATE_CHECK",
+            "update_source": "UPDATE_SOURCE",
+            "update_working_tree": "UPDATE_LOCAL_WORKING_TREE",
             "show_splash": "SHOW_SPLASH",
         }
         updates = {}
@@ -9193,18 +9287,133 @@ class HarnessMainWindow(QMainWindow):
         )
 
     def _update_harness_gui(self) -> None:
+        try:
+            source, local, sync = hc._update_source(WORKSPACE)
+        except ValueError as exc:
+            QMessageBox.warning(self, "Update Source", str(exc))
+            return
         reply = QMessageBox.question(
             self,
             "Update Harness",
-            "Check for and apply Harness updates from git origin now?\n\n"
-            "Make sure any local work is committed or stashed first.",
+            f"Apply Harness updates from {'local folder' if local else 'git origin/URL'}:\n{source}\n\n"
+            f"Sync uncommitted working-tree edits: {'enabled' if sync else 'disabled'}\n"
+            "Target edits and custom agents are protected by conflict checks.",
             QMessageBox.Yes | QMessageBox.No,
             QMessageBox.No,
         )
         if reply != QMessageBox.Yes:
             return
         self.tabs.setCurrentWidget(self.models_tab)
-        self._run_cli_console(["update", "--yes"], on_finished=lambda: self._start_update_check(force=True))
+        def finished():
+            self.reload_all()
+            self._start_update_check(force=True)
+        self._run_cli_console(["update", "--yes"], on_finished=finished)
+
+    def _detect_local_update_source(self) -> str:
+        """Find the user's local dev Harness repo without requiring manual browsing."""
+        candidates: list[str] = [
+            self.set_update_source.text().strip(),
+            self.cfg.get("UPDATE_SOURCE", "").strip(),
+        ]
+        try:
+            sync_state = hc._read_sync_state(WORKSPACE)
+            if sync_state.get("source"):
+                candidates.append(str(sync_state["source"]).strip())
+        except Exception:
+            pass
+        harness_dev = Path.home() / ".local" / "bin" / "harness-dev"
+        if harness_dev.exists():
+            try:
+                candidates.append(str(harness_dev.resolve().parent.parent))
+            except OSError:
+                pass
+        candidates.append(str(Path.home() / "Desktop" / "projects" / "Agent Harness" / "harness"))
+        for raw in candidates:
+            if not raw:
+                continue
+            try:
+                source, local, _ = hc._update_source(WORKSPACE, source=raw)
+                if local and local.resolve() != WORKSPACE.resolve():
+                    return source
+            except ValueError:
+                continue
+        return ""
+
+    def _update_local_gui(self) -> None:
+        source_text = self._detect_local_update_source()
+        if not source_text:
+            QMessageBox.warning(
+                self,
+                "Local Update Source Not Found",
+                "Could not find a separate local Harness Git repo automatically.\n"
+                "Select one in 'Update Source' using Browse….",
+            )
+            return
+        if not self.set_update_source.text().strip():
+            self.set_update_source.setText(source_text)
+        sync = self.set_update_working_tree.isChecked()
+        try:
+            source, local, sync = hc._update_source(WORKSPACE, source=source_text, include_working_tree=sync)
+        except ValueError as exc:
+            QMessageBox.warning(self, "Local Update Source", str(exc))
+            return
+        if not local:
+            QMessageBox.warning(
+                self,
+                "Local Update Source",
+                f"'{source}' is not a local Git folder.\nUse 'Update Harness' for GitHub updates.",
+            )
+            return
+        reply = QMessageBox.question(
+            self,
+            "Update Local",
+            f"Apply Harness updates from local folder:\n{source}\n\n"
+            f"Sync uncommitted working-tree edits: {'enabled' if sync else 'disabled'}\n"
+            "Target edits and custom agents are protected by conflict checks.",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if reply != QMessageBox.Yes:
+            return
+        sync_flag = "--working-tree" if sync else "--committed-only"
+        self.tabs.setCurrentWidget(self.models_tab)
+        def finished():
+            self.reload_all()
+            self._start_update_check(force=True)
+        self._run_cli_console(["update", "--yes", "--source", source, sync_flag], on_finished=finished)
+
+    def _update_github_gui(self) -> None:
+        origin = hc._run_git(WORKSPACE, "remote", "get-url", "origin")
+        if origin.returncode or not origin.stdout.strip():
+            QMessageBox.warning(self, "Update Harness", "No 'origin' git remote is configured.")
+            return
+        origin_url = origin.stdout.strip()
+        box = QMessageBox(self)
+        box.setWindowTitle("Update Harness (GitHub)")
+        box.setIcon(QMessageBox.Question)
+        box.setText(f"GitHub origin:\n{origin_url}")
+        box.setInformativeText(
+            "Choose 'Update' for a normal merge from GitHub, or 'Restore GitHub Version' "
+            "to clear any local update overlay and reset tracked files back to GitHub origin "
+            "(if a local update broke something). Custom untracked agents and settings are kept."
+        )
+        btn_update = box.addButton("Update (Normal)", QMessageBox.AcceptRole)
+        btn_restore = box.addButton("Restore GitHub Version", QMessageBox.DestructiveRole)
+        box.addButton(QMessageBox.Cancel)
+        box.setDefaultButton(btn_update)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked == btn_update:
+            argv = ["update", "--yes", "--source", origin_url, "--committed-only"]
+        elif clicked == btn_restore:
+            argv = ["update", "--yes", "--restore-origin"]
+        else:
+            return
+        self.tabs.setCurrentWidget(self.models_tab)
+        def finished():
+            self.reload_all()
+            self._start_update_check(force=True)
+        self._run_cli_console(argv, on_finished=finished)
 
     # ----- Data reload -----
 
@@ -9360,6 +9569,8 @@ class HarnessMainWindow(QMainWindow):
             self.set_compute.setCurrentIndex(comp_idx)
         self.set_projects_dir.setText(str(hc.get_projects_dir(self.cfg)))
         self.set_models_dir.setText(str(models_dir))
+        self.set_update_source.setText(self.cfg.get("UPDATE_SOURCE", ""))
+        self.set_update_working_tree.setChecked(self.cfg.get("UPDATE_LOCAL_WORKING_TREE", "true").lower() == "true")
         self.set_auto_update.setChecked(
             self.cfg.get("AUTO_UPDATE_CHECK", "true").strip().lower() not in ("false", "0", "no")
         )

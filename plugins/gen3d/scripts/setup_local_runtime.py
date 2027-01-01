@@ -6,9 +6,10 @@ Creates/repairs an isolated virtual environment at <runtime_dir>/venv and clones
 optional model repositories under <runtime_dir>/repos without touching Harness core.
 
 Supported profiles:
-  - hunyuan3d : PyTorch + core 3D deps + Tencent Hunyuan3D-2 (`hy3dgen`) [no nvcc needed]
-  - triposr   : PyTorch + core 3D deps + TripoSR (`tsr`) [no nvcc needed]
-  - trellis   : PyTorch + core 3D deps + Microsoft TRELLIS (`trellis`) [CUDA toolkit recommended]
+  - hunyuan3d   : PyTorch + core 3D deps + Tencent Hunyuan3D-2 (`hy3dgen`) [no nvcc needed]
+  - triposr     : PyTorch + core 3D deps + TripoSR (`tsr`) [no nvcc needed]
+  - trellis     : PyTorch + core 3D deps + Microsoft TRELLIS (`trellis`) [CUDA toolkit recommended]
+  - stable-fast : PyTorch + core 3D deps + Stability AI SF3D (`sf3d`) & SPAR3D (`spar3d`) [CUDA toolkit / nvcc needed]
 
 Final structured result line:
   <<<HARNESS_RUNTIME_JSON>>>{...}<<<END_HARNESS_RUNTIME_JSON>>>
@@ -23,6 +24,7 @@ import platform
 import shutil
 import subprocess
 import sys
+import sysconfig
 from pathlib import Path
 
 BEGIN_MARK = "<<<HARNESS_RUNTIME_JSON>>>"
@@ -37,7 +39,7 @@ CORE_PACKAGES = [
     "omegaconf",
     "huggingface-hub",
     "safetensors",
-    "transformers",
+    "transformers>=4.42,<5",
     "diffusers",
     "accelerate",
     "pyyaml",
@@ -51,6 +53,7 @@ CORE_PACKAGES = [
 PROFILES = {
     "hunyuan3d": {
         "repo_url": "https://github.com/Tencent/Hunyuan3D-2.git",
+        "commit": "f8db63096c8282cb27354314d896feba5ba6ff8a",
         "repo_dir": "Hunyuan3D-2",
         "extra_packages": ["pygltflib", "pymeshlab", "xatlas", "tqdm"],
         "pth_name": "harness_gen3d_hunyuan3d.pth",
@@ -60,6 +63,7 @@ PROFILES = {
     },
     "triposr": {
         "repo_url": "https://github.com/VAST-AI-Research/TripoSR.git",
+        "commit": "107cefdc244c39106fa830359024f6a2f1c78871",
         "repo_dir": "TripoSR",
         "extra_packages": ["imageio", "tqdm"],
         "pth_name": "harness_gen3d_triposr.pth",
@@ -69,6 +73,7 @@ PROFILES = {
     },
     "trellis": {
         "repo_url": "https://github.com/microsoft/TRELLIS.git",
+        "commit": "193e0502b5cb3eb5997ec457d5340e95d09b158e",
         "repo_dir": "TRELLIS",
         "extra_packages": [
             "easydict",
@@ -90,6 +95,51 @@ PROFILES = {
         "check_module": "trellis",
         "probe_import": "trellis.pipelines",
         "needs_nvcc": True,
+    },
+    "stable-fast": {
+        "repo_url": "https://github.com/Stability-AI/stable-fast-3d.git",
+        "commit": "ff21fc491b4dc5314bf6734c7c0dabd86b5f5bb2",
+        "repo_dir": "stable-fast-3d",
+        "extra_repos": [
+            {
+                "repo_url": "https://github.com/Stability-AI/stable-point-aware-3d.git",
+                "commit": "fdc311b16809e6a8adc2f5a3407ebb3db1a95bd1",
+                "repo_dir": "stable-point-aware-3d",
+                "pth_name": "harness_gen3d_spar3d.pth",
+            }
+        ],
+        "extra_packages": [
+            "setuptools>=69.5.1,<81",
+            "wheel",
+            "ninja",
+            "cmake",
+            "jaxtyping",
+            "typeguard",
+            "open-clip-torch",
+            "gpytoolbox>=0.3.3",
+            "loralib",
+            "transparent-background",
+            "imageio",
+            "tqdm",
+        ],
+        # CLIP's legacy setup.py imports pkg_resources, unavailable in current
+        # isolated build environments. Use the setuptools installed above.
+        "no_build_isolation_packages": [
+            "git+https://github.com/openai/CLIP.git@dcba3cb2e2827b402d2701e7e1c7d9fed8a20ef1",
+            "git+https://github.com/SunzeY/AlphaCLIP.git@ef9262b",
+        ],
+        "optional_packages": ["pynanoinstantmeshes>=0.0.3"],
+        "no_build_isolation_subdirs": [
+            ("stable-point-aware-3d", "uv_unwrapper"),
+            ("stable-point-aware-3d", "texture_baker"),
+        ],
+        "pth_name": "harness_gen3d_sf3d.pth",
+        "check_module": "sf3d",
+        "extra_check_modules": ["spar3d", "uv_unwrapper._C", "texture_baker._C"],
+        "probe_import": "spar3d.system",
+        "probe_imports": ["sf3d.system", "spar3d.system", "uv_unwrapper._C", "texture_baker._C"],
+        "needs_nvcc": True,
+        "needs_python_headers": True,
     },
 }
 
@@ -139,6 +189,43 @@ def detect_uv() -> str:
     return ""
 
 
+def configure_cuda_toolchain() -> tuple[bool, str]:
+    """Auto-discover nvcc / CUDA_HOME (e.g. /usr/local/cuda-12.4) and export into os.environ."""
+    nvcc_name = "nvcc.exe" if is_windows() else "nvcc"
+    found_nvcc = shutil.which("nvcc")
+    if found_nvcc:
+        cuda_home = str(Path(found_nvcc).resolve().parent.parent)
+        os.environ.setdefault("CUDA_HOME", cuda_home)
+        return True, cuda_home
+
+    candidates: list[Path] = []
+    for env_key in ("CUDA_HOME", "CUDA_PATH"):
+        val = (os.environ.get(env_key) or "").strip()
+        if val:
+            candidates.append(Path(val))
+    if is_windows():
+        win_root = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "NVIDIA GPU Computing Toolkit" / "CUDA"
+        if win_root.is_dir():
+            candidates.extend(sorted(win_root.glob("v12*"), reverse=True))
+            candidates.extend(sorted(win_root.glob("v*"), reverse=True))
+    else:
+        candidates.append(Path("/usr/local/cuda-12.4"))
+        candidates.append(Path("/usr/local/cuda"))
+        usr_local = Path("/usr/local")
+        if usr_local.is_dir():
+            candidates.extend(sorted(usr_local.glob("cuda-12*"), reverse=True))
+            candidates.extend(sorted(usr_local.glob("cuda-*"), reverse=True))
+
+    for cand in candidates:
+        nvcc_bin = cand / "bin" / nvcc_name
+        if nvcc_bin.is_file():
+            cuda_home = str(cand.resolve())
+            os.environ["CUDA_HOME"] = cuda_home
+            os.environ["PATH"] = str(nvcc_bin.parent) + os.pathsep + os.environ.get("PATH", "")
+            return True, cuda_home
+    return False, ""
+
+
 def run_cmd(cmd: list[str], *, dry_run: bool = False, cwd: Path | None = None, allow_fail: bool = False) -> int:
     printable = " ".join(cmd)
     if dry_run:
@@ -177,7 +264,7 @@ def find_site_packages(py_exe: Path) -> Path:
     return Path(proc.stdout.strip())
 
 
-def clone_or_update_repo(url: str, dest: Path, *, dry_run: bool = False) -> None:
+def clone_or_update_repo(url: str, commit: str, dest: Path, *, dry_run: bool = False) -> None:
     git = shutil.which("git")
     if not git:
         raise RuntimeError("git is required to clone model inference repositories.")
@@ -188,17 +275,40 @@ def clone_or_update_repo(url: str, dest: Path, *, dry_run: bool = False) -> None
         return
     if not dry_run:
         dest.parent.mkdir(parents=True, exist_ok=True)
-    run_cmd([git, "clone", "--depth", "1", "--recurse-submodules", url, str(dest)], dry_run=dry_run)
+    # Fetch the pinned commit, not whatever the default branch points at today.
+    run_cmd([git, "init", "--quiet", str(dest)], dry_run=dry_run)
+    run_cmd([git, "-C", str(dest), "fetch", "--depth", "1", url, commit], dry_run=dry_run)
+    run_cmd([git, "-C", str(dest), "checkout", "--quiet", "--detach", "FETCH_HEAD"], dry_run=dry_run)
+    run_cmd([git, "-C", str(dest), "remote", "add", "origin", url], dry_run=dry_run)
+    run_cmd([git, "-C", str(dest), "submodule", "update", "--init", "--recursive", "--depth", "1"], dry_run=dry_run)
 
 
-def probe_runtime(py_exe: Path, check_module: str, probe_import: str = "") -> dict:
+def has_python_dev_headers() -> tuple[bool, str]:
+    inc = sysconfig.get_paths().get("include") or ""
+    header = Path(inc) / "Python.h" if inc else Path("/nonexistent/Python.h")
+    return header.is_file(), str(header)
+
+
+def probe_runtime(
+    py_exe: Path,
+    check_module: str,
+    probe_import: str = "",
+    extra_modules: list[str] | None = None,
+    probe_imports: list[str] | None = None,
+) -> dict:
+    modules_to_check = [check_module, *(extra_modules or [])]
+    targets = list(probe_imports) if probe_imports else ([probe_import] if probe_import else [])
+    checks_src = "".join(
+        f"\ntry:\n out[{m!r}] = importlib.util.find_spec({m!r}) is not None\nexcept Exception:\n out[{m!r}] = False\n"
+        for m in modules_to_check
+    )
     probe_code = (
-        "import importlib, importlib.util, json, os; "
+        "import importlib, importlib.util, json, os, sys, types; "
         "out = {}; "
         "out['torch'] = importlib.util.find_spec('torch') is not None; "
         "out['PIL'] = importlib.util.find_spec('PIL') is not None; "
         "out['trimesh'] = importlib.util.find_spec('trimesh') is not None; "
-        f"out[{check_module!r}] = importlib.util.find_spec({check_module!r}) is not None; "
+        + checks_src +
         "cuda = False; torch_ver = ''; "
         "\ntry:\n"
         " import torch\n"
@@ -208,18 +318,21 @@ def probe_runtime(py_exe: Path, check_module: str, probe_import: str = "") -> di
         " pass\n"
         "out['torch_version'] = torch_ver; "
         "out['cuda_available'] = cuda; "
-        "imp_ok = False; imp_err = ''; "
-        f"target = {probe_import!r}\n"
-        "if target:\n"
+        "imp_ok = True; imp_errs = []; "
+        f"targets = {targets!r}\n"
+        "if 'sf3d.system' in targets and importlib.util.find_spec('pynanoinstantmeshes') is None:\n"
+        " sys.modules['pynanoinstantmeshes'] = types.ModuleType('pynanoinstantmeshes')\n"
+        "if targets:\n"
         " if not os.environ.get('ATTN_BACKEND') and importlib.util.find_spec('xformers') is not None:\n"
         "  os.environ['ATTN_BACKEND'] = 'xformers'\n"
         "  os.environ.setdefault('SPARSE_ATTN_BACKEND', 'xformers')\n"
-        " try:\n"
-        "  importlib.import_module(target)\n"
-        "  imp_ok = True\n"
-        " except Exception as exc:\n"
-        "  imp_err = f'{type(exc).__name__}: {exc}'\n"
-        "out['import_ok'] = imp_ok; out['import_error'] = imp_err; "
+        " for t in targets:\n"
+        "  try:\n"
+        "   importlib.import_module(t)\n"
+        "  except Exception as exc:\n"
+        "   imp_ok = False\n"
+        "   imp_errs.append(f'{t}: {type(exc).__name__}: {exc}')\n"
+        "out['import_ok'] = imp_ok; out['import_error'] = '; '.join(imp_errs); "
         "print(json.dumps(out))"
     )
     proc = subprocess.run(
@@ -241,7 +354,8 @@ def install_runtime(runtime_dir: Path, profile_id: str, device: str, dry_run: bo
     py_exe = venv_python_path(venv_dir)
     uv = detect_uv()
     has_gpu, gpu_name = detect_nvidia_gpu()
-    has_nvcc = bool(shutil.which("nvcc"))
+    has_nvcc, cuda_home = configure_cuda_toolchain()
+    has_py_h, py_h_path = has_python_dev_headers()
 
     use_cuda = (device == "cuda") or (device == "auto" and has_gpu)
     torch_index = (
@@ -250,20 +364,36 @@ def install_runtime(runtime_dir: Path, profile_id: str, device: str, dry_run: bo
         else "https://download.pytorch.org/whl/cpu"
     )
     warnings: list[str] = []
-    if spec["needs_nvcc"] and use_cuda and not has_nvcc:
-        warnings.append(
-            "nvcc (CUDA Toolkit) was not detected. Microsoft TRELLIS depends on compiled CUDA "
-            "extensions (nvdiffrast, diffoctreerast, mip-gaussian); pure-Python setup will install "
-            "the repo and base packages, but full TRELLIS rendering requires a CUDA toolkit or "
-            "matching prebuilt wheels. For immediate local generation without nvcc, try profile 'hunyuan3d'."
+    if spec.get("needs_python_headers") and not has_py_h and not dry_run:
+        raise RuntimeError(
+            f"Missing Python C development headers ({py_h_path}). "
+            "Install Python development headers and build tools (Ubuntu/Debian: sudo apt install "
+            "python3-dev build-essential cmake ninja-build clang libomp-dev). "
+            "For CUDA builds install a CUDA 12.x toolkit available for your OS "
+            "(Ubuntu 24.04 NVIDIA repository: cuda-toolkit-12-6)."
         )
+    if spec["needs_nvcc"] and use_cuda and not has_nvcc:
+        if profile_id == "stable-fast":
+            warnings.append(
+                "nvcc (CUDA Toolkit) was not detected. texture_baker will compile its CPU/OpenMP C++ backend; "
+                "for full CUDA rasterization speed install CUDA Toolkit 12.x "
+                "(Ubuntu 24.04 NVIDIA repository: cuda-toolkit-12-6) and re-run "
+                "'harness plugins setup-runtime gen3d --profile stable-fast'."
+            )
+        else:
+            warnings.append(
+                "nvcc (CUDA Toolkit) was not detected. Microsoft TRELLIS depends on compiled CUDA "
+                "extensions (nvdiffrast, diffoctreerast, mip-gaussian); pure-Python setup will install "
+                "the repo and base packages, but full TRELLIS rendering requires a CUDA toolkit or "
+                "matching prebuilt wheels. For immediate local generation without nvcc, try profile 'hunyuan3d'."
+            )
 
     say(f"Harness gen3d Local Runtime Setup")
     say(f"  Profile:     {profile_id}")
     say(f"  Runtime dir: {runtime_dir}")
     say(f"  Installer:   {uv or sys.executable + ' -m pip'}")
     say(f"  Device mode: {'cuda (' + gpu_name + ')' if use_cuda and gpu_name else ('cuda' if use_cuda else 'cpu')}")
-    say(f"  nvcc found:  {'yes' if has_nvcc else 'no'}")
+    say(f"  nvcc found:  {'yes (' + cuda_home + ')' if has_nvcc and cuda_home else ('yes' if has_nvcc else 'no')}")
     for w in warnings:
         say(f"  WARNING:     {w}")
 
@@ -297,6 +427,8 @@ def install_runtime(runtime_dir: Path, profile_id: str, device: str, dry_run: bo
 
     pip_install(["torch", "torchvision"], ["--index-url", torch_index])
     pip_install(CORE_PACKAGES + list(spec.get("extra_packages") or []))
+    for package in spec.get("no_build_isolation_packages") or []:
+        pip_install([package], ["--no-build-isolation"])
     if use_cuda:
         for cuda_pkg in spec.get("cuda_index_packages") or []:
             rc = pip_install([cuda_pkg], ["--index-url", torch_index], allow_fail=True)
@@ -311,11 +443,24 @@ def install_runtime(runtime_dir: Path, profile_id: str, device: str, dry_run: bo
         if rc != 0:
             warnings.append(f"Optional package '{opt_pkg}' failed to install and was skipped.")
 
-    # 3. Clone model repo and register via .pth file inside isolated venv
+    # 3. Clone model repo(s), compile local extensions if any, and register via .pth file(s)
     repo_dest = repos_dir / spec["repo_dir"]
-    clone_or_update_repo(spec["repo_url"], repo_dest, dry_run=dry_run)
+    clone_or_update_repo(spec["repo_url"], spec["commit"], repo_dest, dry_run=dry_run)
+    extra_repo_entries: list[tuple[Path, str]] = []
+    for extra_repo in spec.get("extra_repos") or []:
+        extra_dest = repos_dir / extra_repo["repo_dir"]
+        clone_or_update_repo(extra_repo["repo_url"], extra_repo["commit"], extra_dest, dry_run=dry_run)
+        extra_repo_entries.append((extra_dest, extra_repo["pth_name"]))
+
+    for sub_repo, sub_dir in spec.get("no_build_isolation_subdirs") or []:
+        ext_path = repos_dir / sub_repo / sub_dir
+        if dry_run or ext_path.is_dir():
+            pip_install([str(ext_path)], ["--no-build-isolation"], allow_fail=False)
+
     if dry_run:
         say(f"[dry-run] write {spec['pth_name']} -> {repo_dest}")
+        for extra_dest, extra_pth in extra_repo_entries:
+            say(f"[dry-run] write {extra_pth} -> {extra_dest}")
         return {
             "ok": True,
             "dry_run": True,
@@ -326,6 +471,7 @@ def install_runtime(runtime_dir: Path, profile_id: str, device: str, dry_run: bo
             "device": "cuda" if use_cuda else "cpu",
             "gpu_name": gpu_name,
             "nvcc_found": has_nvcc,
+            "cuda_home": cuda_home,
             "torch_index": torch_index,
             "repo_dir": str(repo_dest),
             "warnings": warnings,
@@ -335,10 +481,22 @@ def install_runtime(runtime_dir: Path, profile_id: str, device: str, dry_run: bo
     pth_file = site_pkg / spec["pth_name"]
     pth_file.write_text(str(repo_dest.resolve()) + "\n", encoding="utf-8")
     say(f"Registered {repo_dest} in {pth_file}")
+    for extra_dest, extra_pth in extra_repo_entries:
+        epth = site_pkg / extra_pth
+        epth.write_text(str(extra_dest.resolve()) + "\n", encoding="utf-8")
+        say(f"Registered {extra_dest} in {epth}")
 
     # 4. Probe venv and persist metadata
-    probe = probe_runtime(py_exe, spec["check_module"], spec.get("probe_import", ""))
+    extra_mods = list(spec.get("extra_check_modules") or [])
+    probe = probe_runtime(
+        py_exe,
+        spec["check_module"],
+        spec.get("probe_import", ""),
+        extra_mods,
+        list(spec.get("probe_imports") or []),
+    )
     say(f"Probe: {json.dumps(probe)}")
+    pkg_keys = ("torch", "PIL", "trimesh", spec["check_module"], *extra_mods)
     info = {
         "ok": True,
         "dry_run": False,
@@ -349,20 +507,32 @@ def install_runtime(runtime_dir: Path, profile_id: str, device: str, dry_run: bo
         "device": "cuda" if use_cuda else "cpu",
         "gpu_name": gpu_name,
         "nvcc_found": has_nvcc,
+        "cuda_home": cuda_home,
         "repo_dir": str(repo_dest),
         "torch_version": probe.get("torch_version", ""),
         "cuda_available": bool(probe.get("cuda_available")),
-        "packages": {k: bool(probe.get(k)) for k in ("torch", "PIL", "trimesh", spec["check_module"])},
+        "packages": {k: bool(probe.get(k)) for k in pkg_keys},
         "import_ok": bool(probe.get("import_ok")),
         "import_error": str(probe.get("import_error") or ""),
         "warnings": warnings,
     }
-    if not probe.get(spec["check_module"]):
-        warnings.append(f"Module '{spec['check_module']}' did not resolve in probe; check repository layout.")
-    elif spec.get("probe_import") and not probe.get("import_ok"):
+    for mod_name in (spec["check_module"], *extra_mods):
+        if not probe.get(mod_name):
+            warnings.append(f"Module '{mod_name}' did not resolve in probe; check repository layout or CUDA build logs.")
+    if probe.get(spec["check_module"]) and spec.get("probe_import") and not probe.get("import_ok"):
         warnings.append(f"Import check failed for '{spec['probe_import']}': {probe.get('import_error')}")
     if use_cuda and not probe.get("cuda_available"):
         warnings.append("PyTorch installed, but torch.cuda.is_available() returned False.")
+
+    required = ["torch", "PIL", "trimesh", spec["check_module"], *extra_mods]
+    failed = [name for name in required if not probe.get(name)]
+    if spec.get("probe_import") and not probe.get("import_ok"):
+        failed.append(f"import {spec['probe_import']}")
+    if use_cuda and not probe.get("cuda_available"):
+        failed.append("CUDA availability")
+    if failed:
+        info["ok"] = False
+        info["error"] = f"Runtime probe failed: {', '.join(failed)}. {probe.get('import_error') or ''}".strip()
 
     info_path = runtime_dir / "runtime-info.json"
     info_path.write_text(json.dumps(info, indent=2) + "\n", encoding="utf-8")
@@ -381,7 +551,7 @@ def main() -> int:
     try:
         result = install_runtime(Path(args.runtime_dir).expanduser().resolve(), args.profile, args.device, args.dry_run)
         emit_result(result)
-        return 0
+        return 0 if result.get("ok") else 1
     except Exception as exc:
         say(f"ERROR: {exc}")
         emit_result({"ok": False, "profile": args.profile, "error": str(exc)})

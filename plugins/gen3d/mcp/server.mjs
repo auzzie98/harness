@@ -5,7 +5,7 @@
  */
 
 import { randomBytes } from 'node:crypto';
-import { readFile, stat } from 'node:fs/promises';
+import { mkdir, readFile, rename, rm, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
@@ -28,6 +28,7 @@ import {
   getGpuStatus,
   releaseGpu,
 } from './gpu_handoff.mjs';
+import { confinePath } from './paths.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const MANIFEST_PATH = path.resolve(__dirname, '..', 'harness-plugin.json');
@@ -184,7 +185,7 @@ function getDefaultModelId() {
   return (process.env.GEN3D_DEFAULT_MODEL || 'hunyuan3d-2mini-turbo').trim() || 'hunyuan3d-2mini-turbo';
 }
 
-function validateArgs(name, args) {
+async function validateArgs(name, args) {
   const spec = TOOLS.find(t => t.name === name)?.inputSchema;
   if (!spec) throw Error(`Unknown tool: ${name}`);
   if (!args || typeof args !== 'object' || Array.isArray(args)) {
@@ -220,7 +221,7 @@ function validateArgs(name, args) {
       if (prop.maximum !== undefined && value > prop.maximum) throw Error(`${key} must be <= ${prop.maximum}`);
     }
     if (key.endsWith('_path') && typeof value === 'string') {
-      clean[key] = path.resolve(value);
+      clean[key] = await confinePath(key, value);
     }
   }
   return clean;
@@ -265,9 +266,15 @@ async function resolveExecutionTarget(requestedBackend, requestedProvider, task,
   }
   const chosenModelId = modelId || model?.id || getDefaultModelId();
   const chosenProvider = requestedProvider || byo.default_provider;
-  const providerAvailable = Boolean(byo.providers[chosenProvider]?.available);
+  // Local Only: no cloud upload unless the owner set GEN3D_BACKEND=byo. A tool call cannot opt in.
+  const byoBlocked = (process.env.HARNESS_RUN_MODE || '').trim().toLowerCase() === 'local' &&
+    getEffectiveBackendSetting() !== 'byo';
+  const providerAvailable = !byoBlocked && Boolean(byo.providers[chosenProvider]?.available);
 
   if (effectiveBackend === 'byo') {
+    if (byoBlocked) {
+      throw Error('BYO providers are disabled in Local Only mode. The owner can opt in by setting GEN3D_BACKEND=byo.');
+    }
     if (!providerAvailable) {
       throw Error(
         `BYO provider "${chosenProvider}" is not configured. Set its API key (or GEN3D_BYO_BASE_URL for custom) in plugin settings.`
@@ -319,7 +326,7 @@ async function resolveExecutionTarget(requestedBackend, requestedProvider, task,
   }
 
   // Check if any other BYO provider is configured when user didn't force one.
-  if (!requestedProvider) {
+  if (!requestedProvider && !byoBlocked) {
     const firstAvail = Object.values(byo.providers).find(p => p.available);
     if (firstAvail) {
       warnings.push(`Local backend not ready; auto-routing to available BYO provider "${firstAvail.id}".`);
@@ -342,12 +349,23 @@ function defaultOutputPath(task, format, sourcePath) {
 async function runAsyncJob(job, params, target) {
   const controller = job.abortController;
   const onProgress = (progress, message) => {
-    if (job.status === 'cancelled') return;
+    if (controller.signal.aborted) return;
     if (typeof progress === 'number') job.progress = Math.max(0, Math.min(0.99, progress));
     if (message) job.message = String(message);
   };
 
-  let gpuAcquired = false;
+  // One deadline covers every request, poll, and download; cancellation aborts the same signal.
+  const timeoutSec = params.timeout_sec ?? 600;
+  const runController = new AbortController();
+  const forwardAbort = () => runController.abort();
+  controller.signal.addEventListener('abort', forwardAbort, { once: true });
+  let timedOut = false;
+  let deadline = null;
+  // Backends write here, so a failed or cancelled job never damages an existing output.
+  const ext = path.extname(job.output_path);
+  const partial = path.join(path.dirname(job.output_path), `.${path.basename(job.output_path, ext)}.partial-${job.id}${ext}`);
+
+  let needsRelease = false;
   // The terminal status is published only after GPU release and Blender launch, so that a
   // long-polling caller never sees "succeeded" without blender_launch.
   let outcome = null;
@@ -356,14 +374,16 @@ async function runAsyncJob(job, params, target) {
     if (target.backend === 'local') {
       job.status = 'acquiring_gpu';
       job.message = 'Acquiring GPU handoff...';
+      // An aborted or failed acquire is ambiguous: the controller may already hold the lease.
+      needsRelease = job.gpuHeld = true;
       const gpuRes = await acquireGpu(job.id, {
         model_id: target.model_id,
         reason: `gen3d-${job.task}`,
         signal: controller.signal,
         timeout_sec: 60,
+        lease_sec: timeoutSec + 120,
       });
-      gpuAcquired = Boolean(gpuRes.acquired);
-      job.gpuHeld = gpuAcquired;
+      needsRelease = job.gpuHeld = Boolean(gpuRes.acquired);
       if (Array.isArray(gpuRes.warnings)) {
         for (const w of gpuRes.warnings) if (!job.warnings.includes(w)) job.warnings.push(w);
       }
@@ -376,6 +396,11 @@ async function runAsyncJob(job, params, target) {
     job.message = target.backend === 'local'
       ? `Running local generation (${target.model_id})...`
       : `Running BYO generation (${target.provider})...`;
+    deadline = setTimeout(() => {
+      timedOut = true;
+      runController.abort();
+    }, timeoutSec * 1000);
+    await mkdir(path.dirname(job.output_path), { recursive: true });
 
     const result =
       target.backend === 'byo'
@@ -386,13 +411,13 @@ async function runAsyncJob(job, params, target) {
             image_path: params.image_path,
             prompt: params.prompt,
             negative_prompt: params.negative_prompt,
-            output_path: job.output_path,
+            output_path: partial,
             format: params.format || 'glb',
             target_triangles: params.target_triangles,
             texture_size: params.texture_size,
             seed: params.seed,
             timeout_sec: params.timeout_sec ?? 600,
-            signal: controller.signal,
+            signal: runController.signal,
             onProgress,
           })
         : await runLocalGeneration({
@@ -404,37 +429,46 @@ async function runAsyncJob(job, params, target) {
             image_path: params.image_path,
             prompt: params.prompt,
             negative_prompt: params.negative_prompt,
-            output_path: job.output_path,
+            output_path: partial,
             format: params.format || 'glb',
             target_triangles: params.target_triangles,
             texture_size: params.texture_size,
             seed: params.seed,
             timeout_sec: params.timeout_sec ?? 600,
-            signal: controller.signal,
+            signal: runController.signal,
             onProgress,
           });
 
     if (controller.signal.aborted) throw Error('Job cancelled.');
-    job.output_path = result.output_path || job.output_path;
+    const concept = file => path.join(path.dirname(file), `${path.basename(file, ext)}.concept.png`);
+    // The two-stage worker saves its concept image beside the output it was given.
+    await rename(concept(partial), concept(job.output_path)).catch(() => {});
+    if (await stat(partial).catch(() => null)) await rename(partial, job.output_path);
+    else job.output_path = result.output_path || job.output_path;
     job.size_bytes = result.size_bytes ?? null;
     job.progress = 1.0;
     job.completed = true;
     outcome = { status: 'succeeded', message: '3D asset generated successfully.' };
   } catch (err) {
-    if (controller.signal.aborted || job.status === 'cancelled') {
+    if (controller.signal.aborted) {
       outcome = { status: 'cancelled', message: 'Job cancelled.' };
     } else {
-      job.error = err?.message || String(err);
+      job.error = timedOut ? `Generation timed out after ${timeoutSec}s.` : err?.message || String(err);
       outcome = { status: 'failed', message: 'Generation failed.' };
     }
   } finally {
-    if (gpuAcquired) {
-      if (job.status !== 'cancelled') {
-        job.status = 'releasing_gpu';
-        job.message = 'Releasing GPU handoff...';
+    clearTimeout(deadline);
+    controller.signal.removeEventListener('abort', forwardAbort);
+    await rm(partial, { force: true }).catch(() => {});
+    if (needsRelease) {
+      job.status = 'releasing_gpu';
+      job.message = 'Releasing GPU handoff...';
+      let released = await releaseGpu(job.id);
+      if (released.ok === false) released = await releaseGpu(job.id);
+      job.gpuHeld = released.ok === false;
+      if (job.gpuHeld) {
+        job.warnings.push(`GPU handoff release failed (${released.error}); the controller restores the model server when the lease expires.`);
       }
-      await releaseGpu(job.id);
-      job.gpuHeld = false;
     }
     // Launch Blender ONLY after generation succeeds AND GPU handoff is fully released.
     if (
@@ -595,23 +629,19 @@ async function handleCancelJob(args) {
   const job = jobRegistry.get(args.job_id);
   if (!job) throw Error(`Unknown job_id: ${args.job_id}`);
   // Generation already finished and only Blender launch / GPU release remain.
-  if (job.completed && job.status !== 'cancelled') await job.promise;
+  if (job.completed) await job.promise;
   if (TERMINAL_STATES.includes(job.status)) {
     return { ...serializeJob(job), already_finished: true };
   }
-  job.status = 'cancelled';
   job.message = 'Cancellation requested.';
   job.abortController.abort();
-  wakeWaiters(job);
-  if (job.gpuHeld) {
-    await releaseGpu(job.id);
-    job.gpuHeld = false;
-  }
+  // runAsyncJob owns cleanup: it waits for the worker, releases the GPU once, then publishes the status.
+  await job.promise;
   return serializeJob(job);
 }
 
 async function callTool(name, rawArgs) {
-  const args = validateArgs(name, rawArgs);
+  const args = await validateArgs(name, rawArgs);
   switch (name) {
     case 'get_3d_capabilities':
       return handleGetCapabilities();

@@ -22,6 +22,7 @@ Raw AI-generated meshes almost never match engine scale, pivot, triangle budgets
   - Standard furniture / crates / weapons: `3,500–12,000` tris
   - Hero props / vehicles / creatures: `12,000–40,000` tris
 - **LODs:** Set `generate_lods: true` to export sibling `LOD0` (100%), `LOD1` (~50%), and `LOD2` (~25%) meshes.
+- **Godot LOD wiring:** sibling `LOD1`/`LOD2` files are not switched automatically. Godot generates its own mesh LOD on import, so import `LOD0` and rely on that, or explicitly build a scene that places the siblings with visibility ranges.
 
 ## 2. Running `postprocess_game_asset`
 
