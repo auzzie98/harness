@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Stdlib-only, isolated audio runtime installer. No model weights are downloaded."""
 import argparse
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -13,6 +14,25 @@ CORE = ['diffusers>=0.30.0', 'transformers>=4.44,<5', 'accelerate', 'safetensors
 STABLE = ['diffusers>=0.30.0', 'torchsde', 'torchaudio', 'transformers>=4.44,<5', 'accelerate', 'safetensors', 'soundfile', 'numpy', 'scipy', 'einops', 'sentencepiece']
 KOKORO = ['kokoro>=0.9.4', 'soundfile', 'numpy', 'scipy', 'huggingface-hub']
 PROFILES = {'core': CORE, 'stable-audio': STABLE, 'kokoro': KOKORO, 'all': list(dict.fromkeys(CORE + STABLE + KOKORO))}
+
+
+def has_pip(py):
+    return py.exists() and subprocess.run([str(py), '-m', 'pip', '--version'], capture_output=True).returncode == 0
+
+
+def ensure_venv(venv_dir, py):
+    """Create the venv, or rebuild one left without pip by an earlier failed run."""
+    if has_pip(py):
+        return
+    if importlib.util.find_spec('ensurepip'):
+        venv.EnvBuilder(with_pip=True, clear=True).create(venv_dir)
+        return
+    # Debian/Ubuntu ship ensurepip separately (python3-venv); uv can seed pip without it.
+    uv = shutil.which('uv')
+    if not uv:
+        raise OSError('Python cannot install pip into a venv. Install python3-venv (or uv), then retry.')
+    base = getattr(sys, '_base_executable', None) or sys.executable
+    subprocess.run([uv, 'venv', '--clear', '--seed', '--python', base, str(venv_dir)], check=True, stdin=subprocess.DEVNULL)
 
 
 def main():
@@ -34,8 +54,7 @@ def main():
     commands = [[str(py), '-m', 'pip', 'install', '--upgrade', 'pip'], [str(py), '-m', 'pip', 'install', 'torch', 'torchaudio', '--index-url', 'https://download.pytorch.org/whl/' + ('cu124' if device == 'cuda' else 'cpu')], [str(py), '-m', 'pip', 'install', *PROFILES[args.profile]]]
     if not args.dry_run:
         runtime.mkdir(parents=True, exist_ok=True)
-        if not py.exists():
-            venv.EnvBuilder(with_pip=True).create(runtime / 'venv')
+        ensure_venv(runtime / 'venv', py)
     else:
         print(f'[dry-run] Create isolated venv: {runtime / "venv"}', flush=True)
     for cmd in commands:

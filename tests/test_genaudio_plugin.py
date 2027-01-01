@@ -4,6 +4,7 @@ from __future__ import annotations
 import array
 import base64
 import contextlib
+import importlib.util
 import io
 import json
 import os
@@ -502,6 +503,30 @@ class TestGenaudioMcpServer(unittest.TestCase):
         self.assertIn("torch", errors[0]["missing_packages"])
         self.assertIn("--profile stable-audio", errors[0]["install_hint"])
         self.assertNotIn("Traceback", proc.stderr)
+
+
+class TestRuntimeVenv(unittest.TestCase):
+    def setUp(self):
+        spec = importlib.util.spec_from_file_location(
+            "genaudio_setup_runtime", GENAUDIO_DIR / "scripts" / "setup_local_runtime.py")
+        self.setup = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.setup)
+
+    def test_pipless_venv_without_ensurepip_is_rebuilt_with_uv(self):
+        with mock.patch.object(self.setup, "has_pip", return_value=False), \
+                mock.patch.object(self.setup.importlib.util, "find_spec", return_value=None), \
+                mock.patch.object(self.setup.shutil, "which", return_value="/bin/uv"), \
+                mock.patch.object(self.setup.subprocess, "run") as run:
+            self.setup.ensure_venv(Path("/rt/venv"), Path("/rt/venv/bin/python"))
+        cmd = run.call_args.args[0]
+        self.assertEqual(cmd[:4], ["/bin/uv", "venv", "--clear", "--seed"])
+
+    def test_missing_ensurepip_and_uv_explains_the_fix(self):
+        with mock.patch.object(self.setup, "has_pip", return_value=False), \
+                mock.patch.object(self.setup.importlib.util, "find_spec", return_value=None), \
+                mock.patch.object(self.setup.shutil, "which", return_value=None):
+            with self.assertRaisesRegex(OSError, "python3-venv"):
+                self.setup.ensure_venv(Path("/rt/venv"), Path("/rt/venv/bin/python"))
 
 
 class TestGuiSmoke(unittest.TestCase):
