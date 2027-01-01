@@ -2759,14 +2759,58 @@ def _hf_token() -> str:
     tok = (os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN") or "").strip()
     if tok:
         return tok
-    hf_home = Path(os.environ.get("HF_HOME") or (Path.home() / ".cache" / "huggingface"))
-    tok_file = Path(os.environ.get("HF_TOKEN_PATH") or (hf_home / "token"))
+    tok_file = _hf_token_file()
     try:
         if tok_file.is_file() and not tok_file.is_symlink():
             return tok_file.read_text(encoding="utf-8").strip()
     except OSError:
         pass
     return ""
+
+
+def _hf_token_file() -> Path:
+    hf_home = Path(os.environ.get("HF_HOME") or (Path.home() / ".cache" / "huggingface"))
+    return Path(os.environ.get("HF_TOKEN_PATH") or (hf_home / "token"))
+
+
+def save_hf_token(token: str) -> None:
+    """Store the token where Hugging Face tools look for it, readable only by the owner."""
+    token = token.strip()
+    if not re.fullmatch(r"hf_[A-Za-z0-9]{10,200}", token):
+        raise ValueError("That is not a Hugging Face token. It starts with 'hf_'.")
+    target = _hf_token_file()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=target.parent, prefix=".token.")  # mkstemp creates 0600
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as out:
+            out.write(token)
+        os.replace(tmp, target)
+    finally:
+        Path(tmp).unlink(missing_ok=True)
+
+
+def check_hf_access(model: dict) -> str:
+    """Return "" when the model's files can be downloaded, else what is wrong in plain words."""
+    repo, rev = model.get("hf_repo"), model.get("hf_revision", "main")
+    names = model.get("hf_files") or []
+    if not _valid_repo(repo) or not _valid_revision(rev) or not names or not _relative_safe_path(names[0]):
+        return "This model has no valid Hugging Face source."
+    url = f"https://huggingface.co/{repo}/resolve/{rev}/{urllib.parse.quote(names[0])}"
+    token = _hf_token()
+    try:
+        with _hf_open(url, token, {"Range": "bytes=0-0"}, 30):
+            return ""
+    except urllib.error.HTTPError as exc:
+        if not token:
+            return "No access token saved yet. Follow the three steps below."
+        if exc.code == 401:
+            return "Hugging Face rejected your token. Create a new one (step 2) and save it."
+        if exc.code == 403:
+            return ("Your token works, but this model has not been unlocked for your account. Do step 1. "
+                    "If you already did, make sure the token type is 'Read'.")
+        return f"Hugging Face returned HTTP {exc.code}. Try again shortly."
+    except (OSError, http.client.HTTPException) as exc:
+        return f"Could not reach Hugging Face: {exc}"
 
 
 def _hf_tree(repo: str, revision: str, folder: str, token: str) -> list:
@@ -4016,7 +4060,15 @@ def _plugin_file_matches(path: Path, record: dict, cancel_event=None) -> bool:
     if type(size) is not int or size <= 0 or st.st_size != size or not isinstance(sha, str):
         return False
     if not sha:
-        return True
+        blob = record.get("git_sha1")
+        if not blob:
+            return True
+        # Files stored directly in Git have no SHA-256, only a Git blob id.
+        git = hashlib.sha1(b"blob %d\0" % size)
+        with open(path, "rb", opener=_nofollow) as src:
+            for chunk in iter(lambda: src.read(DOWNLOAD_CHUNK_BYTES), b""):
+                git.update(chunk)
+        return git.hexdigest() == blob
     digest = _plugin_digest.__wrapped__ if IS_WINDOWS or cancel_event is not None else _plugin_digest
     return digest(path, _file_identity(st), cancel_event) == sha.lower()
 
@@ -4086,9 +4138,11 @@ def inspect_hf_plugin_model(model: dict, token: str = "") -> dict:
                 break
         small_text = (not is_lfs and size < 2 * 1024**2
                       and Path(name).suffix.lower() in (".json", ".yaml", ".yml", ".txt", ".md", ".cfg"))
-        files.append({"filename": name, "size_bytes": size, "sha256": sha,
+        blob = entry.get("blobId")
+        blob = blob if not is_lfs and isinstance(blob, str) and re.fullmatch(r"[a-f0-9]{40}", blob) else ""
+        files.append({"filename": name, "size_bytes": size, "sha256": sha, "git_sha1": blob,
                       "url": f"https://huggingface.co/{source}/resolve/{rev}/{urllib.parse.quote(name)}",
-                      "is_lfs": is_lfs, "verified": bool(sha) or small_text})
+                      "is_lfs": is_lfs, "verified": bool(sha or blob) or small_text})
     return {"repo": repo, "revision": rev, "gated": bool(data.get("gated") or model.get("gated")),
             "files": files, "size_bytes": sum(f["size_bytes"] for f in files),
             "all_verified": all(f["verified"] for f in files)}
@@ -4128,7 +4182,7 @@ def download_plugin_model(model: dict, models_dir: Path, *, confirmed: bool = Fa
         info = inspect_hf_plugin_model(model, token)
         check_cancel()
         if not info["all_verified"]:
-            raise ValueError("Hugging Face did not provide the required SHA-256 hashes.")
+            raise ValueError("Hugging Face did not provide checksums to verify these files.")
         total = info["size_bytes"]
         if info["gated"] and not token:
             report("Gated model. Accept the repository terms and set HF_TOKEN if access is denied.")
@@ -4149,7 +4203,7 @@ def download_plugin_model(model: dict, models_dir: Path, *, confirmed: bool = Fa
 
             check_paths()
             dest.parent.mkdir(parents=True, exist_ok=True)
-            if record["sha256"] and _plugin_file_matches(dest, record, cancel_event):
+            if (record["sha256"] or record.get("git_sha1")) and _plugin_file_matches(dest, record, cancel_event):
                 completed += size
                 continue
             report(f"Downloading {name} ({_format_bytes(size)})")
@@ -4194,7 +4248,7 @@ def download_plugin_model(model: dict, models_dir: Path, *, confirmed: bool = Fa
                 if part.stat().st_size >= size:
                     part.unlink()
                     meta.unlink(missing_ok=True)
-                raise ValueError(f"Size or SHA-256 mismatch for {name}")
+                raise ValueError(f"Size or checksum mismatch for {name}")
             check_cancel()
             check_paths()
             os.replace(part, dest)
@@ -4203,7 +4257,8 @@ def download_plugin_model(model: dict, models_dir: Path, *, confirmed: bool = Fa
         check_cancel()
         if _plugin_manifest_path(model, models_dir) != manifest:
             raise OSError("Plugin model manifest path changed")
-        records = [{k: f[k] for k in ("filename", "size_bytes", "sha256")} for f in info["files"]]
+        records = [{"git_sha1": "", **{k: f[k] for k in ("filename", "size_bytes", "sha256", "git_sha1") if k in f}}
+                   for f in info["files"]]
         tmp = tempfile.NamedTemporaryFile("w", dir=manifest.parent, delete=False)
         try:
             with tmp:

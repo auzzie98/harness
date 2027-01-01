@@ -29,8 +29,8 @@ if str(SCRIPT_DIR) not in sys.path:
 
 _QT_ERROR = ""
 try:
-    from PySide6.QtCore import QDate, QEvent, QPoint, QProcess, QProcessEnvironment, Qt, QThread, QTime, QTimer, Signal
-    from PySide6.QtGui import QColor, QIcon, QKeyEvent, QPixmap, QTextCursor
+    from PySide6.QtCore import QDate, QEvent, QPoint, QProcess, QProcessEnvironment, Qt, QThread, QTime, QTimer, Signal, QUrl
+    from PySide6.QtGui import QColor, QDesktopServices, QIcon, QKeyEvent, QPixmap, QTextCursor
     from PySide6.QtWidgets import (
         QApplication,
         QButtonGroup,
@@ -2749,6 +2749,94 @@ def _pool_vram_text(model: dict) -> str:
     return f"{model['min_vram_gib']} GiB+" if model.get("min_vram_gib") else "unknown"
 
 
+class _HfAccessThread(QThread):
+    done = Signal(str)
+
+    def __init__(self, model: dict) -> None:
+        super().__init__()
+        self.model = dict(model)
+
+    def run(self) -> None:
+        try:
+            self.done.emit(hs.check_hf_access(self.model))
+        except Exception as exc:
+            self.done.emit(str(exc) or type(exc).__name__)
+
+
+class HfAccessDialog(QDialog):
+    """Walk the user through unlocking a gated Hugging Face model."""
+
+    def __init__(self, parent: QWidget, model: dict, problem: str) -> None:
+        super().__init__(parent)
+        self.model, self._thread = dict(model), None
+        self.setWindowTitle(f"Unlock {model.get('label') or model.get('id')}")
+        self.setMinimumWidth(640)
+        layout = QVBoxLayout(self)
+        intro = _plain_label("banner")
+        intro.setText("This model is gated: its owner asks you to accept their terms before downloading. "
+                      "It is free, and you only set up the token once.")
+        layout.addWidget(intro)
+
+        def step(text: str, button: str, url: str) -> None:
+            label = _plain_label("strongLabel")
+            label.setText(text)
+            layout.addWidget(label)
+            if button:
+                btn = QPushButton(button)
+                btn.setAutoDefault(False)
+                btn.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(url)))
+                layout.addWidget(btn)
+
+        step("1. Sign in (or sign up), then accept the terms on the model page.", "Open Model Page",
+             f"https://huggingface.co/{model.get('hf_repo')}")
+        step("2. Create a token. Choose token type \"Read\" and copy it.", "Open Token Page",
+             "https://huggingface.co/settings/tokens")
+        step("3. Paste the token here. Leave blank if you saved one already.", "", "")
+        self.token = QLineEdit()
+        self.token.setEchoMode(QLineEdit.Password)
+        self.token.setPlaceholderText("hf_...")
+        layout.addWidget(self.token)
+        note = _plain_label("mutedSmall")
+        note.setText("Saved on this computer only, in the standard Hugging Face token file. "
+                     "Agents that can run shell commands could read it, so use a \"Read\" token.")
+        layout.addWidget(note)
+        self.status = _plain_label("muted")
+        self.status.setText(problem)
+        layout.addWidget(self.status)
+        buttons = QHBoxLayout()
+        self.btn_check = QPushButton("Save && Check Access")
+        self.btn_check.setObjectName("primary")
+        self.btn_check.setDefault(True)
+        self.btn_check.clicked.connect(self._check)
+        close = QPushButton("Cancel")
+        close.setAutoDefault(False)
+        close.clicked.connect(self.reject)
+        buttons.addStretch(1)
+        buttons.addWidget(self.btn_check)
+        buttons.addWidget(close)
+        layout.addLayout(buttons)
+
+    def _check(self) -> None:
+        if self.token.text().strip():
+            try:
+                hs.save_hf_token(self.token.text())
+            except (OSError, ValueError) as exc:
+                self.status.setText(str(exc))
+                return
+        self.btn_check.setEnabled(False)
+        self.status.setText("Checking with Hugging Face...")
+        self._thread = _HfAccessThread(self.model)
+        self._thread.done.connect(self._checked)
+        _start_thread(self._thread)
+
+    def _checked(self, problem: str) -> None:
+        self.btn_check.setEnabled(True)
+        if problem:
+            self.status.setText(problem)
+        else:
+            self.accept()
+
+
 class _PluginModelInspectThread(QThread):
     ready = Signal(dict)
     failed = Signal(str)
@@ -2760,7 +2848,10 @@ class _PluginModelInspectThread(QThread):
 
     def run(self) -> None:
         try:
-            self.ready.emit(hs.inspect_hf_plugin_model(self.model, self.token))
+            info = hs.inspect_hf_plugin_model(self.model, self.token)
+            if info.get("gated"):
+                info["access_problem"] = hs.check_hf_access(self.model)
+            self.ready.emit(info)
         except Exception as exc:
             self.failed.emit(str(exc) or type(exc).__name__)
 
@@ -3227,7 +3318,7 @@ class ModelCatalogDialog(_ModelDialog):
                 f"Target: {_pool_model_dir(m, self.models_dir) or 'unsafe or unavailable path'}",
             ]
             if m.get("gated"):
-                lines.append("Requires Hugging Face license acceptance and HF_TOKEN.")
+                lines.append("Gated: clicking Download Selected walks you through unlocking it.")
             self.detail.setText("\n".join(lines))
         else:
             source = f"{m['hf_repo']} / {m.get('hf_file', '')}" if m.get("hf_repo") else "No Hugging Face source"
@@ -3300,7 +3391,13 @@ class ModelCatalogDialog(_ModelDialog):
 
     def _plugin_inspected(self, info: dict) -> None:
         model = dict(self._dl_model)
-        if self._inspect_done() and self._confirm_plugin_download(model, info):
+        if not self._inspect_done():
+            return
+        problem = info.get("access_problem")
+        if problem and HfAccessDialog(self, model, problem).exec() != QDialog.Accepted:
+            self.status_label.setText("Download cancelled: model not unlocked yet.")
+            return
+        if self._confirm_plugin_download(model, info):
             self._start_plugin_download(model)
 
     def _confirm_plugin_download(self, model: dict, info: dict) -> bool:
@@ -3323,9 +3420,9 @@ class ModelCatalogDialog(_ModelDialog):
             f"Target: {target}",
         ]
         if gated:
-            lines.append("\nRequires Hugging Face license acceptance and HF_TOKEN.")
+            lines.append("\nYour account has access to this gated model.")
         if not verified:
-            lines.append("\nWARNING: Not every file has a published or pinned SHA256.")
+            lines.append("\nWARNING: Not every file has a published checksum.")
         box = QMessageBox(self)
         box.setWindowTitle("Confirm Download")
         box.setIcon(QMessageBox.Question if verified else QMessageBox.Warning)
