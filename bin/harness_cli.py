@@ -56,6 +56,7 @@ DEFAULT_PROJECTS_DIR = hs.default_projects_dir()
 ENV_FILE = Path.home() / ".config" / "opencode" / "cloud-coder.env"
 UPDATE_CHECK_CACHE_FILE = Path.home() / ".config" / "opencode" / "update-check.json"
 UPDATE_CHECK_TTL_SECS = 86400
+LAUNCH_COOLDOWN_SECS = 5
 _update_check_lock = threading.Lock()
 API_PROFILES_FILE = Path.home() / ".config" / "opencode" / "api-profiles.json"
 CUSTOM_PROJECTS_FILE = Path.home() / ".config" / "opencode" / "custom-projects.json"
@@ -520,6 +521,40 @@ def _relaunch_in_terminal(
     return False
 
 
+@contextlib.contextmanager
+def _single_launch_lock():
+    """Yield True if this is the only app launch in progress, False otherwise.
+
+    The OS drops the lock when the process exits, so a crash never leaves it stuck.
+    """
+    lock_path = ENV_FILE.parent / "harness-app.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        try:
+            if hs.IS_WINDOWS:
+                import msvcrt
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            yield False
+        else:
+            yield True
+    finally:
+        os.close(fd)
+
+
+def _notify_already_running() -> None:
+    message = "Harness is already open or still starting."
+    hs.notice(message)
+    notifier = shutil.which("notify-send")
+    if notifier:
+        with contextlib.suppress(OSError):
+            subprocess.Popen([notifier, "Harness", message])
+
+
 def run_frontend() -> bool:
     """Launch the standalone Qt desktop app.
 
@@ -545,13 +580,17 @@ def run_frontend() -> bool:
         hs.notice("WARNING: Standalone GUI requires 'uv' or PySide6. Falling back to the CLI.")
         return False
 
-    if sys.stdout.isatty():
-        hs.notice("Launching Harness standalone desktop app...")
-    try:
-        rc = subprocess.call(cmd, cwd=str(WORKSPACE), env=aug_env)
-    except OSError as exc:
-        hs.notice(f"WARNING: Standalone GUI failed to start ({exc}). Using the CLI.")
-        return False
+    with _single_launch_lock() as first:
+        if not first:
+            _notify_already_running()
+            return True
+        if sys.stdout.isatty():
+            hs.notice("Launching Harness standalone desktop app...")
+        try:
+            rc = subprocess.call(cmd, cwd=str(WORKSPACE), env=aug_env)
+        except OSError as exc:
+            hs.notice(f"WARNING: Standalone GUI failed to start ({exc}). Using the CLI.")
+            return False
     # Exit code 42 means the user explicitly clicked "Switch to CLI & Exit"
     if rc == 42:
         if not sys.stdin.isatty() and _relaunch_in_terminal(["--cli", "--no-splash"]):
@@ -10540,13 +10579,20 @@ def _main(argv: list[str]) -> int:
                 return 0
             skip_splash = True
         if not sys.stdin.isatty():
-            splash_geo = None
-            if plain and not skip_splash and is_splash_enabled(cfg):
-                splash_geo = hs.show_launch_splash(require_tty=False)
-            # Forward the whole invocation (--dir, --stack, --local-model, --exec-mode, ...).
-            relaunch_args = ["--no-splash", *(a for a in argv if a != "--no-splash")]
-            if _relaunch_in_terminal(relaunch_args, geometry=splash_geo):
-                return 0
+            # Repeated icon clicks must not stack up terminal windows.
+            with _single_launch_lock() as first:
+                if not first:
+                    _notify_already_running()
+                    return 0
+                splash_geo = None
+                if plain and not skip_splash and is_splash_enabled(cfg):
+                    splash_geo = hs.show_launch_splash(require_tty=False)
+                # Forward the whole invocation (--dir, --stack, --local-model, --exec-mode, ...).
+                relaunch_args = ["--no-splash", *(a for a in argv if a != "--no-splash")]
+                if _relaunch_in_terminal(relaunch_args, geometry=splash_geo):
+                    # Hold the lock while the terminal window appears.
+                    time.sleep(LAUNCH_COOLDOWN_SECS)
+                    return 0
         if cli_stack or cli_exec:
             updates = {}
             if cli_stack:
