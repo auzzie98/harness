@@ -2136,7 +2136,8 @@ def allowed_mcp_actions_for_agent(agent_path: Path) -> set[str]:
 
 
 def apply_runtime(config: dict, env: dict, workspace: Optional[Path] = None, *,
-                  gpu_control=None, run_mode="local", models_dir=None) -> dict:
+                  gpu_control=None, run_mode="local", models_dir=None,
+                  clone_bases: Optional[dict[str, str]] = None) -> dict:
     """Overlay enabled plugins onto a launch config and child environment.
 
     Mutates ``config`` and ``env``. Secrets are never placed in either: merge the returned
@@ -2151,14 +2152,33 @@ def apply_runtime(config: dict, env: dict, workspace: Optional[Path] = None, *,
     all_secrets = _load_secrets()
     agents = config.get("agents") or {}
     agents_dir = ws / ".opencode" / "agents"
+    clones = clone_bases or {}
 
     def active(name: str) -> Optional[dict]:
         item = agents.get(name)
         return item if isinstance(item, dict) and not item.get("disabled") else None
 
-    coordinators = [c for c in (active(_agent_display_name(agents_dir / f"{s}.md"))
-                                for s in ("chief-of-staff", "dual-chief")) if c is not None]
-    solo = active(_agent_display_name(agents_dir / "solo.md"))
+    def active_for_slug(slug: str, display_name: str = "") -> list[tuple[str, dict]]:
+        found: list[tuple[str, dict]] = []
+        seen: set[str] = set()
+        if display_name:
+            item = active(display_name)
+            if item is not None:
+                found.append((display_name, item))
+                seen.add(display_name)
+        for clone_name, base_slug in clones.items():
+            if base_slug == slug and clone_name not in seen:
+                item = active(clone_name)
+                if item is not None:
+                    found.append((clone_name, item))
+                    seen.add(clone_name)
+        return found
+
+    coordinators: list[dict] = []
+    for c_slug in ("chief-of-staff", "dual-chief"):
+        for _cname, c_obj in active_for_slug(c_slug, _agent_display_name(agents_dir / f"{c_slug}.md")):
+            coordinators.append(c_obj)
+    solos = [s_obj for _sname, s_obj in active_for_slug("solo", _agent_display_name(agents_dir / "solo.md"))]
     path_dirs: list[str] = []
 
     def grant(agent: dict, action: str, resource: str) -> None:
@@ -2205,53 +2225,64 @@ def apply_runtime(config: dict, env: dict, workspace: Optional[Path] = None, *,
             if private:
                 fragment = result["secret_config"].setdefault("mcp", {}).setdefault("servers", {})
                 fragment[key] = {**definition, field: {**public, **private}}
-            if solo is not None:
+            for solo in solos:
                 for tool in _tools_for(entry.get("servers") or {}, key, server):
                     grant(solo, _mcp_action(key, tool), "*")
-        if solo is not None:
+        for solo in solos:
             for skill in manifest["skills"]:
                 grant(solo, "skill", _skill_slug(pid, skill["id"]))
         agents_by_id = {a["id"]: a for a in manifest["agents"]}
         for agent in manifest["agents"]:
-            a_name = agent["name"] or _agent_slug(pid, agent["id"])
-            if active(a_name) is None:
+            a_slug = _agent_slug(pid, agent["id"])
+            a_name = agent["name"] or a_slug
+            active_instances = active_for_slug(a_slug, a_name)
+            if not active_instances:
                 continue
-            for target in agent.get("optional_subagents", []):
-                display = _agent_display_name(agents_dir / f"{target}.md")
-                if active(target) is not None or active(display) is not None:
-                    for resource in dict.fromkeys((target, display)):
-                        if AGENT_NAME_RE.fullmatch(resource) or SLUG_RE.fullmatch(resource):
-                            grant(agents[a_name], "subagent", resource)
-            for target in agent.get("subagents", []):
-                target_agent = agents_by_id.get(target)
-                if not target_agent:
-                    continue
-                t_name = target_agent["name"] or _agent_slug(pid, target)
-                if active(t_name) is not None and t_name != config.get("default_agent"):
-                    if target_agent["mode"] != "subagent":
-                        agents[t_name]["mode"] = "subagent"
+            for _inst_name, inst_obj in active_instances:
+                for target in agent.get("optional_subagents", []):
+                    display = _agent_display_name(agents_dir / f"{target}.md")
+                    target_matches = active_for_slug(target, display)
+                    if active(target) is not None or target_matches:
+                        resources: list[str] = [target, display]
+                        for t_name, _t_obj in target_matches:
+                            resources.append(t_name)
+                        for resource in dict.fromkeys(resources):
+                            if AGENT_NAME_RE.fullmatch(resource) or SLUG_RE.fullmatch(resource):
+                                grant(inst_obj, "subagent", resource)
+                for target in agent.get("subagents", []):
+                    target_agent = agents_by_id.get(target)
+                    if not target_agent:
+                        continue
+                    t_slug = _agent_slug(pid, target)
+                    t_base_name = target_agent["name"] or t_slug
+                    for t_name, t_obj in active_for_slug(t_slug, t_base_name):
+                        if t_name != config.get("default_agent") and target_agent["mode"] != "subagent":
+                            t_obj["mode"] = "subagent"
         rt_env = entry.get("runtime_env") or {}
         rt_pairs = ", ".join(f"{k}=`{v}`" for k, v in rt_env.items() if v)
         rt_note = f" (installed runtime: {rt_pairs})" if rt_pairs else ""
         for agent in manifest["agents"]:
             slug = _agent_slug(pid, agent["id"])
             name = agent["name"] or slug
-            if active(name) is None or not (agents_dir / f"{slug}.md").is_file():
-                continue
-            if name == config.get("default_agent"):
+            if not (agents_dir / f"{slug}.md").is_file():
                 continue
             is_prompter = agent["id"] == "prompter" or agent["id"].endswith("-prompter")
             if is_prompter and agent["mode"] == "primary":
                 continue
-            result["roster"].append(
-                f"- Plugin agent `{name}` ({manifest['name']}): {agent['description']}{rt_note}"
-            )
-            if coordinators and name != config.get("default_agent"):
-                if agent["mode"] != "subagent" and not agent.get("subagents") and not agent.get("optional_subagents"):
-                    agents[name]["mode"] = "subagent"
-                for coordinator in coordinators:
-                    for resource in dict.fromkeys((name, slug)):
-                        grant(coordinator, "subagent", resource)
+            for inst_name, inst_obj in active_for_slug(slug, name):
+                if inst_name == config.get("default_agent"):
+                    continue
+                is_clone = inst_name != name
+                label_note = f" (instance of `{name}`)" if is_clone else ""
+                result["roster"].append(
+                    f"- Plugin agent `{inst_name}` ({manifest['name']}){label_note}: {agent['description']}{rt_note}"
+                )
+                if coordinators and inst_name != config.get("default_agent"):
+                    if agent["mode"] != "subagent" and not agent.get("subagents") and not agent.get("optional_subagents"):
+                        inst_obj["mode"] = "subagent"
+                    for coordinator in coordinators:
+                        for resource in dict.fromkeys((inst_name, slug)):
+                            grant(coordinator, "subagent", resource)
     if path_dirs:
         env["PATH"] = os.pathsep.join([*path_dirs, *([env["PATH"]] if env.get("PATH") else [])])
     return result

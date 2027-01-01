@@ -680,6 +680,12 @@ def _compute_inline_local_slots(
 
 def _canonical_agent_id(raw: str, name_to_slug: dict[str, str]) -> str:
     cleaned = str(raw or "").strip()
+    base, sep, suffix = cleaned.partition("#")
+    if sep and suffix.isdigit():
+        n = int(suffix)
+        if n >= 1:
+            canon_base = name_to_slug.get(base.strip(), base.strip())
+            return canon_base if n == 1 else f"{canon_base}#{n}"
     return name_to_slug.get(cleaned, cleaned)
 
 
@@ -1536,6 +1542,9 @@ class StackManagerDialog(QDialog):
         row = QHBoxLayout()
         btn_new = QPushButton("New Stack")
         btn_new.clicked.connect(self._new_stack)
+        self.btn_dup = QPushButton("Duplicate Row")
+        self.btn_dup.setToolTip("Add another independent copy (#2, #3, ...) of the selected agent row")
+        self.btn_dup.clicked.connect(self._duplicate_selected_row)
         self.btn_save = QPushButton("Save Stack")
         self.btn_save.setObjectName("primary")
         self.btn_save.clicked.connect(self._save_stack)
@@ -1545,6 +1554,7 @@ class StackManagerDialog(QDialog):
         btn_close = QPushButton("Close")
         btn_close.clicked.connect(self.reject)
         row.addWidget(btn_new)
+        row.addWidget(self.btn_dup)
         row.addWidget(self.btn_save)
         row.addWidget(self.btn_delete)
         row.addStretch(1)
@@ -1591,7 +1601,8 @@ class StackManagerDialog(QDialog):
         modes = {a["id"]: a["mode"] for a in self.agents}
         raw_active = [str(n) for n in (spec.get("active_agents") or ())]
         raw_api = [str(n) for n in (spec.get("api_agents") or ())]
-        active_slugs = {_canonical_agent_id(n, self._name_to_slug) for n in raw_active}
+        active_refs = list(dict.fromkeys(_canonical_agent_id(n, self._name_to_slug) for n in raw_active))
+        active_slugs = set(active_refs)
         api_slugs = {_canonical_agent_id(n, self._name_to_slug) for n in raw_api}
         default_slug = _canonical_agent_id(spec.get("default_agent") or "", self._name_to_slug)
 
@@ -1603,39 +1614,93 @@ class StackManagerDialog(QDialog):
                 self._saved_routes[slug] = str(v or "local")
 
         slugs = list(modes)
-        if stack_id:
-            for slug in sorted(active_slugs):
-                if slug not in modes:
-                    slugs.append(slug)
+        for ref in active_refs:
+            base_slug, _num = hc.split_agent_instance(ref)
+            if ref not in modes and ref not in slugs:
+                # Insert clones right after their base role when present.
+                if base_slug in slugs:
+                    insert_at = len(slugs)
+                    for i, existing_ref in enumerate(slugs):
+                        if hc.split_agent_instance(existing_ref)[0] == base_slug:
+                            insert_at = i + 1
+                    slugs.insert(insert_at, ref)
+                else:
+                    slugs.append(ref)
         self.agent_grid.blockSignals(True)
         self.agent_grid.setRowCount(len(slugs))
-        for row, slug in enumerate(slugs):
-            display = self._slug_to_name.get(slug, slug)
-            label = f"{display} ({slug})" if display != slug else slug
+        for row, ref in enumerate(slugs):
+            base_slug, inst_num = hc.split_agent_instance(ref)
+            display = self._slug_to_name.get(base_slug, base_slug)
+            if inst_num >= 2:
+                label = f"{display} #{inst_num} ({ref})" if display != base_slug else f"{base_slug} #{inst_num}"
+            else:
+                label = f"{display} ({base_slug})" if display != base_slug else base_slug
             active = QTableWidgetItem(label)
-            active.setData(Qt.UserRole, slug)
+            active.setData(Qt.UserRole, ref)
             active.setFlags(check_flags)
-            active.setCheckState(Qt.Checked if slug in active_slugs else Qt.Unchecked)
+            active.setCheckState(Qt.Checked if ref in active_slugs else Qt.Unchecked)
             cloud = QTableWidgetItem("")
             cloud.setFlags(check_flags)
             is_api = (
-                self._saved_routes.get(slug, "local") != "local"
+                self._saved_routes.get(ref, "local") != "local"
                 if self._had_agent_models
-                else slug in api_slugs
+                else ref in api_slugs
             )
             cloud.setCheckState(Qt.Checked if is_api else Qt.Unchecked)
             self.agent_grid.setItem(row, 0, active)
-            self.agent_grid.setItem(row, 1, QTableWidgetItem(modes.get(slug, "missing")))
+            self.agent_grid.setItem(row, 1, QTableWidgetItem(modes.get(base_slug, "missing")))
             self.agent_grid.setItem(row, 2, cloud)
         self.agent_grid.blockSignals(False)
         self._refresh_default_choices(default_slug)
 
         for widget in (self.f_label, self.f_desc):
             widget.setReadOnly(not editable)
-        for widget in (self.f_default, self.f_slots, self.f_hybrid, self.btn_save):
+        for widget in (self.f_default, self.f_slots, self.f_hybrid, self.btn_dup, self.btn_save):
             widget.setEnabled(editable)
         self.btn_delete.setEnabled(editable and bool(stack_id))
         self._snapshot = self._form_values()
+
+    def _duplicate_selected_row(self) -> None:
+        if self.current_id in hc.AGENT_STACKS:
+            return
+        row = self.agent_grid.currentRow()
+        if row < 0:
+            QMessageBox.information(self, "Duplicate Row", "Select an agent row to duplicate first.")
+            return
+        src_ref = self._row_slug(row)
+        base_slug, _ = hc.split_agent_instance(src_ref)
+        existing_refs = [self._row_slug(r) for r in range(self.agent_grid.rowCount())]
+        new_ref = hc.next_agent_instance(base_slug, existing_refs)
+        _, inst_num = hc.split_agent_instance(new_ref)
+        display = self._slug_to_name.get(base_slug, base_slug)
+        label = f"{display} #{inst_num} ({new_ref})" if display != base_slug else f"{base_slug} #{inst_num}"
+        modes = {a["id"]: a["mode"] for a in self.agents}
+        check_flags = Qt.ItemIsEnabled | Qt.ItemIsUserCheckable
+        src_cloud_checked = self.agent_grid.item(row, 2).checkState() == Qt.Checked
+
+        insert_at = row + 1
+        while insert_at < self.agent_grid.rowCount():
+            if hc.split_agent_instance(self._row_slug(insert_at))[0] != base_slug:
+                break
+            insert_at += 1
+
+        self.agent_grid.blockSignals(True)
+        self.agent_grid.insertRow(insert_at)
+        active = QTableWidgetItem(label)
+        active.setData(Qt.UserRole, new_ref)
+        active.setFlags(check_flags)
+        active.setCheckState(Qt.Checked)
+        cloud = QTableWidgetItem("")
+        cloud.setFlags(check_flags)
+        cloud.setCheckState(Qt.Checked if src_cloud_checked else Qt.Unchecked)
+        self.agent_grid.setItem(insert_at, 0, active)
+        self.agent_grid.setItem(insert_at, 1, QTableWidgetItem(modes.get(base_slug, "missing")))
+        self.agent_grid.setItem(insert_at, 2, cloud)
+        self.agent_grid.blockSignals(False)
+        if src_ref in self._saved_routes:
+            self._saved_routes[new_ref] = self._saved_routes[src_ref]
+        self.agent_grid.setCurrentCell(insert_at, 0)
+        self._refresh_default_choices()
 
     def _row_slug(self, row: int) -> str:
         item = self.agent_grid.item(row, 0)
@@ -1651,16 +1716,24 @@ class StackManagerDialog(QDialog):
     def _refresh_default_choices(self, preferred: str = "") -> None:
         if not preferred:
             cur = str(self.f_default.currentData() or "")
-            if self._slug_to_name.get(cur, cur) not in UTILITY_AGENTS:
+            cur_base, _ = hc.split_agent_instance(cur) if cur else ("", 1)
+            if self._slug_to_name.get(cur_base, cur_base) not in UTILITY_AGENTS:
                 preferred = cur
         primary = {a["id"] for a in self.agents if a["mode"] in ("primary", "all")}
         self.f_default.clear()
-        choices = [s for s in self._checked(0) if s in primary]
-        ordered = sorted(choices, key=lambda s: self._slug_to_name.get(s, s) in UTILITY_AGENTS)
-        for slug in ordered:
-            display = self._slug_to_name.get(slug, slug)
-            label = f"{display} ({slug})" if display != slug else slug
-            self.f_default.addItem(label, slug)
+        choices = [s for s in self._checked(0) if hc.split_agent_instance(s)[0] in primary]
+        ordered = sorted(
+            choices,
+            key=lambda s: self._slug_to_name.get(hc.split_agent_instance(s)[0], hc.split_agent_instance(s)[0]) in UTILITY_AGENTS,
+        )
+        for ref in ordered:
+            base_slug, inst_num = hc.split_agent_instance(ref)
+            display = self._slug_to_name.get(base_slug, base_slug)
+            if inst_num >= 2:
+                label = f"{display} #{inst_num} ({ref})" if display != base_slug else f"{base_slug} #{inst_num}"
+            else:
+                label = f"{display} ({base_slug})" if display != base_slug else base_slug
+            self.f_default.addItem(label, ref)
         idx = self.f_default.findData(preferred)
         if idx >= 0:
             self.f_default.setCurrentIndex(idx)
@@ -1734,7 +1807,7 @@ class StackManagerDialog(QDialog):
             if not values["default_agent"]:
                 raise ValueError("Enable a primary agent and select it as the default.")
             known = {a["id"] for a in self.agents}
-            missing = [s for s in values["active_agents"] if s not in known]
+            missing = [s for s in values["active_agents"] if hc.split_agent_instance(s)[0] not in known]
             if missing:
                 raise ValueError("Uncheck missing agent(s): " + ", ".join(missing))
             checked_api = [s for s in self._checked(2) if s in values["active_agents"]]
@@ -4205,12 +4278,19 @@ class HarnessMainWindow(QMainWindow):
             row["widget"].deleteLater()
         self._cs_rows.clear()
 
-    def _cs_add_agent_row(self, agent_name: str, route: str = "local", is_primary: bool = False) -> None:
-        _, name_to_slug = _agent_slug_maps(self.agents)
-        slug_to_name, _ = _agent_slug_maps(self.agents)
-        slug = _canonical_agent_id(agent_name, name_to_slug)
-        if any(r["agent"] == slug for r in self._cs_rows):
-            return
+    def _cs_add_agent_row(self, agent_name: str, route: str = "local", is_primary: bool = False) -> dict:
+        slug_to_name, name_to_slug = _agent_slug_maps(self.agents)
+        raw_canon = _canonical_agent_id(agent_name, name_to_slug)
+        base_slug, requested_num = hc.split_agent_instance(raw_canon)
+        existing_refs = [r["agent"] for r in self._cs_rows]
+        if requested_num <= 1 and raw_canon.casefold() in {e.casefold() for e in existing_refs}:
+            inst_ref = hc.next_agent_instance(base_slug, existing_refs)
+        elif raw_canon.casefold() in {e.casefold() for e in existing_refs}:
+            inst_ref = hc.next_agent_instance(base_slug, existing_refs)
+        else:
+            inst_ref = hc.format_agent_instance(base_slug, requested_num)
+        _, inst_num = hc.split_agent_instance(inst_ref)
+
         row_w = QWidget()
         row_l = QHBoxLayout(row_w)
         row_l.setContentsMargins(2, 2, 2, 2)
@@ -4221,36 +4301,57 @@ class HarnessMainWindow(QMainWindow):
         self.cs_primary_group.addButton(radio)
         radio.toggled.connect(self._on_cs_builder_changed)
 
-        display = slug_to_name.get(slug, slug)
-        lbl = QLabel(f"{display} ({slug})" if display != slug else slug)
+        display = slug_to_name.get(base_slug, base_slug)
+        if inst_num >= 2:
+            label_text = f"{display} #{inst_num} ({inst_ref})" if display != base_slug else f"{base_slug} #{inst_num}"
+        else:
+            label_text = f"{display} ({base_slug})" if display != base_slug else base_slug
+        lbl = QLabel(label_text)
         lbl.setObjectName("strongLabel")
         lbl.setMinimumWidth(145)
 
         combo = QComboBox()
         self._cs_populate_model_combo(combo, route)
 
+        btn_dup = QPushButton("+")
+        btn_dup.setFixedWidth(28)
+        btn_dup.setToolTip(f"Add another independent copy of {display}")
+
         btn_rm = QPushButton("✕")
         btn_rm.setFixedWidth(30)
-        btn_rm.clicked.connect(lambda _checked=False, a=slug: self._cs_remove_agent_row(a))
+        btn_rm.clicked.connect(lambda _checked=False, a=inst_ref: self._cs_remove_agent_row(a))
 
         row_l.addWidget(radio)
         row_l.addWidget(lbl)
         row_l.addWidget(combo, 1)
+        row_l.addWidget(btn_dup)
         row_l.addWidget(btn_rm)
 
         self.cs_rows_layout.insertWidget(self.cs_rows_layout.count() - 1, row_w)
         row_entry = {
-            "agent": slug,
+            "agent": inst_ref,
+            "base_agent": base_slug,
             "widget": row_w,
             "radio": radio,
             "model_combo": combo,
+            "dup_btn": btn_dup,
             "remove_btn": btn_rm,
         }
+        btn_dup.clicked.connect(lambda _checked=False, r=row_entry: self._cs_duplicate_agent_row(r))
         combo.currentIndexChanged.connect(lambda _idx=0, r=row_entry: self._on_cs_row_model_changed(r))
         self._cs_rows.append(row_entry)
         if is_primary or len(self._cs_rows) == 1:
             radio.setChecked(True)
         self._cs_sync_row_controls()
+        return row_entry
+
+    def _cs_duplicate_agent_row(self, row_entry: dict) -> dict:
+        base_slug = str(row_entry.get("base_agent") or hc.split_agent_instance(row_entry["agent"])[0])
+        route = str(row_entry["model_combo"].currentData() or self._cs_default_route_for_new_agent())
+        new_row = self._cs_add_agent_row(base_slug, route=route, is_primary=False)
+        self._on_cs_builder_changed()
+        self.status.showMessage(f"Added copy '{new_row['agent']}' to stack.", 3000)
+        return new_row
 
     def _cs_remove_agent_row(self, agent_name: str) -> None:
         if len(self._cs_rows) <= 1:
@@ -4288,7 +4389,7 @@ class HarnessMainWindow(QMainWindow):
         if sid != CUSTOM_STACK_SENTINEL:
             spec = hc.get_all_stacks().get(sid) or {}
             stack_plugin_id = str(spec.get("plugin_id") or "")
-        active_slugs = [str(r.get("agent") or "") for r in self._cs_rows]
+        active_slugs = [hc.split_agent_instance(str(r.get("agent") or ""))[0] for r in self._cs_rows]
         matched = []
         for pool in pools:
             pid = str(pool.get("plugin_id") or "")
@@ -4549,15 +4650,18 @@ class HarnessMainWindow(QMainWindow):
 
     def _cs_refresh_add_combo(self) -> None:
         slug_to_name, name_to_slug = _agent_slug_maps(self.agents)
-        existing = {_canonical_agent_id(r["agent"], name_to_slug) for r in self._cs_rows}
+        existing_refs = [_canonical_agent_id(r["agent"], name_to_slug) for r in self._cs_rows]
         self.cs_add_combo.blockSignals(True)
         self.cs_add_combo.clear()
         for name in _available_agent_names():
             slug = _canonical_agent_id(name, name_to_slug)
-            if slug not in existing:
-                display = slug_to_name.get(slug, slug)
-                label = f"{display} ({slug})" if display != slug else slug
-                self.cs_add_combo.addItem(label, slug)
+            display = slug_to_name.get(slug, slug)
+            label = f"{display} ({slug})" if display != slug else slug
+            next_ref = hc.next_agent_instance(slug, existing_refs)
+            _, next_n = hc.split_agent_instance(next_ref)
+            if next_n > 1:
+                label = f"{label}  (add #{next_n})"
+            self.cs_add_combo.addItem(label, slug)
         self.cs_add_combo.addItem("+ New custom agent...", NEW_AGENT_SENTINEL)
         self.cs_add_combo.blockSignals(False)
 
@@ -4576,9 +4680,6 @@ class HarnessMainWindow(QMainWindow):
                     self, "Invalid Agent Name", "Agent name must use lowercase letters, digits, and hyphens."
                 )
                 return
-            if any(r["agent"] == slug for r in self._cs_rows):
-                self.status.showMessage(f"Agent '{slug}' is already in this stack.", 3000)
-                return
             ensure_fn = getattr(hc, "ensure_agent_markdown", None)
             if callable(ensure_fn):
                 try:
@@ -4587,13 +4688,15 @@ class HarnessMainWindow(QMainWindow):
                 except Exception as exc:
                     QMessageBox.warning(self, "Create Agent Failed", str(exc))
                     return
-            self._cs_add_agent_row(slug, route=default_route, is_primary=False)
+            added = self._cs_add_agent_row(slug, route=default_route, is_primary=False)
             self._on_cs_builder_changed()
-            self.status.showMessage(f"Added agent '{slug}' to custom stack.", 3000)
+            self.status.showMessage(f"Added agent '{added['agent']}' to custom stack.", 3000)
             return
         if choice:
-            self._cs_add_agent_row(str(choice), route=default_route, is_primary=False)
+            added = self._cs_add_agent_row(str(choice), route=default_route, is_primary=False)
             self._on_cs_builder_changed()
+            if "#" in added["agent"]:
+                self.status.showMessage(f"Added copy '{added['agent']}' to stack.", 3000)
 
     def _cs_load_template(self) -> None:
         self._cs_loaded_key = CUSTOM_STACK_SENTINEL
@@ -4680,10 +4783,19 @@ class HarnessMainWindow(QMainWindow):
         if not agents:
             return
         slug_to_name, _ = _agent_slug_maps(self.agents)
-        display_agents = [slug_to_name.get(a, a) for a in agents]
-        main_roles = [r for r in display_agents if r not in UTILITY_ROLES]
-        util_roles = [r for r in display_agents if r in UTILITY_ROLES]
-        roles_text = ", ".join(main_roles) if main_roles else ", ".join(display_agents)
+        main_roles: list[str] = []
+        util_roles: list[str] = []
+        all_labels: list[str] = []
+        for a in agents:
+            base, inst_n = hc.split_agent_instance(a)
+            base_display = slug_to_name.get(base, base)
+            label_disp = f"{base_display} #{inst_n}" if inst_n >= 2 else base_display
+            all_labels.append(label_disp)
+            if base_display in UTILITY_ROLES:
+                util_roles.append(label_disp)
+            else:
+                main_roles.append(label_disp)
+        roles_text = ", ".join(main_roles) if main_roles else ", ".join(all_labels)
         if main_roles and util_roles:
             roles_text += f"  +  {', '.join(util_roles)} (utility roles)"
         run_mode = self.launch_mode.currentData() or "local"
@@ -4703,11 +4815,17 @@ class HarnessMainWindow(QMainWindow):
 
     def _update_custom_draft_summary(self) -> None:
         agents = [r["agent"] for r in self._cs_rows]
+        slug_to_name, _ = _agent_slug_maps(self.agents)
         is_solo = len(agents) <= 1
         execution = "focused" if is_solo else hc.get_execution_mode(self.cfg, "team", self.launch_mode.currentData())
         self.launch_execution.setCurrentIndex(self.launch_execution.findData(execution))
         self.launch_execution.setEnabled(not is_solo)
-        roles = ", ".join(agents) if agents else "(none)"
+        labels = []
+        for a in agents:
+            base, inst_n = hc.split_agent_instance(a)
+            base_display = slug_to_name.get(base, base)
+            labels.append(f"{base_display} #{inst_n}" if inst_n >= 2 else base_display)
+        roles = ", ".join(labels) if labels else "(none)"
         self.launch_stack_info.setText(
             f"{roles}  (Unsaved custom stack — click Save Custom Stack below before launching)"
         )
@@ -5060,8 +5178,15 @@ class HarnessMainWindow(QMainWindow):
         by_id = {a["id"]: a for a in self.agents}
         hard_errors: list[str] = []
         warnings: list[str] = []
-        for raw in spec.get("active_agents") or ():
-            slug = _canonical_agent_id(raw, name_to_slug)
+        raw_refs = list(spec.get("active_agents") or ())
+        raw_refs.extend(r["agent"] for r in self._cs_rows)
+        seen_bases: set[str] = set()
+        for raw in raw_refs:
+            canon = _canonical_agent_id(raw, name_to_slug)
+            slug, _ = hc.split_agent_instance(canon)
+            if slug in seen_bases:
+                continue
+            seen_bases.add(slug)
             ag = by_id.get(slug)
             if ag is None:
                 continue
