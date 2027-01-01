@@ -126,7 +126,7 @@ PROFILES = {
         # isolated build environments. Use the setuptools installed above.
         "no_build_isolation_packages": [
             "git+https://github.com/openai/CLIP.git@dcba3cb2e2827b402d2701e7e1c7d9fed8a20ef1",
-            "git+https://github.com/SunzeY/AlphaCLIP.git@ef9262b",
+            "git+https://github.com/SunzeY/AlphaCLIP.git@ef9262bc539728bf8ef2dfe9c402ae12bbfcd9ff",
         ],
         "optional_packages": ["pynanoinstantmeshes>=0.0.3"],
         "no_build_isolation_subdirs": [
@@ -134,6 +134,9 @@ PROFILES = {
             ("stable-point-aware-3d", "texture_baker"),
         ],
         "pth_name": "harness_gen3d_sf3d.pth",
+        # Applied to CUDA installs only; see the header of the constraints file.
+        "torch_packages": ["torch==2.6.0", "torchvision==0.21.0"],
+        "constraints": "constraints-stable-fast.txt",
         "check_module": "sf3d",
         "extra_check_modules": ["spar3d", "uv_unwrapper._C", "texture_baker._C"],
         "probe_import": "spar3d.system",
@@ -268,7 +271,10 @@ def clone_or_update_repo(url: str, commit: str, dest: Path, *, dry_run: bool = F
     git = shutil.which("git")
     if not git:
         raise RuntimeError("git is required to clone model inference repositories.")
-    if (dest / ".git").is_dir():
+    # A .git without a commit is an interrupted fetch; fetch it again.
+    if (dest / ".git").is_dir() and (dry_run or subprocess.run(
+            [git, "-C", str(dest), "rev-parse", "--verify", "--quiet", "HEAD"],
+            capture_output=True, stdin=subprocess.DEVNULL).returncode == 0):
         say(f"Repository already present: {dest} (ensuring submodules)")
         run_cmd([git, "-C", str(dest), "submodule", "update", "--init", "--recursive", "--depth", "1"],
                 dry_run=dry_run, allow_fail=True)
@@ -411,8 +417,9 @@ def install_runtime(runtime_dir: Path, profile_id: str, device: str, dry_run: bo
         say(f"Reusing existing venv: {venv_dir}")
 
     # 2. Install PyTorch (CUDA cu124 wheels are forward-compatible with CUDA 12.x/13.x drivers)
+    constraint_args: list[str] = []
     def pip_install(packages: list[str], extra_args: list[str] | None = None, *, allow_fail: bool = False) -> int:
-        args = extra_args or []
+        args = [*(extra_args or []), *constraint_args]
         if uv:
             return run_cmd(
                 [uv, "pip", "install", "--python", str(py_exe), *args, *packages],
@@ -425,7 +432,10 @@ def install_runtime(runtime_dir: Path, profile_id: str, device: str, dry_run: bo
             allow_fail=allow_fail,
         )
 
-    pip_install(["torch", "torchvision"], ["--index-url", torch_index])
+    pip_install((use_cuda and spec.get("torch_packages")) or ["torch", "torchvision"], ["--index-url", torch_index])
+    # After the PyTorch index step: that index does not carry every pinned version.
+    if use_cuda and spec.get("constraints"):
+        constraint_args += ["-c", str(Path(__file__).resolve().with_name(spec["constraints"]))]
     pip_install(CORE_PACKAGES + list(spec.get("extra_packages") or []))
     for package in spec.get("no_build_isolation_packages") or []:
         pip_install([package], ["--no-build-isolation"])

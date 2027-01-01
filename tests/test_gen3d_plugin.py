@@ -843,15 +843,13 @@ class TestGuiSmoke(unittest.TestCase):
                         self.assertGreaterEqual(idx, 0, f"stack {sid!r} missing")
                         win.launch_stack.setCurrentIndex(idx)
                         app.processEvents()
-                        self.assertEqual(win.launch_plugin_model_row.isHidden(), expected_hidden, sid)
-                        self.assertEqual(win.cs_plugin_model_note.isHidden(), expected_hidden, sid)
+                        self.assertIn("gen3d", win._media_models(), sid)
                     # Disabling gen3d hides the 3D model row even on Solo
                     hp.disable("gen3d", ws)
                     win._on_plugins_changed()
                     win.launch_stack.setCurrentIndex(win.launch_stack.findData("solo"))
                     app.processEvents()
-                    self.assertTrue(win.launch_plugin_model_row.isHidden())
-                    self.assertTrue(win.cs_plugin_model_note.isHidden())
+                    self.assertNotIn("gen3d", win._media_models())
                 finally:
                     win.close()
                     win.deleteLater()

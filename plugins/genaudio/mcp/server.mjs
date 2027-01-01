@@ -10,6 +10,10 @@ import {getByoAvailability,runByoGeneration} from './backends/byo.mjs';
 import {getGpuStatus,acquireGpu,releaseGpu,getGpuHandoffWarnings} from './gpu_handoff.mjs';
 import {discoverFfmpeg,inspectAudioAsset,postprocessGameAudio,synthesizeUiSfx,playAudioFile} from './audio_bridge.mjs';
 const manifest=JSON.parse(await readFile(new URL('../harness-plugin.json',import.meta.url),'utf8'));
+if (process.env.HARNESS_STACK_MODELS) {
+ const allowed = process.env.HARNESS_STACK_MODELS.split(',');
+ manifest.models = manifest.models.filter(model => allowed.includes(model.id));
+}
 const providers=['elevenlabs','fal','replicate','openai','custom'],formats=['wav','ogg','mp3','flac'],tasks=['text-to-sfx','text-to-music','text-to-speech'];
 const string=(description,maxLength=8192)=>({type:'string',description,minLength:1,maxLength});
 const number=(minimum,maximum)=>({type:'number',minimum,maximum});
@@ -32,12 +36,26 @@ export const toolDefinitions=definitions.map(([name,description,properties,requi
 export function validateArgs(name,args){const def=toolDefinitions.find(t=>t.name===name);if(!def)throw Error('Unknown tool: '+name);if(!args||typeof args!=='object'||Array.isArray(args))throw Error('Arguments must be an object.');const s=def.inputSchema;for(const k of s.required)if(args[k]===undefined)throw Error(`Missing required argument: ${k}`);for(const [k,v]of Object.entries(args)){const spec=s.properties[k];if(!spec)throw Error(`Unknown argument: ${k}`);if(spec.type==='string'){if(typeof v!=='string'||!v.trim()||v.length>(spec.maxLength||8192)||/[\x00-\x1f\x7f]/.test(v.replace(/[\r\n\t]/g,'')))throw Error(`Invalid string: ${k}`);if(k.endsWith('_path')&&/[\r\n\t]/.test(v))throw Error('Invalid path.');}else if(spec.type==='boolean'){if(typeof v!=='boolean')throw Error(`Invalid boolean: ${k}`);}else if(typeof v!=='number'||!Number.isFinite(v)||(spec.type==='integer'&&!Number.isInteger(v))||v<spec.minimum||v>spec.maximum)throw Error(`Out of range: ${k}`);if(spec.enum&&!spec.enum.includes(v))throw Error(`Invalid choice: ${k}`);}return args;}
 const matches=(m,task)=>m.task===task||(m.task==='text-to-audio'&&['text-to-sfx','text-to-music'].includes(task));
 export async function resolveExecutionTarget(requestedBackend,requestedProvider,task,modelId){
+ if(process.env.HARNESS_STACK_MODELS){
+  const provider=process.env.HARNESS_STACK_PROVIDER;
+  if(requestedBackend==='byo'||(!modelId&&!manifest.models.length&&provider)){
+   if(!provider||modelId||(requestedProvider&&requestedProvider!==provider))throw Error('Select the configured cloud provider assigned to this stack.');
+   requestedProvider=provider;
+   requestedBackend='byo';
+  }else{
+   if(!manifest.models.length||(modelId&&!manifest.models.some(m=>m.id===modelId)))throw Error('Add a matching audio model to this stack.');
+   requestedBackend='local';
+  }
+ }
  const backend=requestedBackend||process.env.GENAUDIO_BACKEND||'auto',provider=requestedProvider||process.env.GENAUDIO_BYO_PROVIDER||'elevenlabs';
  if(!['auto','local','byo'].includes(backend)||!providers.includes(provider))throw Error('Invalid configured backend/provider.');
  const models=await Promise.all(manifest.models.map(async m=>({...m,...await checkModelInstalled(m)})));
  let model=modelId?models.find(m=>m.id===modelId):null;
  if(model&&!matches(model,task))throw Error(`Model ${model.id} does not support ${task}.`);
- const local=getLocalAvailability(),byo=getByoAvailability();
+  // Local Only: no cloud upload unless the owner set GENAUDIO_BACKEND=byo. A tool call cannot opt in.
+ const byoBlocked=(process.env.HARNESS_RUN_MODE||'').trim().toLowerCase()==='local'&&process.env.GENAUDIO_BACKEND!=='byo';
+ if(byoBlocked&&backend==='byo')throw Error('BYO providers are disabled in Local Only mode. The owner can opt in by setting GENAUDIO_BACKEND=byo.');
+ const local=getLocalAvailability(),byo=byoBlocked?{}:getByoAvailability();
  const autoByo=backend==='auto'&&byo[provider]&&!local.ready_via_worker&&!(local.ready_via_python&&models.some(m=>m.installed&&matches(m,task)));
  if(!modelId){const preferred=models.find(m=>m.id===(process.env.GENAUDIO_DEFAULT_MODEL||'audioldm2'));model=(preferred&&matches(preferred,task)&&(preferred.installed||local.ready_via_worker||backend==='byo'||autoByo)?preferred:null)||models.find(m=>m.installed&&matches(m,task))||models.find(m=>m.starter&&matches(m,task)&&!m.gated)||models.find(m=>m.starter&&matches(m,task));}
  const ready=Boolean(model&&(local.ready_via_worker||(local.ready_via_python&&model.installed)));
@@ -66,7 +84,7 @@ async function execute(j,opts){let gpuAttempt=false,result,error;
   if(j.status==='succeeded'&&process.env.GENAUDIO_AUTO_PLAY==='true')j.playback=playAudioFile(result.output_path);
  }
 }
-async function start(task,args){if(shuttingDown)throw Error('Server is shutting down.');const target=await resolveExecutionTarget(args.backend,args.provider,task,args.model_id);if(shuttingDown)throw Error('Server is shutting down.');const format=args.format||process.env.GENAUDIO_DEFAULT_FORMAT||'wav';if(!formats.includes(format))throw Error('Invalid default format.');const id=randomUUID(),output=await safeOutputPath(args.output_path||`audio/${id}.${format}`);if(path.extname(output).toLowerCase()!=='.'+format)throw Error('output_path extension must match format.');const j={job_id:id,...target,status:'queued',progress:0,output_path:output,warnings:getGpuHandoffWarnings(),created_at:new Date().toISOString(),controller:new AbortController(),listeners:new Set()};jobs.set(id,j);
+async function start(task,args){if(shuttingDown)throw Error('Server is shutting down.');if(process.env.HARNESS_STACK_MODELS&&args.provider_model)throw Error('Provider model overrides are disabled for this stack.');const target=await resolveExecutionTarget(args.backend,args.provider,task,args.model_id);if(shuttingDown)throw Error('Server is shutting down.');const format=args.format||process.env.GENAUDIO_DEFAULT_FORMAT||'wav';if(!formats.includes(format))throw Error('Invalid default format.');const id=randomUUID(),output=await safeOutputPath(args.output_path||`audio/${id}.${format}`);if(path.extname(output).toLowerCase()!=='.'+format)throw Error('output_path extension must match format.');const j={job_id:id,...target,status:'queued',progress:0,output_path:output,warnings:getGpuHandoffWarnings(),created_at:new Date().toISOString(),controller:new AbortController(),listeners:new Set()};jobs.set(id,j);
  const opts={...args,task,format,output_path:output,timeout_sec:Math.min(args.timeout_sec||600,target.backend==='local'?1740:7200)};const run=async()=>{if(j.status==='cancelled')return;const timer=setTimeout(()=>{j.timed_out=true;j.controller.abort();},opts.timeout_sec*1000);try{await execute(j,opts);}finally{clearTimeout(timer);}};
  if(j.backend==='local'){j.done=localTail.then(run);localTail=j.done.catch(()=>{});}else j.done=Promise.resolve().then(run);
  return publicJob(j);

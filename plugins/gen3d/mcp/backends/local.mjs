@@ -383,6 +383,9 @@ export async function runLocalGeneration(opts) {
       if (reference) {
         opts = { ...opts, task: 'image-to-3d', image_path: reference };
       } else {
+        if (process.env.HARNESS_STACK_MODELS && !process.env.HARNESS_STACK_MODELS.split(',').includes('sdxl-turbo')) {
+          throw Error('Provide a reference image or add SDXL Turbo to the agent stack.');
+        }
         const concept = await checkModelInstalled(manifest.models.find(model => model.id === 'sdxl-turbo'));
         if (concept.installed) {
           opts = { ...opts, concept_model_dir: concept.model_dir };

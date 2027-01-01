@@ -163,6 +163,10 @@ let manifestCache = null;
 async function loadManifest() {
   if (!manifestCache) {
     manifestCache = JSON.parse(await readFile(MANIFEST_PATH, 'utf8'));
+    if (process.env.HARNESS_STACK_MODELS) {
+      const allowed = process.env.HARNESS_STACK_MODELS.split(',');
+      manifestCache.models = manifestCache.models.filter(model => allowed.includes(model.id));
+    }
   }
   return manifestCache;
 }
@@ -255,6 +259,26 @@ function serializeJob(job) {
 
 async function resolveExecutionTarget(requestedBackend, requestedProvider, task, modelId, twoStage = false) {
   const manifest = await loadManifest();
+  if (process.env.HARNESS_STACK_MODELS) {
+    const provider = process.env.HARNESS_STACK_PROVIDER;
+    const cloud = requestedBackend === 'byo' || (!modelId && !manifest.models.length && provider);
+    if (cloud) {
+      if (!provider || modelId || (requestedProvider && requestedProvider !== provider))
+        throw Error('Select the configured cloud provider assigned to this stack.');
+      requestedProvider = provider;
+      requestedBackend = 'byo';
+    } else {
+      // Text-to-3D can also run as SDXL Turbo concept image -> image-to-3D when both are assigned.
+      const viaImage = task === 'text-to-3d' && (twoStage || manifest.models.some(m => m.id === 'sdxl-turbo'));
+      const compatible = manifest.models.filter(m => m.task === task || (viaImage && m.task === 'image-to-3d'));
+      if (viaImage && !twoStage) compatible.sort((a, b) => (b.task === task) - (a.task === task));
+      modelId ||= compatible.find(m => m.id === getDefaultModelId() && (twoStage || m.task === task))?.id ||
+        compatible[0]?.id;
+      if (!compatible.some(m => m.id === modelId))
+        throw Error('Add a matching model to this stack or use an image-to-3D task with a reference image.');
+      requestedBackend = 'local';
+    }
+  }
   const effectiveBackend = requestedBackend || getEffectiveBackendSetting();
   const byo = getByoAvailability();
   const local = getLocalAvailability();
@@ -341,7 +365,8 @@ async function resolveExecutionTarget(requestedBackend, requestedProvider, task,
 
 function defaultOutputPath(task, format, sourcePath) {
   const stamp = new Date().toISOString().replace(/[:.]/g, '-');
-  const dir = sourcePath ? path.dirname(sourcePath) : process.cwd();
+  const dir = sourcePath && !path.basename(path.dirname(sourcePath)).startsWith('harness-references-')
+    ? path.dirname(sourcePath) : process.cwd();
   const base = sourcePath ? path.basename(sourcePath, path.extname(sourcePath)) : task;
   return path.join(dir, `${base}.${stamp}.${format}`);
 }

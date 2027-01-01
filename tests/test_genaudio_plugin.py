@@ -438,7 +438,7 @@ class TestGenaudioMcpServer(unittest.TestCase):
                 env = {"HARNESS_MODELS_DIR": tmp, "HARNESS_RUN_MODE": "local", "GENAUDIO_LOCAL_WORKER_URL": base,
                        "GENAUDIO_BYO_BASE_URL": base, "GENAUDIO_CUSTOM_API_KEY": secret,
                        "HARNESS_GPU_CONTROL_URL": base, "HARNESS_GPU_CONTROL_TOKEN": token, "GENAUDIO_GPU_HANDOFF": "true",
-                       "GENAUDIO_DEFAULT_MODEL": "stable-audio-open-1.0"}
+                       "GENAUDIO_DEFAULT_MODEL": "stable-audio-open-1.0", "GENAUDIO_BACKEND": "byo"}
                 with McpSession(env) as client:
                     self.assertTrue(client.call("get_audio_capabilities")["gpu_handoff"]["remote_status"]["reachable"])
                     for backend in ("local", "byo"):
@@ -565,70 +565,16 @@ class TestGuiSmoke(unittest.TestCase):
                     app.processEvents()
                 for sid in ("team", "solo", "dual", custom["id"]):
                     select(sid)
-                    pools = win._active_stack_model_pools()
-                    self.assertEqual({p["pool"] for p in pools}, {"3d-gen", "audio-gen"})
-                    self.assertEqual(win._active_launch_pool, pools[0])
-                    self.assertFalse(win.launch_plugin_model_row.isHidden())
-                    self.assertFalse(win.launch_extra_plugin_models_box.isHidden())
-                    self.assertEqual(win.launch_extra_plugin_models_layout.rowCount(), 1)
-                    self.assertEqual(len(win._launch_extra_plugin_model_rows), 1)
-                    self.assertEqual(len(win.cs_plugin_model_note.text().splitlines()), 2)
-                    self.assertIn("Audio Generator", win.cs_plugin_model_note.text())
-                    self.assertIn("3D Generator", win.cs_plugin_model_note.text())
-                    extra = win._launch_extra_plugin_model_rows[0]
-                    self.assertFalse(extra["row"].isHidden())
-                    self.assertGreater(extra["combo"].count(), 1)
-                    with mock.patch.object(win, "_open_model_catalog") as catalog:
-                        extra["download"].click()
-                        catalog.assert_called_once_with(initial_pool=extra["pool"]["pool"])
-                    with mock.patch.object(win, "_configure_plugin_model_plugin") as configure:
-                        extra["configure"].click()
-                        configure.assert_called_once_with(extra["pool"])
-                # Test extra-row selection saving only its own settings/backend.
+                    self.assertEqual(set(win._media_models()), {"gen3d", "genaudio"})
                 select("solo")
-                hp.set_plugin_secrets("genaudio", {"ELEVENLABS_API_KEY": "gui-key"})
-                win._refresh_launch_plugin_models()
-                extra = next(r for r in win._launch_extra_plugin_model_rows if r["pool"]["plugin_id"] == "genaudio")
-                combo = extra["combo"]
-                byo_index = next(i for i in range(combo.count()) if combo.itemData(i)[0] == "byo")
-                combo.activated.emit(byo_index)
-                self.assertIs(win._launch_extra_plugin_model_rows[0]["combo"], combo)
-                app.processEvents()
-                self.assertEqual(hp.get_plugin_settings("genaudio")["GENAUDIO_BACKEND"], "byo")
-                self.assertEqual(hp.get_plugin_settings("gen3d")["GEN3D_BACKEND"], "auto")
-                stable = hp.get_plugin_models("audio-gen", ws)[0]
-                for path in hs.plugin_model_file_paths(stable, root / "models"):
-                    path.parent.mkdir(parents=True, exist_ok=True)
-                    path.write_bytes(b"weights")
-                win._refresh_launch_plugin_models()
-                extra = win._launch_extra_plugin_model_rows[0]
-                idx = next(i for i in range(extra["combo"].count()) if extra["combo"].itemData(i)[0] == "model")
-                extra["combo"].activated.emit(idx)
-                app.processEvents()
-                self.assertEqual(hp.get_plugin_settings("genaudio")["GENAUDIO_BACKEND"], "auto")
-                self.assertEqual(hp.get_plugin_settings("genaudio")["GENAUDIO_DEFAULT_MODEL"], stable["id"])
-                for sid, pool in (("genaudio", "audio-gen"), ("genaudio-game-team", "audio-gen"), ("gen3d", "3d-gen")):
-                    select(sid)
-                    self.assertEqual(win._active_launch_pool["pool"], pool)
-                    self.assertFalse(win.launch_plugin_model_row.isHidden())
-                    self.assertTrue(win.launch_extra_plugin_models_box.isHidden())
-                    self.assertEqual(win.launch_extra_plugin_models_layout.rowCount(), 0)
-                    self.assertEqual(len(win.cs_plugin_model_note.text().splitlines()), 1)
-                hp.disable("genaudio", ws)
-                win._on_plugins_changed()
-                select(custom["id"])
-                self.assertEqual({p["pool"] for p in win._active_stack_model_pools()}, {"3d-gen"})
-                self.assertTrue(win.launch_extra_plugin_models_box.isHidden())
-                select("solo")
-                self.assertEqual(win._active_launch_pool["pool"], "3d-gen")
-                self.assertTrue(win.launch_extra_plugin_models_box.isHidden())
-                hp.disable("gen3d", ws)
-                win._on_plugins_changed()
-                select("solo")
-                self.assertIsNone(win._active_launch_pool)
-                self.assertTrue(win.launch_plugin_model_row.isHidden())
-                self.assertTrue(win.launch_extra_plugin_models_box.isHidden())
-                self.assertTrue(win.cs_plugin_model_note.isHidden())
+                for i in reversed(range(win.media_list.count())):
+                    if win.media_list.item(i).data(hg.Qt.UserRole)[0] == "gen3d":
+                        win.media_list.setCurrentRow(i)
+                        win._remove_media_model()
+                self.assertEqual(set(win._media_models()), {"genaudio"})
+                self.assertIn("--stack-media", win._build_launch_args())
+                self.assertFalse(any(arg.startswith("gen3d=") for arg in win._build_launch_args()))
+                self.assertEqual(hp.get_plugin_settings("genaudio")["GENAUDIO_DEFAULT_MODEL"], "stable-audio-open-1.0")
             finally:
                 win.close()
                 win.deleteLater()

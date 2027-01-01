@@ -991,7 +991,7 @@ def spawn_in_terminal(args: list[str], cwd: Optional[Path] = None) -> tuple[bool
     if hs.IS_WINDOWS:
         try:
             subprocess.Popen(
-                ["cmd.exe", "/k", *cmd],
+                cmd,
                 cwd=work_dir,
                 env=env,
                 creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0),
@@ -1611,6 +1611,7 @@ class StackManagerDialog(QDialog):
         api_slugs = {_canonical_agent_id(n, self._name_to_slug) for n in raw_api}
         default_slug = _canonical_agent_id(spec.get("default_agent") or "", self._name_to_slug)
 
+        self._saved_media_models = spec.get("media_models")
         self._had_agent_models = isinstance(spec.get("agent_models"), dict)
         self._saved_routes = {}
         if self._had_agent_models:
@@ -1756,6 +1757,8 @@ class StackManagerDialog(QDialog):
             "local_slots": self.f_slots.value(),
             "supports_hybrid": self.f_hybrid.isChecked(),
         }
+        if getattr(self, "_saved_media_models", None) is not None:
+            values["media_models"] = self._saved_media_models
         if self._had_agent_models or checked_api:
             active_profile = hc.get_active_api_profile()
             default_api_route = f"api:{active_profile['id']}" if active_profile else ""
@@ -3965,35 +3968,19 @@ class HarnessMainWindow(QMainWindow):
         self.launch_mode.currentIndexChanged.connect(self._on_launch_mode_changed)
         form.addRow("Run Mode:", self.launch_mode)
 
-        self.launch_plugin_model_label = QLabel("3D Generation Model:")
-        self.launch_plugin_model_row = QWidget()
-        pm_layout = QHBoxLayout(self.launch_plugin_model_row)
-        pm_layout.setContentsMargins(0, 0, 0, 0)
-        pm_layout.setSpacing(6)
-        self.launch_plugin_model = QComboBox()
-        self.launch_plugin_model.setToolTip(
-            "Select which AI model the plugin's generator tool uses. "
-            "Agent LLM rows below still choose the language model driving each role."
-        )
-        self.launch_plugin_model.activated.connect(self._on_launch_plugin_model_selected)
-        self.btn_launch_plugin_models = QPushButton("Download…")
-        self.btn_launch_plugin_models.clicked.connect(self._open_active_plugin_model_catalog)
-        self.btn_launch_plugin_configure = QPushButton("Configure…")
-        self.btn_launch_plugin_configure.clicked.connect(self._configure_active_plugin_model_plugin)
-        pm_layout.addWidget(self.launch_plugin_model, 1)
-        pm_layout.addWidget(self.btn_launch_plugin_models)
-        pm_layout.addWidget(self.btn_launch_plugin_configure)
-        form.addRow(self.launch_plugin_model_label, self.launch_plugin_model_row)
-        self.launch_plugin_model_label.hide()
-        self.launch_plugin_model_row.hide()
-        self.launch_extra_plugin_models_box = QWidget()
-        self.launch_extra_plugin_models_layout = QFormLayout(self.launch_extra_plugin_models_box)
-        self.launch_extra_plugin_models_layout.setContentsMargins(0, 0, 0, 0)
-        form.addRow(self.launch_extra_plugin_models_box)
-        self.launch_extra_plugin_models_box.hide()
-        self._launch_extra_plugin_model_rows: list[dict] = []
-        self._active_launch_pool: Optional[dict] = None
-        self._refreshing_launch_plugin_models = False
+        self.reference_images = QListWidget()
+        self.reference_images.setMaximumHeight(76)
+        refs = QHBoxLayout()
+        add_ref = QPushButton("Import images…")
+        add_ref.clicked.connect(self._pick_reference_images)
+        remove_ref = QPushButton("Remove selected")
+        remove_ref.clicked.connect(lambda: self.reference_images.takeItem(self.reference_images.currentRow()))
+        self.reference_images.model().rowsInserted.connect(lambda *_: self._update_launch_preview())
+        self.reference_images.model().rowsRemoved.connect(lambda *_: self._update_launch_preview())
+        refs.addWidget(add_ref)
+        refs.addWidget(remove_ref)
+        form.addRow("Reference images", self.reference_images)
+        form.addRow("", refs)
 
         layout.addWidget(cfg_box)
 
@@ -4136,12 +4123,7 @@ class HarnessMainWindow(QMainWindow):
         self.cs_routing_note.setObjectName("mutedSmall")
         vbox.addWidget(self.cs_routing_note)
 
-        self.cs_plugin_model_note = QLabel("")
-        self.cs_plugin_model_note.setWordWrap(True)
-        self.cs_plugin_model_note.setObjectName("banner")
-        self.cs_plugin_model_note.setTextFormat(Qt.PlainText)
-        self.cs_plugin_model_note.hide()
-        vbox.addWidget(self.cs_plugin_model_note)
+
 
         rows_frame = QFrame()
         rows_frame.setFrameShape(QFrame.StyledPanel)
@@ -4166,6 +4148,22 @@ class HarnessMainWindow(QMainWindow):
         bot.addStretch(1)
         bot.addWidget(self.cs_btn_save)
         vbox.addLayout(bot)
+        media = QGroupBox("Generation models")
+        media_layout = QVBoxLayout(media)
+        self.media_list = QListWidget()
+        self.media_list.setMaximumHeight(86)
+        media_layout.addWidget(self.media_list)
+        actions = QHBoxLayout()
+        self.media_picker = QComboBox()
+        actions.addWidget(self.media_picker, 1)
+        add_media = QPushButton("Add model")
+        add_media.clicked.connect(self._add_media_model)
+        actions.addWidget(add_media)
+        remove_media = QPushButton("Remove selected")
+        remove_media.clicked.connect(self._remove_media_model)
+        actions.addWidget(remove_media)
+        media_layout.addLayout(actions)
+        vbox.addWidget(media)
         return box
 
     def _on_cs_label_edited(self, text: str) -> None:
@@ -4406,6 +4404,14 @@ class HarnessMainWindow(QMainWindow):
         target["widget"].setParent(None)
         target["widget"].deleteLater()
         self._cs_rows.remove(target)
+        for pid in ("gen3d", "genaudio"):
+            generator = f"plg-{pid}-generator"
+            if target["base_agent"] == generator and not any(
+                r["base_agent"] in (generator, "solo") for r in self._cs_rows
+            ):
+                for i in reversed(range(self.media_list.count())):
+                    if self.media_list.item(i).data(Qt.UserRole)[0] == pid:
+                        self.media_list.takeItem(i)
         if was_primary and self._cs_rows:
             self._cs_rows[0]["radio"].setChecked(True)
         self._cs_sync_row_controls()
@@ -4419,246 +4425,89 @@ class HarnessMainWindow(QMainWindow):
                 "Remove agent from stack" if can_remove else "A stack must have at least 1 agent."
             )
         self._cs_refresh_add_combo()
-        if hasattr(self, "launch_plugin_model"):
-            self._refresh_launch_plugin_models()
 
-    def _active_stack_model_pools(self) -> list[dict]:
-        pools = _plugin_model_pools()
-        if not pools:
-            return []
-        sid = self.launch_stack.currentData() or hc.DEFAULT_STACK
-        stack_plugin_id = ""
-        if sid != CUSTOM_STACK_SENTINEL:
-            spec = hc.get_all_stacks().get(sid) or {}
-            stack_plugin_id = str(spec.get("plugin_id") or "")
-        active_slugs = [hc.split_agent_instance(str(r.get("agent") or ""))[0] for r in self._cs_rows]
-        matched = []
-        for pool in pools:
-            pid = str(pool.get("plugin_id") or "")
-            if not pid or not pool.get("plugin_enabled"):
-                continue
-            prefix = f"plg-{pid}-"
-            if (
-                (stack_plugin_id and pid == stack_plugin_id)
-                or any(s.startswith(prefix) for s in active_slugs)
-                or (sid == "solo" and pool.get("plugin_enabled"))
-            ):
-                matched.append(pool)
-        return matched
+    def _pick_reference_images(self):
+        files, _ = QFileDialog.getOpenFileNames(self, "Import reference images", "", "Images (*.png *.jpg *.jpeg *.webp)")
+        for filename in files:
+            if not self.reference_images.findItems(filename, Qt.MatchExactly):
+                self.reference_images.addItem(filename)
 
-    def _refresh_launch_plugin_models(self) -> None:
-        if self._refreshing_launch_plugin_models or not hasattr(self, "launch_plugin_model"):
+    def _media_models(self):
+        selected = {}
+        for i in range(self.media_list.count()):
+            pid, mid = self.media_list.item(i).data(Qt.UserRole)
+            selected.setdefault(pid, []).append(mid)
+        return selected
+
+    def _refresh_launch_plugin_models(self):
+        if not hasattr(self, "media_picker"):
             return
-        self._refreshing_launch_plugin_models = True
-        try:
-            pools = self._active_stack_model_pools()
-            self._active_launch_pool = pools[0] if pools else None
-            extra_layout = self.launch_extra_plugin_models_layout
-            while extra_layout.rowCount():
-                extra_layout.removeRow(0)
-            self._launch_extra_plugin_model_rows.clear()
-            self.launch_extra_plugin_models_box.setVisible(len(pools) > 1)
-            self.launch_plugin_model_label.setVisible(bool(pools))
-            self.launch_plugin_model_row.setVisible(bool(pools))
-            self.cs_plugin_model_note.setVisible(bool(pools))
-            notes = []
-            for index, pool in enumerate(pools):
-                if index == 0:
-                    label, row, combo, configure = (self.launch_plugin_model_label, self.launch_plugin_model_row,
-                                                   self.launch_plugin_model, self.btn_launch_plugin_configure)
-                else:
-                    label, row, combo = QLabel(), QWidget(), QComboBox()
-                    layout = QHBoxLayout(row)
-                    layout.setContentsMargins(0, 0, 0, 0)
-                    layout.setSpacing(6)
-                    combo.setToolTip(self.launch_plugin_model.toolTip())
-                    download, configure = QPushButton("Download…"), QPushButton("Configure…")
-                    layout.addWidget(combo, 1)
-                    layout.addWidget(download)
-                    layout.addWidget(configure)
-                    combo.activated.connect(lambda i, p=pool, c=combo: self._on_launch_plugin_model_selected_for_pool(p, i, c))
-                    download.clicked.connect(lambda _checked=False, p=pool: self._open_plugin_model_catalog(p))
-                    configure.clicked.connect(lambda _checked=False, p=pool: self._configure_plugin_model_plugin(p))
-                    extra_layout.addRow(label, row)
-                    self._launch_extra_plugin_model_rows.append(
-                        {"pool": pool, "label": label, "row": row, "combo": combo,
-                         "download": download, "configure": configure})
-                notes.append(self._populate_launch_plugin_model(pool, label, row, combo, configure))
-            self.cs_plugin_model_note.setText("\n".join(notes))
-        finally:
-            self._refreshing_launch_plugin_models = False
-
-    def _populate_launch_plugin_model(self, pool: dict, label: QLabel, row: QWidget,
-                                      combo: QComboBox, configure: QPushButton) -> str:
-        pid = str(pool["plugin_id"])
-        pool_label = str(pool.get("label") or pid)
-        label.setText(f"{pool_label} Model:")
-
-        plugin_meta = {}
-        try:
-            plugin_meta = next((p for p in hp.list_plugins() if p["id"] == pid), {})
-        except Exception:
-            plugin_meta = {}
-        setting_specs = [s for s in plugin_meta.get("settings") or [] if isinstance(s, dict) and s.get("key")]
-        setting_values = {}
-        try:
-            setting_values = hp.get_plugin_settings(pid)
-        except Exception:
-            setting_values = dict(plugin_meta.get("setting_values") or {})
-
-        default_key = _plugin_setting_key(plugin_meta, "_DEFAULT_MODEL")
-        backend_key = _plugin_setting_key(plugin_meta, "_BACKEND")
-        provider_key = _plugin_setting_key(plugin_meta, "_BYO_PROVIDER")
-        handoff_key = _plugin_setting_key(plugin_meta, "_GPU_HANDOFF")
-        current_model_id = str(setting_values.get(default_key) or "")
-        backend_mode = str(setting_values.get(backend_key) or "auto")
-        has_byo_setting = any(
-            spec["key"] == backend_key and "byo" in [_setting_option(o)[0] for o in spec.get("options") or []]
-            for spec in setting_specs
-        )
-        byo_provider = str(setting_values.get(provider_key) or "")
-        byo_ready = _plugin_byo_ready(plugin_meta, setting_values)
-
+        self.media_picker.clear()
+        enabled = set()
         models_dir = hc.get_models_dir(getattr(self, "cfg", None) or hc.load_env_vars())
-        models = list(pool.get("models") or [])
-        installed_models = [m for m in models if _is_pool_model_installed(m, models_dir)]
-        available_models = [m for m in models if not _is_pool_model_installed(m, models_dir)]
+        for pool in _plugin_model_pools():
+            pid = pool.get("plugin_id")
+            if pid in ("gen3d", "genaudio") and pool.get("plugin_enabled"):
+                enabled.add(pid)
+                settings = hp.get_plugin_settings(pid)
+                if settings.get(pid.upper() + "_BACKEND") == "byo":
+                    provider = settings.get(pid.upper() + "_BYO_PROVIDER")
+                    if provider:
+                        self.media_picker.addItem(f"{pool['label']} · Cloud ({provider})", (pid, f"byo-{provider}"))
+                for model in pool["models"]:
+                    missing = "" if _is_pool_model_installed(model, models_dir) else " (not installed)"
+                    self.media_picker.addItem(f"{pool['label']} · {model['label']}{missing}", (pid, model["id"]))
 
-        combo.blockSignals(True)
-        combo.clear()
-        selected_idx = -1
-        for m in installed_models:
-            task = str(m.get("task") or "")
-            suffix = f" [Installed — {task}]" if task else " [Installed]"
-            combo.addItem(f"{m.get('label') or m['id']}{suffix}", ("model", pid, default_key, m["id"]))
-            if backend_mode != "byo" and m["id"] == current_model_id:
-                selected_idx = combo.count() - 1
-        if not installed_models:
-            combo.addItem("No local models installed — click Download…", ("empty", pid, "", ""))
-        if has_byo_setting:
-            byo_state = "configured" if byo_ready else "set key in Configure…"
-            combo.addItem(f"BYO Cloud API ({byo_provider}) — {byo_state}", ("byo", pid, backend_key, "byo"))
-            if backend_mode == "byo":
-                selected_idx = combo.count() - 1
-        if available_models:
-            for m in available_models:
-                idx = combo.count()
-                combo.addItem(
-                    f"{m.get('label') or m['id']} (not installed)",
-                    ("uninstalled", pid, default_key, m["id"]),
-                )
-                item = combo.model().item(idx)
-                if item is not None:
-                    item.setEnabled(False)
-        if selected_idx < 0:
-            selected_idx = 0
-        combo.setCurrentIndex(selected_idx)
-        combo.blockSignals(False)
+        for i in reversed(range(self.media_list.count())):
+            if self.media_list.item(i).data(Qt.UserRole)[0] not in enabled:
+                self.media_list.takeItem(i)
 
-        can_configure = bool(pool.get("plugin_installed") and (setting_specs or _plugin_secret_specs(plugin_meta)))
-        configure.setEnabled(can_configure)
-        label.show()
-        row.show()
+    def _append_media(self, pid, mid):
+        item = QListWidgetItem(f"{'3D' if pid == 'gen3d' else 'Audio'} · {mid}")
+        item.setData(Qt.UserRole, (pid, mid))
+        self.media_list.addItem(item)
 
-        # Compact Stack Builder banner explaining tool model vs LLM brain roles
-        if backend_mode == "byo":
-            chosen_label = f"BYO Cloud API ({byo_provider}, {'key set' if byo_ready else 'key missing'})"
-        else:
-            cur_m = next((m for m in models if m.get("id") == current_model_id), None)
-            if cur_m:
-                inst_tag = "Installed" if _is_pool_model_installed(cur_m, models_dir) else "Not installed"
-                chosen_label = f"{cur_m.get('label') or cur_m['id']} [{inst_tag}]"
-            elif installed_models:
-                chosen_label = f"{installed_models[0].get('label') or installed_models[0]['id']} [Installed]"
-            else:
-                chosen_label = "None installed yet (click Download… or pick BYO API)"
-        details = [f"Backend: {backend_mode}"]
-        if handoff_key in setting_values:
-            details.append(f"GPU Handoff: {'ON' if _setting_bool(setting_values[handoff_key]) else 'OFF'}")
-        owner_hint = _plugin_model_owner_hint(plugin_meta, pid)
-        return f"{pool_label} Tool Model (used by {owner_hint}): {chosen_label} · {' · '.join(details)}."
+    def _load_media(self, spec):
+        self.media_list.clear()
+        selected = spec.get("media_models")
+        if selected is None:
+            selected = {}
+            for pool in _plugin_model_pools():
+                pid = pool.get("plugin_id")
+                if pid not in ("gen3d", "genaudio") or not pool.get("plugin_enabled"):
+                    continue
+                if spec.get("id") == "solo" or any(r["agent"].startswith(f"plg-{pid}-") for r in self._cs_rows):
+                    settings = hp.get_plugin_settings(pid)
+                    mid = settings.get(pid.upper() + "_DEFAULT_MODEL")
+                    if settings.get(pid.upper() + "_BACKEND") == "byo":
+                        mid = "byo-" + str(settings[pid.upper() + "_BYO_PROVIDER"])
+                    if mid:
+                        selected[pid] = [mid]
+        for pid, mids in selected.items():
+            for mid in mids:
+                self._append_media(pid, mid)
 
-    def _on_launch_plugin_model_selected(self, index: int) -> None:
-        if self._active_launch_pool:
-            self._on_launch_plugin_model_selected_for_pool(self._active_launch_pool, index, self.launch_plugin_model)
-
-    def _on_launch_plugin_model_selected_for_pool(self, pool: dict, index: int, combo: QComboBox) -> None:
-        data = combo.itemData(index)
-        if not isinstance(data, tuple) or len(data) != 4:
+    def _add_media_model(self):
+        choice = self.media_picker.currentData()
+        if not choice:
             return
-        kind, pid, key, value = data
-        if kind == "empty":
-            if combo is self.launch_plugin_model:
-                self._open_plugin_model_catalog(pool)
-            else:
-                QTimer.singleShot(0, lambda: self._open_plugin_model_catalog(pool))
-            return
-        if kind == "model" and key:
-            try:
-                updates: dict[str, object] = {key: value}
-                cur = hp.get_plugin_settings(pid)
-                plugin_meta = next((p for p in hp.list_plugins() if p["id"] == pid), {})
-                backend_key = _plugin_setting_key(plugin_meta, "_BACKEND")
-                if backend_key and cur.get(backend_key) == "byo":
-                    updates[backend_key] = "auto"
-                hp.set_plugin_settings(pid, updates)
-                self.status.showMessage(f"Selected {pid} model: {value}", 4000)
-            except Exception as exc:
-                QMessageBox.warning(self, "Save Failed", str(exc) or type(exc).__name__)
-            if combo is self.launch_plugin_model:
-                self._refresh_launch_plugin_models()
-            else:
-                QTimer.singleShot(0, self._refresh_launch_plugin_models)
-        elif kind == "byo":
-            try:
-                hp.set_plugin_settings(pid, {key: value})
-                plugin_meta = next((p for p in hp.list_plugins() if p["id"] == pid), {})
-                vals = hp.get_plugin_settings(pid)
-                provider = str(vals.get(_plugin_setting_key(plugin_meta, "_BYO_PROVIDER")) or "")
-                if not _plugin_byo_ready(plugin_meta, vals):
-                    if combo is self.launch_plugin_model:
-                        self._configure_plugin_model_plugin(pool)
-                    else:
-                        QTimer.singleShot(0, lambda: self._configure_plugin_model_plugin(pool))
-                else:
-                    self.status.showMessage(f"Switched {pid} backend to BYO Cloud API ({provider}).", 4000)
-            except Exception as exc:
-                QMessageBox.warning(self, "Save Failed", str(exc) or type(exc).__name__)
-            if combo is self.launch_plugin_model:
-                self._refresh_launch_plugin_models()
-            else:
-                QTimer.singleShot(0, self._refresh_launch_plugin_models)
+        pid, mid = choice
+        if mid not in self._media_models().get(pid, []):
+            self._append_media(pid, mid)
+            generator = f"plg-{pid}-generator"
+            if not any(hc.split_agent_instance(r["agent"])[0] in ("solo", generator) for r in self._cs_rows):
+                self._cs_add_agent_row(generator, route=self._cs_default_route_for_new_agent(), is_primary=False)
+            self._on_cs_builder_changed()
 
-    def _open_active_plugin_model_catalog(self) -> None:
-        self._open_plugin_model_catalog(self._active_launch_pool)
-
-    def _open_plugin_model_catalog(self, pool: Optional[dict]) -> None:
-        if not pool:
-            return
-        self._open_model_catalog(initial_pool=str(pool.get("pool") or "llm"))
-
-    def _configure_active_plugin_model_plugin(self) -> None:
-        self._configure_plugin_model_plugin(self._active_launch_pool)
-
-    def _configure_plugin_model_plugin(self, pool: Optional[dict]) -> None:
-        if not pool:
-            return
-        pid = str(pool.get("plugin_id") or "")
-        try:
-            plugin = next((p for p in hp.list_plugins() if p["id"] == pid), None)
-        except Exception:
-            plugin = None
-        if not plugin or not plugin.get("installed"):
-            QMessageBox.information(
-                self, "Plugin Not Installed",
-                f"Install and enable '{pool.get('plugin_name') or pid}' in Settings → Plugins first.",
-            )
-            return
-        dlg = PluginSettingsDialog(self, plugin)
-        if dlg.exec() == QDialog.Accepted or dlg.changed:
-            self._refresh_plugins()
-            self._refresh_launch_plugin_models()
-        dlg.deleteLater()
+    def _remove_media_model(self):
+        item = self.media_list.takeItem(self.media_list.currentRow())
+        if item:
+            pid, _ = item.data(Qt.UserRole)
+            if pid not in self._media_models():
+                for row in list(self._cs_rows):
+                    if row["base_agent"] == f"plg-{pid}-generator" and not row["radio"].isChecked():
+                        self._cs_remove_agent_row(row["agent"])
+        self._on_cs_builder_changed()
 
     def _cs_default_route_for_new_agent(self) -> str:
         """Inherit the active Run Mode or stack's API route for newly added agents."""
@@ -4678,6 +4527,7 @@ class HarnessMainWindow(QMainWindow):
     def _cs_current_state(self) -> dict:
         return {
             "label": self.cs_label.text().strip(),
+            "media_models": self._media_models(),
             "id": self.cs_id.text().strip(),
             "rows": [
                 (r["agent"], self._cs_split_combo_value(str(r["model_combo"].currentData() or "local"))[0], r["radio"].isChecked())
@@ -4783,6 +4633,7 @@ class HarnessMainWindow(QMainWindow):
         for idx, ag in enumerate(starter):
             self._cs_add_agent_row(ag, route=default_route, is_primary=(idx == 0))
         self._cs_sync_row_controls()
+        self._load_media(self._cs_loaded_spec or {})
         self._cs_snapshot = self._cs_current_state()
 
     def _cs_load_saved_stack(self, stack_id: str) -> None:
@@ -4817,6 +4668,7 @@ class HarnessMainWindow(QMainWindow):
             is_primary = (slug == default_agent) if default_agent in active else (idx == 0)
             self._cs_add_agent_row(slug, route=route, is_primary=is_primary)
         self._cs_sync_row_controls()
+        self._load_media(self._cs_loaded_spec or {})
         self._cs_snapshot = self._cs_current_state()
 
     def _on_launch_mode_changed(self) -> None:
@@ -4966,6 +4818,7 @@ class HarnessMainWindow(QMainWindow):
         )
         local_slots = _compute_inline_local_slots(prev_spec or None, agent_models, hc.MAX_LOCAL_SLOTS)
         stack_dict = {
+            "media_models": self._media_models(),
             "id": stack_id,
             "label": label,
             "short_desc": short_desc,
@@ -5152,6 +5005,12 @@ class HarnessMainWindow(QMainWindow):
             if mode == "api" or self._cs_dirty() or cur_roster != saved_roster:
                 for ag, rt in routes.items():
                     args.extend(["--agent-model", f"{ag}={rt}"])
+        args.append("--stack-media")
+        for pid, mids in self._media_models().items():
+            for mid in mids:
+                args.extend(["--media-model", f"{pid}={mid}"])
+        for i in range(self.reference_images.count()):
+            args.extend(["--reference-image", self.reference_images.item(i).text()])
         args.append(mode)
         return args
 

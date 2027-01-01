@@ -2268,7 +2268,7 @@ def allowed_mcp_actions_for_agent(agent_path: Path) -> set[str]:
 
 
 def apply_runtime(config: dict, env: dict, workspace: Optional[Path] = None, *,
-                  gpu_control=None, run_mode="local", models_dir=None,
+                  gpu_control=None, run_mode="local", models_dir=None, media_models=None,
                   clone_bases: Optional[dict[str, str]] = None) -> dict:
     """Overlay enabled plugins onto a launch config and child environment.
 
@@ -2318,6 +2318,7 @@ def apply_runtime(config: dict, env: dict, workspace: Optional[Path] = None, *,
 
     for entry in entries:
         pid, manifest = entry["id"], entry["manifest"]
+        restricted = media_models is not None and pid in ("gen3d", "genaudio")
         secrets = all_secrets.get(pid) or {}
         settings = get_plugin_settings(pid, manifest)
         runtime_overrides, secret_overrides = {}, {}
@@ -2341,6 +2342,14 @@ def apply_runtime(config: dict, env: dict, workspace: Optional[Path] = None, *,
             public_env, secret_env, headers, secret_headers = _server_values(
                 entry, server, secrets, settings=settings, runtime_overrides=runtime_overrides,
                 secret_overrides=secret_overrides)
+            if restricted:
+                selected = media_models.get(pid, [])
+                local_ids = [mid for mid in selected if not mid.startswith("byo-")]
+                public_env["HARNESS_STACK_MODELS"] = ",".join(local_ids) or "none"
+                public_env[pid.upper() + "_DEFAULT_MODEL"] = next(iter(local_ids), "")
+                provider = str(settings.get(pid.upper() + "_BYO_PROVIDER", ""))
+                if settings.get(pid.upper() + "_BACKEND") == "byo" and f"byo-{provider}" in selected:
+                    public_env["HARNESS_STACK_PROVIDER"] = provider
             if "url" in info:
                 definition = {"type": "remote", "url": info["url"]}
                 field, public, private = "headers", headers, secret_headers

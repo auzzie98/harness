@@ -836,6 +836,21 @@ def runtime_agent_name(base_name: str, index: int, reserved: set[str]) -> str:
         copy_num += 1
 
 
+_launch_media_models = None
+_launch_reference_images = []
+
+
+def _validate_media_models(value):
+    if not isinstance(value, dict):
+        raise ValueError("Generation model selections must be grouped by plugin.")
+    for pid, models in value.items():
+        if pid not in ("gen3d", "genaudio") or not isinstance(models, list) or not all(
+            isinstance(mid, str) and re.fullmatch(r"[a-z0-9][a-z0-9.-]{0,63}", mid) for mid in models
+        ):
+            raise ValueError("Invalid generation model selection.")
+    return {pid: list(dict.fromkeys(models)) for pid, models in value.items()}
+
+
 def _clean_custom_stack(item: object) -> dict:
     """Validate and normalize one custom stack definition; raise ValueError if unusable."""
     if not isinstance(item, dict):
@@ -919,6 +934,7 @@ def _clean_custom_stack(item: object) -> dict:
     return {
         "id": stack_id,
         "label": label,
+        **({"media_models": _validate_media_models(item["media_models"])} if "media_models" in item else {}),
         "short_desc": _text("short_desc") or f"{len(active)} agent(s), default {default_agent}",
         "default_agent": default_agent,
         "active_agents": active,
@@ -3659,6 +3675,8 @@ def _stack_config(target_dir: Path, spec: dict, providers: dict, refs: dict[str,
     }
     if target_dir.resolve() != WORKSPACE.resolve():
         cfg["instructions"] = [str(WORKSPACE / "AGENTS.md")]
+    if "media_models" in spec:
+        cfg["_harness_media_models"] = spec["media_models"]
     return json.dumps(cfg)
 
 
@@ -4644,8 +4662,10 @@ def _session_plugins(config: dict, env: dict, run_mode: str, clone_bases: Option
                 atexit.register(ctrl.stop)
                 gpu_control = {"url": ctrl.url, "token": ctrl.token}
         try:
+            saved_media = config.pop("_harness_media_models", None)
             runtime = hp.apply_runtime(config, env, WORKSPACE, gpu_control=gpu_control, run_mode=run_mode,
                                        models_dir=get_models_dir(load_env_vars()),
+                                       media_models=_launch_media_models if _launch_media_models is not None else saved_media,
                                        clone_bases=clone_bases)
         except Exception as exc:
             hs.notice(f"WARNING: Plugins could not be loaded for this session: {exc}", file=sys.stderr)
@@ -4766,13 +4786,31 @@ def _run_opencode(target_dir: Path, cfg_json: str, api_key: str, execution_mode:
     # Give Chief the actual dispatch limit, including hardware and server reuse limits.
     limit = slots or (2 if execution_mode == "parallel" else 1)
     with (_session_plugins(config, env, run_mode, clone_bases=clone_bases) as plugin_runtime,
-          tempfile.TemporaryDirectory(prefix="harness-session.") as session):
+          tempfile.TemporaryDirectory(prefix="harness-session.") as session,
+          contextlib.ExitStack() as reference_files):
         instructions = Path(session) / "execution.md"
         handoff = (
             "The scheduled run is over. Respond to the owner in normal interactive chat. "
             "Treat previous automation instructions as history.\n"
             if session_id and prompt is None else ""
         )
+        if _launch_reference_images:
+            try:
+                folder = Path(reference_files.enter_context(tempfile.TemporaryDirectory(
+                    dir=target_dir, prefix="harness-references-")))
+                references = []
+                for index, filename in enumerate(_launch_reference_images, 1):
+                    source = Path(filename)
+                    suffix = source.suffix.lower()
+                    if suffix not in {".png", ".jpg", ".jpeg", ".webp"} or not source.is_file():
+                        raise ValueError(f"Unsupported reference image: {source}")
+                    dest = folder / f"{index}{suffix}"
+                    shutil.copyfile(source, dest)
+                    references.append(str(dest))
+                handoff += "Owner-provided reference images, in selection order: " + json.dumps(references) + "\n"
+            except (ValueError, OSError) as exc:
+                hs.notice(f"Could not import session reference images: {exc}", file=sys.stderr)
+                return 1
         if prompt is None and schedule_meta:
             handoff += (
                 "This is normal interactive project chat. Wait for the owner. Do not start a scheduled cycle. "
@@ -10106,6 +10144,9 @@ def _main(argv: list[str]) -> int:
     cli_api_model = ""
     cli_agents: list[str] = []
     cli_default_agent = ""
+    global _launch_media_models, _launch_reference_images
+    _launch_media_models = None
+    _launch_reference_images = []
     cli_agent_models: dict[str, str] = {}
     force_cli = False
     skip_splash = False
@@ -10186,6 +10227,27 @@ def _main(argv: list[str]) -> int:
                 hs.notice("ERROR: --default-agent requires an agent id.", file=sys.stderr)
                 return 1
             cli_default_agent = argv[i + 1].strip()
+            i += 2
+        elif arg == "--stack-media":
+            if _launch_media_models is None:
+                _launch_media_models = {}
+            i += 1
+        elif arg in ("--media-model", "--reference-image"):
+            if i + 1 >= len(argv):
+                hs.notice(f"Missing value for {arg}", file=sys.stderr)
+                return 1
+            if arg == "--reference-image":
+                _launch_reference_images.append(argv[i + 1])
+            else:
+                pid, _, mid = argv[i + 1].partition("=")
+                try:
+                    _validate_media_models({pid: [mid]})
+                except ValueError as exc:
+                    hs.notice(str(exc), file=sys.stderr)
+                    return 1
+                if _launch_media_models is None:
+                    _launch_media_models = {}
+                _launch_media_models.setdefault(pid, []).append(mid)
             i += 2
         elif arg == "--agent-model":
             if i + 1 >= len(argv) or "=" not in argv[i + 1]:
