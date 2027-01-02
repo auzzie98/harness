@@ -96,8 +96,21 @@ async function listFiles({ directory = '.', max_depth = Infinity }) {
   const root = path.resolve(directory);
   const skip = new Set(['.git', 'node_modules', '.venv', '__pycache__', '.runtime']);
   const files = [];
+  let budget = 50000;
+  let truncated = false;
   async function walk(dir, depth) {
-    for (const entry of await readdir(dir, { withFileTypes: true })) {
+    let entries;
+    try {
+      entries = await readdir(dir, { withFileTypes: true });
+    } catch (err) {
+      if (depth === 0) throw err;
+      return; // One unreadable folder must not fail the whole listing.
+    }
+    for (const entry of entries) {
+      if (budget-- <= 0 || files.length >= 500) {
+        truncated = true;
+        return;
+      }
       const file = path.join(dir, entry.name);
       if (entry.isDirectory() && depth < max_depth && !skip.has(entry.name)) await walk(file, depth + 1);
       if (entry.isFile() && /\.blend$/i.test(entry.name)) {
@@ -107,7 +120,7 @@ async function listFiles({ directory = '.', max_depth = Infinity }) {
     }
   }
   await walk(root, 0);
-  return { directory: root, files };
+  return { directory: root, files, ...(truncated ? { truncated } : {}) };
 }
 
 const begin = '<<<HARNESS_BLENDER_JSON>>>';
@@ -513,7 +526,7 @@ def _poll_queue():
             wp = _state["watched_path"]
             try:
                 st = os.stat(wp)
-                if st.st_size > 0 and _state["last_mtime_ns"] is not None and st.st_mtime_ns > _state["last_mtime_ns"]:
+                if st.st_size > 0 and _state["last_mtime_ns"] is not None and st.st_mtime_ns != _state["last_mtime_ns"]:
                     bpy.ops.wm.open_mainfile(filepath=wp, load_ui=False, use_scripts=False)
                     _state["last_mtime_ns"] = st.st_mtime_ns
                     _refresh_viewports(apply_shading=False, frame_all=False)
@@ -606,17 +619,19 @@ function sendBridge(session, action, args, timeoutSec = 120) {
     const socket = net.createConnection({ host: '127.0.0.1', port: session.port });
     let buffer = '';
     let settled = false;
+    let sent = false;
     const finish = (err, value) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
       socket.destroy();
-      if (err) reject(err);
+      if (err) reject(Object.assign(err, { sent }));
       else resolve(value);
     };
     const timer = setTimeout(() => finish(Error('Live Blender bridge timed out after ' + timeoutSec + ' seconds')), timeoutSec * 1000);
     socket.on('error', err => finish(err));
     socket.on('connect', () => {
+      sent = true;
       socket.write(JSON.stringify({ token: session.token, action, args }) + '\n');
     });
     socket.setEncoding('utf8').on('data', chunk => {
@@ -713,6 +728,11 @@ async function callLive(name, args) {
   try {
     reply = await sendBridge(session, name, args, timeoutSec);
   } catch (err) {
+    // Blender may still run a request it received; running it again here could apply it twice.
+    if (err.sent) {
+      throw Error(`${err.message}. The live Blender may still be running this request, so it was not retried; `
+        + 'check the scene before sending it again, or call stop_blender if it is stuck.');
+    }
     process.stderr.write(`[blender-mcp] live bridge unavailable (${err.message}); falling back to headless.\n`);
     await clearLiveSession(session);
     return run(name, args);

@@ -27,7 +27,7 @@ if (Test-Path $IcoPath) {
     $IconArgs = @("--icon", $IcoPath)
     Write-Host "Using existing icon: assets\harness.ico"
 } elseif (Test-Path $PngPath) {
-    python -c "from PIL import Image; Image.open(r'$PngPath').save(r'$IcoPath', format='ICO', sizes=[(256,256),(128,128),(64,64),(48,48),(32,32),(16,16)])" *> $null
+    python -c "import sys; from PIL import Image; Image.open(sys.argv[1]).save(sys.argv[2], format='ICO', sizes=[(256,256),(128,128),(64,64),(48,48),(32,32),(16,16)])" $PngPath $IcoPath *> $null
     if ($LASTEXITCODE -eq 0 -and (Test-Path $IcoPath)) {
         $IconArgs = @("--icon", $IcoPath)
         Write-Host "Converted assets\harness.png -> assets\harness.ico"

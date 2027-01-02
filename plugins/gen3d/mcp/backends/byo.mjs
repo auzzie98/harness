@@ -175,9 +175,22 @@ async function providerFetch(rawUrl, options, trustedBase) {
   throw Error('Provider redirected too many times.');
 }
 
+// A provider decides how much it sends; stop before it can exhaust memory.
+async function readCapped(res, limit) {
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of res.body ?? []) {
+    size += chunk.length;
+    if (size > limit) throw Error(`Provider response exceeds ${limit / 1024 ** 2} MiB.`);
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks);
+}
+
 async function fetchJson(url, options = {}, signal = null, trustedBase = url) {
   const res = await providerFetch(url, { ...options, signal }, trustedBase);
-  const text = await res.text();
+  // Room for a base64 model returned inline.
+  const text = (await readCapped(res, 512 * 1024 ** 2)).toString('utf8');
   let data = null;
   if (text) {
     try {
@@ -200,7 +213,7 @@ async function downloadAsset(rawUrl, outputPath, signal, trustedBase, headers = 
   if (!res.ok) {
     throw Error(`Failed to download generated 3D asset (HTTP ${res.status}).`);
   }
-  const buf = Buffer.from(await res.arrayBuffer());
+  const buf = await readCapped(res, 512 * 1024 ** 2);
   if (!buf.length) {
     throw Error('Downloaded 3D asset is empty.');
   }

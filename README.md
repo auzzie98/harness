@@ -216,6 +216,8 @@ Harness includes **53 curated GGUF models across 7 tiers**, downloaded **on dema
 
 Browse and install models from the GUI (**Models & Diagnostics**), the main menu, or `harness models`. Add private or custom GGUF entries in `~/.config/opencode/custom-models.json`. Each model carries its own upstream license on Hugging Face.
 
+**Where generation runs:** with the backend set to `auto` (the default), `gen3d` and `genaudio` can send your prompt or input files to a configured cloud provider when no local model is ready. Set the backend to `local` in the plugin settings to prevent that. Local Only mode also blocks cloud providers unless you set the backend to `byo`. Uninstalling a plugin removes its saved keys but keeps its other settings.
+
 **Your own 3D and audio models** (with the `gen3d` / `genaudio` plugins): in **Models & Diagnostics**, pick the 3D or Audio pool and click **Download Custom Model**, or run:
 
 ```bash
@@ -318,7 +320,7 @@ On Windows, replace `harness` with `Harness.bat` (e.g., `Harness.bat serve`, `Ha
 | `harness bug [message]` | Generate and copy a redacted diagnostic report for GitHub Issues |
 | `harness update` | Check for and apply updates from git `origin` |
 | `harness wipe-traces` | Permanently delete saved OpenCode session traces *(all, or `--dir <path>`)* |
-| `harness factory-reset` | Reset Harness settings, agents, skills, custom stacks, API profiles, and schedules back to stock defaults *(keeps downloaded models and project folders)* |
+| `harness factory-reset` | Reset Harness settings, agents, skills, custom stacks, API profiles, and schedules back to stock defaults *(also removes installed plugins with their settings and saved keys; keeps downloaded models and project folders)* |
 
 <details>
 <summary><strong>Common CLI Flags</strong></summary>
@@ -332,7 +334,8 @@ On Windows, replace `harness` with `Harness.bat` (e.g., `Harness.bat serve`, `Ha
 | `--api-profile <name>` | Choose saved API profile for `api` / `cloud` |
 | `--api-model <id>` | Override that profile's model ID |
 | `--cli` | Open terminal menu even if Desktop GUI is default |
-| `-y` / `--yes` | Skip confirmation prompts for `serve`, `update`, `wipe-traces` |
+| `--compute <auto\|gpu\|combined\|cpu>` | Override compute mode (`serve`) |
+| `-y` / `--yes` | Skip confirmation prompts, including destructive ones (`factory-reset`, `wipe-traces`, agent/plugin/schedule removal) |
 | `--pause-on-error` | Wait for Enter on non-zero exit (TTY only) |
 
 *Note: Custom per-agent routes override `local`/`api`/`cloud` modes and API flags.*

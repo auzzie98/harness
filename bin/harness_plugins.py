@@ -253,7 +253,7 @@ def _is_broad_wildcard(resource: str) -> bool:
 
 def _check_shell_command(command: str) -> str:
     words = command.split()
-    head = words[0].rsplit("/", 1)[-1].lower().removesuffix(".exe")
+    head = words[0].replace("\\", "/").rsplit("/", 1)[-1].lower().removesuffix(".exe")
     family = re.sub(r"[-.\d]+$", "", head)  # python3.11 -> python
     unsafe = (
         _is_broad_wildcard(command)
@@ -439,6 +439,9 @@ def validate_manifest(raw: object) -> dict:
                  "tools": _strings(server.get("tools"), "mcp tools"), "env": {}, "headers": {}}
         if not all(TOOL_RE.match(t) for t in entry["tools"]):
             raise PluginError(f"MCP '{server['id']}' has an invalid tool name.")
+        # Permission actions turn '.' into '_', so such names would share one rule.
+        if len({t.replace(".", "_") for t in entry["tools"]}) != len(set(entry["tools"])):
+            raise PluginError(f"MCP '{server['id']}' has tool names that differ only by '.' and '_'.")
         env = server.get("env") or {}
         headers = server.get("headers") or {}
         if not isinstance(env, dict) or not isinstance(headers, dict):
@@ -623,17 +626,32 @@ def _save_registry(registry: dict) -> None:
     _atomic_write(REGISTRY_FILE, json.dumps(registry, indent=2) + "\n", 0o600)
 
 
+def _read_store(path: Path) -> dict:
+    """Read a settings or secrets store; quarantine corrupt JSON. OSError propagates so it is never overwritten."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("not a JSON object")
+    except FileNotFoundError:
+        return {}
+    except ValueError as exc:
+        backup = path.with_name(f"{path.name}.corrupt-{time.time_ns()}")
+        os.replace(path, backup)
+        hs.notice(f"WARNING: {path.name} was corrupt ({exc}); moved to {backup}", file=sys.stderr)
+        return {}
+    return data
+
+
 def _load_secrets() -> dict:
     try:
-        raw = json.loads(SECRETS_FILE.read_text(encoding="utf-8"))
-        return raw if isinstance(raw, dict) else {}
-    except (OSError, ValueError):
+        return _read_store(SECRETS_FILE)
+    except OSError:
         return {}
 
 
 def _store_secrets(pid: str, values: Optional[dict]) -> None:
     with _file_lock(SECRETS_FILE):
-        data = _load_secrets()
+        data = _read_store(SECRETS_FILE)
         if values:
             data[pid] = values
         elif data.pop(pid, None) is None:
@@ -666,11 +684,7 @@ def _plugin_manifest(pid: str) -> dict:
 
 def _load_settings_store() -> dict:
     with _file_lock(SETTINGS_FILE):
-        try:
-            data = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
-            return data if isinstance(data, dict) else {}
-        except (FileNotFoundError, ValueError):
-            return {}
+        return _read_store(SETTINGS_FILE)
 
 
 def _save_settings_store(data: dict) -> None:
@@ -1365,8 +1379,8 @@ def _download_godot(version: str, root: Path, cancel=None, progress: Optional[Ca
         sums = Path(tmp) / "sums.txt"
         try:
             _download(f"{base}/SHA512-SUMS.txt", sums, ASSET_HOSTS, 1024**2, cancel)
-        except PluginFetchError:
-            _say(log, "WARNING: Godot checksum list unavailable; relying on HTTPS only.")
+        except PluginFetchError as exc:
+            raise PluginError(f"Cannot verify the Godot download; try again or set GODOT_PATH. {exc}") from None
         else:
             digest = hashlib.sha512()
             with open(archive, "rb") as fh:
@@ -2088,6 +2102,7 @@ def _deploy(spec: dict, ws: Path, registry: dict, previous: Optional[dict], prog
         if local_refresh and previous["source"].get("type") == "local":
             entry["source"] = dict(previous["source"])
         snapshot: dict[str, Optional[bytes]] = {}
+        wrote_secrets = False
         # Move the old install aside before the try: rollback deletes whatever is at root.
         if root.exists():
             os.replace(root, old_root)
@@ -2120,7 +2135,12 @@ def _deploy(spec: dict, ws: Path, registry: dict, previous: Optional[dict], prog
                     if (saved / rel).is_file():
                         _backup(pid, rel, saved / rel, _stamp_now(), log)
                 entry["files"] = {rel: _sha(text) for rel, text in rendered.items()}
-            _store_secrets(pid, values)
+            # Provisioning takes minutes; keep any secret changed in the meantime.
+            with _file_lock(SECRETS_FILE):
+                latest = _read_store(SECRETS_FILE).get(pid) or {}
+                merged = {k: str(v) for k, v in {**latest, **(secrets or {})}.items() if k in declared and v}
+                _store_secrets(pid, merged)
+            stored, wrote_secrets = latest, True
             registry["plugins"][pid] = entry
             _save_registry(registry)
         except BaseException:
@@ -2136,7 +2156,8 @@ def _deploy(spec: dict, ws: Path, registry: dict, previous: Optional[dict], prog
                 except (OSError, PluginError) as exc:
                     _say(log or print, f"WARNING: Rollback could not restore {rel}: {exc}")
             try:
-                _store_secrets(pid, stored or None)
+                if wrote_secrets:
+                    _store_secrets(pid, stored or None)
             except OSError as exc:
                 _say(log or print, f"WARNING: Rollback could not restore plugin secrets: {exc}")
             try:
@@ -2646,7 +2667,7 @@ def factory_reset_plugins(workspace: Optional[Path] = None) -> None:
             STORE_DIR.unlink()
         else:
             shutil.rmtree(STORE_DIR, ignore_errors=True)
-        for path in (REGISTRY_FILE, SECRETS_FILE, SETTINGS_FILE):
-            path.unlink(missing_ok=True)
-    for path in (REGISTRY_FILE, SECRETS_FILE, SETTINGS_FILE):
-        path.with_suffix(path.suffix + ".lock").unlink(missing_ok=True)
+        # Lock files stay: removing one lets a waiting writer and a new one both "hold" it.
+        with _file_lock(SETTINGS_FILE), _file_lock(SECRETS_FILE):
+            for path in (REGISTRY_FILE, SECRETS_FILE, SETTINGS_FILE):
+                path.unlink(missing_ok=True)

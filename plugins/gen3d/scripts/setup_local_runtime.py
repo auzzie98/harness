@@ -217,7 +217,8 @@ def detect_uv() -> str:
     found = shutil.which("uv")
     if found:
         return found
-    for candidate in (Path.home() / ".local/bin/uv", Path.home() / ".cargo/bin/uv"):
+    name = "uv.exe" if is_windows() else "uv"
+    for candidate in (Path.home() / ".local" / "bin" / name, Path.home() / ".cargo" / "bin" / name):
         if candidate.is_file():
             return str(candidate)
     return ""
@@ -307,6 +308,12 @@ def clone_or_update_repo(url: str, commit: str, dest: Path, *, dry_run: bool = F
             [git, "-C", str(dest), "rev-parse", "--verify", "--quiet", "HEAD"],
             capture_output=True, stdin=subprocess.DEVNULL).returncode == 0):
         say(f"Repository already present: {dest} (ensuring submodules)")
+        if not dry_run and len(commit) == 40:
+            head = subprocess.run([git, "-C", str(dest), "rev-parse", "HEAD"], capture_output=True,
+                                  text=True, stdin=subprocess.DEVNULL).stdout.strip()
+            if head != commit:
+                # Left as is: it may be a working install or hold the owner's changes.
+                say(f"WARNING: {dest} is at {head[:12]}, not the pinned {commit[:12]}. Delete it to refetch.")
         run_cmd([git, "-C", str(dest), "submodule", "update", "--init", "--recursive", "--depth", "1"],
                 dry_run=dry_run, allow_fail=True)
         return
@@ -607,7 +614,9 @@ def install_runtime(runtime_dir: Path, profile_id: str, device: str, dry_run: bo
         info["error"] = f"Runtime probe failed: {', '.join(failed)}. {probe.get('import_error') or ''}".strip()
 
     info_path = runtime_dir / "runtime-info.json"
-    info_path.write_text(json.dumps(info, indent=2) + "\n", encoding="utf-8")
+    temp = info_path.with_name(info_path.name + ".tmp")
+    temp.write_text(json.dumps(info, indent=2) + "\n", encoding="utf-8")
+    os.replace(temp, info_path)
     say(f"Saved runtime info to {info_path}")
     return info
 

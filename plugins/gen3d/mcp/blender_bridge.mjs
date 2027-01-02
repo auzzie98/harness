@@ -278,11 +278,13 @@ def main():
             export_for_engine(lod_path, fmt, engine)
             for d in dups:
                 bpy.data.objects.remove(d, do_unlink=True)
+            if not lod_path.is_file() or lod_path.stat().st_size == 0:
+                raise RuntimeError(f"{lod_name} export failed or produced empty file: {lod_path}")
             lods.append(dict(
                 lod=lod_name,
                 path=str(lod_path),
                 triangles=lod_tris,
-                size_bytes=lod_path.stat().st_size if lod_path.is_file() else 0,
+                size_bytes=lod_path.stat().st_size,
             ))
 
     return dict(
@@ -603,6 +605,8 @@ async function launchBlenderViewer(resolved) {
     detached: true,
   });
   child.once('close', () => {
+    // The viewer script removes this itself unless Blender died before reaching it.
+    rm(tempDir, { recursive: true, force: true }).catch(() => {});
     if (openedAssets.get(resolved)?.pid === child.pid) openedAssets.delete(resolved);
   });
   try {

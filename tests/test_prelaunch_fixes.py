@@ -552,9 +552,10 @@ class TestCustomStackScheduling(unittest.TestCase):
             with mock.patch.object(hsched, "SCHEDULES_FILE", sched_file), \
                     mock.patch.object(hsched, "SCHEDULE_STATE_FILE", state_file), \
                     mock.patch.object(hsched, "SCHEDULE_LOCKS_DIR", locks_dir):
-                # Spawn a benign sleeper whose argv contains the schedule id so _pid_matches_schedule_runner matches it.
+                # Spawn a benign sleeper whose argv looks like a scheduled runner's.
                 proc = subprocess.Popen(
-                    [sys.executable, "-c", "import time; time.sleep(30)", "live-job"],
+                    [sys.executable, "-c", "import time; time.sleep(30)",
+                     "harness_cli.py", "schedule", "run", "--force", "live-job"],
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                 )

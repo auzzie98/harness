@@ -244,7 +244,8 @@ def usage() -> None:
   --default-agent <agent>         Override primary agent for this run (ephemeral)
   --agent-model <agent>=<route>   Override one agent's route (local or api:<id>); repeatable
   --cli                           Open terminal menu even if GUI is default
-  -y, --yes                       Skip confirmation for serve, update, wipe-traces
+  -y, --yes                       Skip confirmations, including destructive ones (factory-reset,
+                                  wipe-traces, agent/plugin/schedule removal), serve, update
   --pause-on-error                Wait for Enter on non-zero exit (TTY only)
   Note: Custom per-agent routes override local/api/cloud modes and API flags.""")
 
@@ -332,8 +333,8 @@ def load_env_vars() -> dict[str, str]:
                     _warn_once(f"Ignoring a setting with control characters in {ENV_FILE}.")
                 else:
                     cfg[key] = value
-    except OSError:
-        pass
+    except OSError as exc:
+        _warn_once(f"Could not read {ENV_FILE}; using default settings ({exc.strerror}).")
     for key, valid in _env_choices().items():
         value = cfg[key].strip().lower()
         if value and value not in valid:
@@ -404,6 +405,9 @@ def save_env_vars(cfg: dict[str, str]) -> None:
 def update_env_vars(updates: dict[str, str], *, remove: tuple[str, ...] = ()) -> dict[str, str]:
     """Merge only the caller's changes into the latest settings under the env lock."""
     with _file_lock(ENV_FILE):
+        if ENV_FILE.is_file():
+            # An unreadable file raises: loading it as defaults would overwrite every setting.
+            ENV_FILE.read_bytes()
         merged = load_env_vars()
         merged.update(updates)
         for key in remove:
@@ -1481,6 +1485,9 @@ def _read_api_profiles(repair: bool) -> Optional[dict]:
             raw = {}
         except OSError:
             raw = {}
+        if repair and not API_PROFILES_FILE.is_file():
+            # Just quarantined: run the legacy migration now rather than on the next call.
+            return _read_api_profiles(repair=True)
         profiles: list[dict] = []
         seen_ids: set[str] = set()
         if isinstance(raw, dict) and isinstance(raw.get("profiles"), list):
@@ -2616,7 +2623,8 @@ def ensure_local_server(
                 if layers < 2:
                     hs.notice("ERROR: Hybrid requires a known GGUF layer count.", file=sys.stderr)
                     sys.exit(1)
-                fraction = (ev or {}).get("gpu_fraction") or 0.5
+                fraction = (ev or {}).get("gpu_fraction")
+                fraction = 0.5 if fraction is None else fraction
                 ngl = max(1, min(layers - 1, round(layers * fraction)))
             else:
                 ngl = 999 if override == "gpu" else 0
@@ -2695,7 +2703,10 @@ def ensure_local_server(
             if api_bind:
                 if _api_ready(port, api_key) and _SERVER_PROC.poll() is None:
                     return ctx_per_slot, eff_slots
-            elif get_running_model_ids() is not None:
+            # A direct launch must be ours: still alive and serving the requested model. Launcher
+            # scripts choose their own alias and may exit after detaching.
+            elif (served := get_running_model_ids()) is not None and (
+                    use_launcher or (model_id in served and _SERVER_PROC.poll() is None)):
                 print(f"Local model server is ready on http://127.0.0.1:8080 ({waited}s).")
                 usable_slots = _verify_started_server(mode, launch_config, eff_slots, ctx_per_slot)
                 return ctx_per_slot, usable_slots
@@ -3270,6 +3281,22 @@ def _is_broad_wildcard(resource: object) -> bool:
     return False
 
 
+_RUNS_ANYTHING = re.compile(
+    r"(?:ba|z|da|k)?sh|fish|python[\d.]*|py|node|deno|bun|perl|ruby|pwsh|powershell|cmd|"
+    r"env|sudo|doas|eval|exec|xargs|nohup|nice|setsid|timeout"
+)
+
+
+def _is_open_interpreter(resource: object) -> bool:
+    """True for grants such as "bash *" or "python3 -c *" that allow any command, like "*"."""
+    if not isinstance(resource, str) or not ("*" in resource or "?" in resource):
+        return False
+    first, *rest = resource.split()
+    name = re.split(r"[/\\]", first.rstrip("*?"))[-1].lower().removesuffix(".exe")
+    return bool(_RUNS_ANYTHING.fullmatch(name)) and all(
+        w.startswith("-") or w.lower() in ("/c", "/k") or not w.strip("*?") for w in rest)
+
+
 def _permission_blockers(path: Path) -> list[str]:
     """Problems severe enough that a custom agent must not be launched."""
     try:
@@ -3293,6 +3320,8 @@ def _permission_blockers(path: Path) -> list[str]:
             problems.append(f"broad external_directory grant ('{res}') is allowed")
         elif act == "subagent" and _is_broad_wildcard(res):
             problems.append(f"broad subagent grant ('{res}') is allowed")
+        elif act == "shell" and not _is_broad_wildcard(res) and _is_open_interpreter(res):
+            problems.append(f"'shell' grant ('{res}') runs any command")
         elif act in ("shell", "edit", "webfetch", "websearch") and _is_broad_wildcard(res):
             problems.append(f"unconstrained '{act}' wildcard ('{res}') is allowed")
         elif isinstance(act, str) and ("*" in act or "?" in act) and _is_broad_wildcard(res):
@@ -5566,8 +5595,9 @@ def _apply_agent_model_overrides(
         new_spec["active_agents"] = resolved_agents
         if "agent_models" in new_spec:
             old_models = new_spec["agent_models"]
+            inherited = _inherited_route(old_models, str(new_spec.get("default_agent") or ""))
             new_spec["agent_models"] = {
-                a: old_models.get(a, "local") for a in resolved_agents
+                a: old_models.get(a, inherited) for a in resolved_agents
             }
         cur_default = _resolve_agent_key(str(new_spec.get("default_agent") or ""))
         if cur_default not in resolved_agents:
@@ -5585,6 +5615,11 @@ def _apply_agent_model_overrides(
     base_routes = dict(
         resolve_effective_routes(new_spec, run_mode, api_profile_id=api_profile_id)["routes"]
     )
+    if "api:active" in base_routes.values():
+        active = get_active_api_profile()
+        if active:
+            base_routes = {a: f"api:{active['id']}" if r == "api:active" else r
+                           for a, r in base_routes.items()}
     name_to_key: dict[str, str] = {}
     for ag in new_spec.get("active_agents") or ():
         name_to_key[ag.casefold()] = ag
@@ -10475,6 +10510,9 @@ def _main(argv: list[str]) -> int:
             usage()
             return 1
 
+    if blank_dir_flag:
+        hs.notice(f"ERROR: {blank_dir_flag} requires a non-blank directory path.", file=sys.stderr)
+        return 1
     if cli_update_args and cmd != "update":
         hs.notice("ERROR: Update options require the update command.", file=sys.stderr)
         return 1
@@ -10525,7 +10563,7 @@ def _main(argv: list[str]) -> int:
     if cmd == "setup":
         cfg = load_env_vars()
         hs.run_setup_wizard(WORKSPACE, get_models_dir(cfg), on_model_installed=_persist_default_local_model, force=True)
-        return 0
+        return 0 if sys.stdin and sys.stdin.isatty() else 1
     if cmd == "models":
         cfg = load_env_vars()
         models_dir = get_models_dir(cfg)
@@ -10567,9 +10605,6 @@ def _main(argv: list[str]) -> int:
             hs.notice(f"WARNING: {warn}", file=sys.stderr)
         return 0
     if cmd == "wipe-traces":
-        if blank_dir_flag:
-            hs.notice(f"ERROR: {blank_dir_flag} requires a non-blank directory path.", file=sys.stderr)
-            return 1
         target_proj = None
         if cli_target_dir is not None:
             target_proj = resolve_target_dir(cli_target_dir)
@@ -10589,6 +10624,10 @@ def _main(argv: list[str]) -> int:
         hs.ensure_windows_shortcuts_auto(WORKSPACE)
 
     if cmd == "":
+        if cli_agent_models or cli_agents or cli_default_agent:
+            hs.notice("ERROR: --agents, --default-agent and --agent-model need a run command, "
+                      "for example 'harness local' or 'harness cloud'.", file=sys.stderr)
+            return 1
         cfg = load_env_vars()
         plain = not (cli_target_dir or cli_stack or cli_exec or cli_local_model or cli_api_profile or cli_api_model)
         needs_setup = hs.find_opencode() is None

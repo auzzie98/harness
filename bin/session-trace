@@ -140,6 +140,8 @@ FORM_PATTERNS = [
 
 
 REDACT_PATTERNS = [
+    # Passwords as program arguments, netrc lines, npm _auth and presigned URL fields.
+    (re.compile(r"""(\b(?:(?:mysql|mysqldump|mysqladmin|mariadb|mariadb-dump)\b[^\r\n;|&]{0,300}?[ \t]-p|7z[az]?\b[^\r\n;|&]{0,300}?[ \t]-p|redis-cli\b[^\r\n;|&]{0,300}?[ \t](?:-a|--pass)[ \t]+|(?:un)?zip\b[^\r\n;|&]{0,300}?[ \t]-P[ \t]*|wget\b[^\r\n;|&]{0,300}?[ \t]--(?:http|ftp|proxy)-password(?:=|[ \t]+)|openssl\b[^\r\n;|&]{0,300}?[ \t]pass:|machine[ \t\r\n]+\S+[ \t\r\n]+login[ \t\r\n]+\S+[ \t\r\n]+password[ \t\r\n]+)|(?<![\w-])_auth=|\bX-Amz-(?:Signature|Security-Token)=)(?![\[$])(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s"'&;|<>]+)"""), r"\1[REDACTED]"),
     (
         re.compile(
             r"(?<![\w-])(--(?:password|passwd|passphrase|api-key|token|secret|auth-token|access-token|"
@@ -1095,6 +1097,9 @@ def cmd_show(conn, args):
 
 
 def main():
+    # Trace text can hold characters a redirected or legacy-codepage stream cannot encode.
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(errors="backslashreplace")
     parser = argparse.ArgumentParser(
         prog="session-trace",
         description="Read-only OpenCode session trace viewer (prompts, thinking, tools, models).",

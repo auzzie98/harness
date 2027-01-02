@@ -82,8 +82,8 @@ def _load_harness_env() -> dict[str, str]:
             key = key.strip()
             if key:
                 cfg[key] = _unquote_env_value(raw_val)
-    except OSError:
-        pass
+    except OSError as exc:
+        print(f"WARNING: Could not read {HARNESS_ENV_FILE}: {exc.strerror}", file=sys.stderr)
     return cfg
 
 
@@ -266,6 +266,7 @@ BUILTIN_LOCAL_MODELS: list[dict] = [
         "extra_flags": ["--top-p", "0.9", "--repeat-penalty", "1.05"],
         "starter": False,
         "hf_repo": "unsloth/Llama-3.2-1B-Instruct-GGUF",
+        "hf_revision": "b69aef112e9f895e6f98d7ae0949f72ff09aa401",
         "hf_fallback_repos": ["bartowski/Llama-3.2-1B-Instruct-GGUF"],
         "hf_file": "Llama-3.2-1B-Instruct-Q4_K_M.gguf",
         "size_gib": 0.75,
@@ -293,6 +294,7 @@ BUILTIN_LOCAL_MODELS: list[dict] = [
         "extra_flags": ["--top-p", "0.9", "--repeat-penalty", "1.05"],
         "starter": False,
         "hf_repo": "unsloth/LFM2-1.2B-GGUF",
+        "hf_revision": "154016c6696a2d84ea8c5c2a9e6b2c97f2547f59",
         "hf_fallback_repos": [],
         "hf_file": "LFM2-1.2B-Q4_K_M.gguf",
         "size_gib": 0.68,
@@ -320,6 +322,7 @@ BUILTIN_LOCAL_MODELS: list[dict] = [
         "extra_flags": ["--top-p", "0.95", "--top-k", "20", "--min-p", "0.0"],
         "starter": False,
         "hf_repo": "unsloth/Qwen3-1.7B-GGUF",
+        "hf_revision": "d7f544eead698dbd1f15126ef60b45a1e1933222",
         "hf_fallback_repos": ["bartowski/Qwen_Qwen3-1.7B-GGUF"],
         "hf_file": "Qwen3-1.7B-UD-Q4_K_XL.gguf",
         "size_gib": 1.06,
@@ -347,6 +350,7 @@ BUILTIN_LOCAL_MODELS: list[dict] = [
         "extra_flags": ["--top-p", "0.95", "--min-p", "0.01"],
         "starter": False,
         "hf_repo": "AtomicChat/Aion-1.0-Instruct-2.3B-GGUF",
+        "hf_revision": "bf9c0991646f170bbeb8bba991b1bf2b18986224",
         "hf_fallback_repos": ["mradermacher/Aion-1.0-Instruct-2.3B-GGUF"],
         "hf_file": "Aion-1.0-Instruct-2.3B-AD-Q4_K_M.gguf",
         "size_gib": 1.47,
@@ -375,6 +379,7 @@ BUILTIN_LOCAL_MODELS: list[dict] = [
         "extra_flags": ["--top-p", "0.95", "--min-p", "0.01"],
         "starter": False,
         "hf_repo": "bartowski/Qwen2.5-Coder-3B-Instruct-GGUF",
+        "hf_revision": "7c137640ef0332dfedb229f2504c58d83ed4307a",
         "hf_fallback_repos": ["Qwen/Qwen2.5-Coder-3B-Instruct-GGUF"],
         "hf_file": "Qwen2.5-Coder-3B-Instruct-Q4_K_M.gguf",
         "size_gib": 1.80,
@@ -402,6 +407,7 @@ BUILTIN_LOCAL_MODELS: list[dict] = [
         "extra_flags": ["--top-p", "0.95", "--top-k", "64", "--min-p", "0.0", "--reasoning-budget", "1024"],
         "starter": False,
         "hf_repo": "unsloth/gemma-4-E2B-it-GGUF",
+        "hf_revision": "0314792d7f1f7e229411f620751375812bb9faf2",
         "hf_fallback_repos": ["bartowski/google_gemma-4-E2B-it-GGUF"],
         "hf_file": "gemma-4-E2B-it-UD-Q4_K_XL.gguf",
         "size_gib": 2.97,
@@ -429,6 +435,7 @@ BUILTIN_LOCAL_MODELS: list[dict] = [
         "extra_flags": ["--top-p", "0.95", "--min-p", "0.01"],
         "starter": False,
         "hf_repo": "unsloth/Phi-4-mini-instruct-GGUF",
+        "hf_revision": "78eb92a46fc37e6b524df991ed9aca9bc6aa7b80",
         "hf_fallback_repos": ["bartowski/microsoft_Phi-4-mini-instruct-GGUF"],
         "hf_file": "Phi-4-mini-instruct-Q4_K_M.gguf",
         "size_gib": 2.32,
@@ -456,6 +463,7 @@ BUILTIN_LOCAL_MODELS: list[dict] = [
         "extra_flags": ["--top-p", "0.95", "--top-k", "20", "--min-p", "0.0"],
         "starter": True,
         "hf_repo": "unsloth/Qwen3-4B-GGUF",
+        "hf_revision": "22c9fc8a8c7700b76a1789366280a6a5a1ad1120",
         "hf_fallback_repos": ["bartowski/Qwen_Qwen3-4B-GGUF"],
         "hf_file": "Qwen3-4B-UD-Q4_K_XL.gguf",
         "size_gib": 2.37,
@@ -483,6 +491,7 @@ BUILTIN_LOCAL_MODELS: list[dict] = [
         "extra_flags": ["--top-p", "0.95", "--top-k", "64", "--min-p", "0.0", "--reasoning-budget", "2048"],
         "starter": False,
         "hf_repo": "unsloth/gemma-4-E4B-it-GGUF",
+        "hf_revision": "bfc15c382204943c3a8fff0c750b94ae2364d7a3",
         "hf_fallback_repos": ["bartowski/google_gemma-4-E4B-it-GGUF"],
         "hf_file": "gemma-4-E4B-it-UD-Q6_K_XL.gguf",
         "size_gib": 6.95,
@@ -511,6 +520,7 @@ BUILTIN_LOCAL_MODELS: list[dict] = [
         "extra_flags": ["--top-p", "0.95", "--min-p", "0.01"],
         "starter": False,
         "hf_repo": "bartowski/Qwen2.5-Coder-7B-Instruct-GGUF",
+        "hf_revision": "1f629da0c8bed16b9e50cee91c70693650e66c35",
         "hf_fallback_repos": [],
         "hf_file": "Qwen2.5-Coder-7B-Instruct-Q4_K_M.gguf",
         "size_gib": 4.36,
@@ -538,6 +548,7 @@ BUILTIN_LOCAL_MODELS: list[dict] = [
         "extra_flags": ["--top-p", "0.95", "--min-p", "0.0"],
         "starter": False,
         "hf_repo": "unsloth/DeepSeek-R1-Distill-Qwen-7B-GGUF",
+        "hf_revision": "097680e4eed7a83b3df6b0bb5e5134099cadf1b0",
         "hf_fallback_repos": ["bartowski/DeepSeek-R1-Distill-Qwen-7B-GGUF"],
         "hf_file": "DeepSeek-R1-Distill-Qwen-7B-Q4_K_M.gguf",
         "size_gib": 4.36,
@@ -565,6 +576,7 @@ BUILTIN_LOCAL_MODELS: list[dict] = [
         "extra_flags": ["--top-p", "0.95", "--top-k", "20", "--min-p", "0.0"],
         "starter": False,
         "hf_repo": "unsloth/DeepSeek-R1-0528-Qwen3-8B-GGUF",
+        "hf_revision": "eb48357c179d34dbf515983f798dfb8752a0f261",
         "hf_fallback_repos": ["bartowski/deepseek-ai_DeepSeek-R1-0528-Qwen3-8B-GGUF"],
         "hf_file": "DeepSeek-R1-0528-Qwen3-8B-UD-Q4_K_XL.gguf",
         "size_gib": 4.77,
@@ -592,6 +604,7 @@ BUILTIN_LOCAL_MODELS: list[dict] = [
         "extra_flags": ["--top-p", "0.95", "--min-p", "0.0"],
         "starter": False,
         "hf_repo": "unsloth/DeepSeek-R1-Distill-Llama-8B-GGUF",
+        "hf_revision": "615f8936e16dfde29dcc00be71145d4d5ce8ed53",
         "hf_fallback_repos": ["bartowski/DeepSeek-R1-Distill-Llama-8B-GGUF"],
         "hf_file": "DeepSeek-R1-Distill-Llama-8B-Q4_K_M.gguf",
         "size_gib": 4.58,
@@ -619,6 +632,7 @@ BUILTIN_LOCAL_MODELS: list[dict] = [
         "extra_flags": ["--top-p", "0.9", "--repeat-penalty", "1.05"],
         "starter": False,
         "hf_repo": "bartowski/Meta-Llama-3.1-8B-Instruct-GGUF",
+        "hf_revision": "bf5b95e96dac0462e2a09145ec66cae9a3f12067",
         "hf_fallback_repos": [],
         "hf_file": "Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf",
         "size_gib": 4.58,
@@ -646,6 +660,7 @@ BUILTIN_LOCAL_MODELS: list[dict] = [
         "extra_flags": ["--top-p", "0.95", "--top-k", "20", "--min-p", "0.0"],
         "starter": False,
         "hf_repo": "unsloth/Qwen3-8B-GGUF",
+        "hf_revision": "a6adef130ffb23ddaf1a62fec9dced968c9bc482",
         "hf_fallback_repos": ["bartowski/Qwen_Qwen3-8B-GGUF"],
         "hf_file": "Qwen3-8B-UD-Q4_K_XL.gguf",
         "size_gib": 4.78,
@@ -674,6 +689,7 @@ BUILTIN_LOCAL_MODELS: list[dict] = [
         "extra_flags": ["--top-p", "0.95", "--top-k", "20", "--min-p", "0.0", "--repeat-penalty", "1.0"],
         "starter": False,
         "hf_repo": "unsloth/Qwen3.5-9B-GGUF",
+        "hf_revision": "3885219b6810b007914f3a7950a8d1b469d598a5",
         "hf_fallback_repos": [],
         "hf_file": "Qwen3.5-9B-UD-Q4_K_XL.gguf",
         "size_gib": 5.56,
@@ -701,6 +717,7 @@ BUILTIN_LOCAL_MODELS: list[dict] = [
         "extra_flags": ["--top-p", "0.95", "--min-p", "0.01"],
         "starter": False,
         "hf_repo": "ornith-ai/Ornith-1.5-9B-GGUF",
+        "hf_revision": "abdd624b12ebf020b767fff532ff44fe552b28c3",
         "hf_fallback_repos": ["ornith-ai/Ornith-1.0-9B-GGUF", "AtomicChat/Ornith-9B-GGUF"],
         "hf_file": "Ornith-1.5-9B-Q4_K_M.gguf",
         "size_gib": 5.38,
@@ -728,6 +745,7 @@ BUILTIN_LOCAL_MODELS: list[dict] = [
         "extra_flags": ["--top-p", "0.95", "--min-p", "0.0"],
         "starter": False,
         "hf_repo": "bartowski/MiMo-V2.6-Distill-Qwen-9B-GGUF",
+        "hf_revision": "4371da10c84fb26da3592d4cf312d24aa82b7b65",
         "hf_fallback_repos": [],
         "hf_file": "MiMo-V2.6-Distill-Qwen-9B-Q4_K_M.gguf",
         "size_gib": 5.44,
@@ -755,6 +773,7 @@ BUILTIN_LOCAL_MODELS: list[dict] = [
         "extra_flags": ["--top-p", "0.95", "--top-k", "64", "--min-p", "0.0", "--reasoning-budget", "2048"],
         "starter": True,
         "hf_repo": "unsloth/gemma-4-12B-it-qat-GGUF",
+        "hf_revision": "980b060c40a8539ac159e0501a3e0f66a6365af3",
         "hf_fallback_repos": [],
         "hf_file": "gemma-4-12B-it-qat-UD-Q4_K_XL.gguf",
         "size_gib": 6.26,
@@ -782,6 +801,7 @@ BUILTIN_LOCAL_MODELS: list[dict] = [
         "extra_flags": ["--top-p", "0.95", "--top-k", "64", "--min-p", "0.0"],
         "starter": False,
         "hf_repo": "unsloth/gemma-3-12b-it-GGUF",
+        "hf_revision": "d15e4c7dc21dc55d56bf8549db57a71ad8a2a35d",
         "hf_fallback_repos": ["bartowski/google_gemma-3-12b-it-GGUF"],
         "hf_file": "gemma-3-12b-it-UD-Q4_K_XL.gguf",
         "size_gib": 6.92,
@@ -809,6 +829,7 @@ BUILTIN_LOCAL_MODELS: list[dict] = [
         "extra_flags": ["--top-p", "0.95", "--min-p", "0.01"],
         "starter": False,
         "hf_repo": "bartowski/Mistral-Nemo-Instruct-2407-GGUF",
+        "hf_revision": "a2dd64a0a76ea1bdb2bb6ab6fa5496b003c7c908",
         "hf_fallback_repos": [],
         "hf_file": "Mistral-Nemo-Instruct-2407-Q4_K_M.gguf",
         "size_gib": 6.96,
@@ -836,6 +857,7 @@ BUILTIN_LOCAL_MODELS: list[dict] = [
         "extra_flags": ["--top-p", "0.95", "--min-p", "0.01", "--repeat-penalty", "1.0"],
         "starter": False,
         "hf_repo": "unsloth/Ministral-3-14B-Instruct-2512-GGUF",
+        "hf_revision": "9b948841b705cc11285ff274b84ba6c885908b19",
         "hf_fallback_repos": [],
         "hf_file": "Ministral-3-14B-Instruct-2512-UD-Q4_K_XL.gguf",
         "size_gib": 7.79,
@@ -863,6 +885,7 @@ BUILTIN_LOCAL_MODELS: list[dict] = [
         "extra_flags": ["--top-p", "0.95", "--min-p", "0.01"],
         "starter": False,
         "hf_repo": "bartowski/Qwen2.5-Coder-14B-Instruct-GGUF",
+        "hf_revision": "5b379ec4bf71bafecb5f9081ad28b19939128988",
         "hf_fallback_repos": [],
         "hf_file": "Qwen2.5-Coder-14B-Instruct-Q4_K_M.gguf",
         "size_gib": 8.37,
@@ -890,6 +913,7 @@ BUILTIN_LOCAL_MODELS: list[dict] = [
         "extra_flags": ["--top-p", "0.95", "--top-k", "20", "--min-p", "0.0"],
         "starter": False,
         "hf_repo": "unsloth/Qwen3-14B-GGUF",
+        "hf_revision": "a04a82c4739b3ef5fa6da7d10261db2c67dd1985",
         "hf_fallback_repos": ["bartowski/Qwen_Qwen3-14B-GGUF"],
         "hf_file": "Qwen3-14B-UD-Q4_K_XL.gguf",
         "size_gib": 8.53,
@@ -917,6 +941,7 @@ BUILTIN_LOCAL_MODELS: list[dict] = [
         "extra_flags": ["--top-p", "0.95", "--min-p", "0.01"],
         "starter": False,
         "hf_repo": "unsloth/phi-4-GGUF",
+        "hf_revision": "5110b7771e8166d5530e73346a15aea096a8cb99",
         "hf_fallback_repos": ["bartowski/phi-4-GGUF"],
         "hf_file": "phi-4-Q4_K_M.gguf",
         "size_gib": 8.28,
@@ -944,6 +969,7 @@ BUILTIN_LOCAL_MODELS: list[dict] = [
         "extra_flags": ["--top-p", "0.95", "--min-p", "0.0"],
         "starter": False,
         "hf_repo": "unsloth/DeepSeek-R1-Distill-Qwen-14B-GGUF",
+        "hf_revision": "7b05b58b41f623e66fc74cd27b35475267b2f3e3",
         "hf_fallback_repos": ["bartowski/DeepSeek-R1-Distill-Qwen-14B-GGUF"],
         "hf_file": "DeepSeek-R1-Distill-Qwen-14B-Q4_K_M.gguf",
         "size_gib": 8.37,
@@ -971,6 +997,7 @@ BUILTIN_LOCAL_MODELS: list[dict] = [
         "extra_flags": ["--top-p", "0.95", "--min-p", "0.01"],
         "starter": False,
         "hf_repo": "bartowski/DeepSeek-Coder-V2-Lite-Instruct-GGUF",
+        "hf_revision": "8f248fa2072348f77a8bc37754e470de1f61866e",
         "hf_fallback_repos": [],
         "hf_file": "DeepSeek-Coder-V2-Lite-Instruct-Q4_K_M.gguf",
         "size_gib": 9.65,
@@ -999,6 +1026,7 @@ BUILTIN_LOCAL_MODELS: list[dict] = [
         "extra_flags": ["--top-p", "1.0", "--min-p", "0.0"],
         "starter": False,
         "hf_repo": "ggml-org/gpt-oss-20b-GGUF",
+        "hf_revision": "41e8a94d15d62070b36cf4553a0250717ecf46b8",
         "hf_fallback_repos": ["bartowski/openai_gpt-oss-20b-GGUF"],
         "hf_file": "gpt-oss-20b-MXFP4.gguf",
         "quant_prefs": ["MXFP4", "Q4_K_M", "UD-Q4_K_XL"],
@@ -1026,6 +1054,7 @@ BUILTIN_LOCAL_MODELS: list[dict] = [
         "extra_flags": ["--top-p", "0.95", "--min-p", "0.01"],
         "starter": False,
         "hf_repo": "bartowski/Codestral-22B-v0.1-GGUF",
+        "hf_revision": "0e6abe14d6aeaf2c99d5dc9973205e8e38692d90",
         "hf_fallback_repos": [],
         "hf_file": "Codestral-22B-v0.1-Q4_K_M.gguf",
         "size_gib": 12.42,
@@ -1053,6 +1082,7 @@ BUILTIN_LOCAL_MODELS: list[dict] = [
         "extra_flags": ["--top-p", "0.95", "--min-p", "0.01", "--repeat-penalty", "1.0"],
         "starter": False,
         "hf_repo": "unsloth/Devstral-Small-2-24B-Instruct-2512-GGUF",
+        "hf_revision": "6e458b8add42681bfd023de5eab93637694aaf82",
         "hf_fallback_repos": ["bartowski/mistralai_Devstral-Small-2-24B-Instruct-2512-GGUF"],
         "hf_file": "Devstral-Small-2-24B-Instruct-2512-UD-IQ3_XXS.gguf",
         "quant_prefs": ["UD-IQ3_XXS", "IQ3_XXS", "Q4_K_M"],
@@ -1081,6 +1111,7 @@ BUILTIN_LOCAL_MODELS: list[dict] = [
         "extra_flags": ["--top-p", "0.95", "--min-p", "0.01"],
         "starter": False,
         "hf_repo": "bartowski/mistralai_Mistral-Small-3.1-24B-Instruct-2503-GGUF",
+        "hf_revision": "f73dfd9e812922fb503a993e3fa5671424f486d3",
         "hf_fallback_repos": [],
         "hf_file": "mistralai_Mistral-Small-3.1-24B-Instruct-2503-Q4_K_M.gguf",
         "size_gib": 13.35,
@@ -1108,6 +1139,7 @@ BUILTIN_LOCAL_MODELS: list[dict] = [
         "extra_flags": ["--top-p", "0.95", "--top-k", "64", "--min-p", "0.0", "--reasoning-budget", "2048"],
         "starter": True,
         "hf_repo": "unsloth/gemma-4-26B-A4B-it-qat-GGUF",
+        "hf_revision": "7b92b5b28818151e8669af2e45e88d6086f490dd",
         "hf_fallback_repos": ["unsloth/gemma-4-26B-A4B-it-GGUF"],
         "hf_file": "gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf",
         "size_gib": 13.27,
@@ -1135,6 +1167,7 @@ BUILTIN_LOCAL_MODELS: list[dict] = [
         "extra_flags": ["--top-p", "0.95", "--min-p", "0.0"],
         "starter": False,
         "hf_repo": "unsloth/Inkling-2-Mini-GGUF",
+        "hf_revision": "8078d149286eec7193795413b9e0643da6d11fa1",
         "hf_fallback_repos": ["ggml-org/Inkling-2-Mini-GGUF"],
         "hf_file": "Inkling-2-Mini-UD-Q4_K_XL.gguf",
         "size_gib": 16.42,
@@ -1162,6 +1195,7 @@ BUILTIN_LOCAL_MODELS: list[dict] = [
         "extra_flags": ["--top-p", "0.95", "--top-k", "20", "--min-p", "0.0", "--repeat-penalty", "1.0"],
         "starter": False,
         "hf_repo": "unsloth/Qwen3.8-27B-GGUF",
+        "hf_revision": "4af51b3542f775b0a8e4b310bfb3f17e01c306c9",
         "hf_fallback_repos": ["bartowski/Qwen3.8-27B-GGUF", "ggml-org/Qwen3.8-27B-GGUF"],
         "hf_file": "Qwen3.8-27B-UD-IQ3_XXS.gguf",
         "quant_prefs": ["UD-IQ3_XXS", "IQ3_XXS", "Q3_K_S"],
@@ -1190,6 +1224,7 @@ BUILTIN_LOCAL_MODELS: list[dict] = [
         "extra_flags": ["--top-p", "0.95", "--top-k", "20", "--min-p", "0.0", "--repeat-penalty", "1.0"],
         "starter": False,
         "hf_repo": "unsloth/Qwen3.8-27B-GGUF",
+        "hf_revision": "4af51b3542f775b0a8e4b310bfb3f17e01c306c9",
         "hf_fallback_repos": ["bartowski/Qwen3.8-27B-GGUF", "ggml-org/Qwen3.8-27B-GGUF"],
         "hf_file": "Qwen3.8-27B-UD-Q4_K_M.gguf",
         "quant_prefs": ["UD-Q4_K_M", "Q4_K_M", "UD-Q4_K_XL"],
@@ -1218,6 +1253,7 @@ BUILTIN_LOCAL_MODELS: list[dict] = [
         "extra_flags": ["--top-p", "0.95", "--top-k", "20", "--min-p", "0.0"],
         "starter": False,
         "hf_repo": "unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF",
+        "hf_revision": "b17cb02dd882d5b6ab62fc777ad2995f19668350",
         "hf_fallback_repos": [],
         "hf_file": "Qwen3-Coder-30B-A3B-Instruct-UD-Q4_K_XL.gguf",
         "size_gib": 16.45,
@@ -1245,6 +1281,7 @@ BUILTIN_LOCAL_MODELS: list[dict] = [
         "extra_flags": ["--reasoning-effort", "high"],
         "starter": False,
         "hf_repo": "meta-models/Muse-Glimmer-1.5-30B-GGUF",
+        "hf_revision": "916bf4e6737f6e99751310a7d4c569f21da516aa",
         "hf_fallback_repos": ["unsloth/Muse-Glimmer-30B-GGUF"],
         "hf_file": "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
         "size_gib": 14.61,
@@ -1272,6 +1309,7 @@ BUILTIN_LOCAL_MODELS: list[dict] = [
         "extra_flags": ["--top-p", "0.95", "--top-k", "64", "--min-p", "0.0", "--reasoning-budget", "2048"],
         "starter": False,
         "hf_repo": "unsloth/gemma-4-31B-it-GGUF",
+        "hf_revision": "c1ac76e99d5513b141e8adde7288b85c3f9c32ec",
         "hf_fallback_repos": ["bartowski/google_gemma-4-31B-it-GGUF"],
         "hf_file": "gemma-4-31B-it-UD-Q4_K_XL.gguf",
         "size_gib": 17.53,
@@ -1299,6 +1337,7 @@ BUILTIN_LOCAL_MODELS: list[dict] = [
         "extra_flags": ["--top-p", "0.95", "--min-p", "0.0"],
         "starter": False,
         "hf_repo": "unsloth/DeepSeek-R1-Distill-Qwen-32B-GGUF",
+        "hf_revision": "1938d05cc893a60f37be1dc16e7465038f4fca63",
         "hf_fallback_repos": ["bartowski/DeepSeek-R1-Distill-Qwen-32B-GGUF"],
         "hf_file": "DeepSeek-R1-Distill-Qwen-32B-Q4_K_M.gguf",
         "size_gib": 18.49,
@@ -1326,6 +1365,7 @@ BUILTIN_LOCAL_MODELS: list[dict] = [
         "extra_flags": [],
         "starter": False,
         "hf_repo": "bartowski/Qwen4-35B-A3B-GGUF",
+        "hf_revision": "beca70cfdea28322e3ed11e224848936fb0ccfc6",
         "hf_fallback_repos": [],
         "hf_file": "Qwen4-35B-A3B-Q4_K_M.gguf",
         "size_gib": 34.75,
@@ -1353,6 +1393,7 @@ BUILTIN_LOCAL_MODELS: list[dict] = [
         "extra_flags": ["--top-p", "0.95", "--top-k", "20", "--min-p", "0.0", "--repeat-penalty", "1.0"],
         "starter": False,
         "hf_repo": "unsloth/Qwen3.5-35B-A3B-GGUF",
+        "hf_revision": "bc014a17be43adabd7066b7a86075ff935c6a4e2",
         "hf_fallback_repos": [],
         "hf_file": "Qwen3.5-35B-A3B-UD-Q4_K_XL.gguf",
         "size_gib": 20.71,
@@ -1381,6 +1422,7 @@ BUILTIN_LOCAL_MODELS: list[dict] = [
         "extra_flags": ["--top-p", "0.95", "--min-p", "0.0"],
         "starter": False,
         "hf_repo": "unsloth/Llama-3_3-Nemotron-Super-49B-v1-GGUF",
+        "hf_revision": "6c679d12e88815cf6c66cf627b46ea66acfdeb4d",
         "hf_fallback_repos": [],
         "hf_file": "Llama-3_3-Nemotron-Super-49B-v1-Q4_K_M.gguf",
         "size_gib": 28.14,
@@ -1408,6 +1450,7 @@ BUILTIN_LOCAL_MODELS: list[dict] = [
         "extra_flags": ["--top-p", "0.9", "--repeat-penalty", "1.05"],
         "starter": False,
         "hf_repo": "unsloth/Llama-3.3-70B-Instruct-GGUF",
+        "hf_revision": "8f14c5c5d06fca109ff16f94496147a8479711de",
         "hf_fallback_repos": ["bartowski/Llama-3.3-70B-Instruct-GGUF"],
         "hf_file": "Llama-3.3-70B-Instruct-Q4_K_M.gguf",
         "size_gib": 39.60,
@@ -1435,6 +1478,7 @@ BUILTIN_LOCAL_MODELS: list[dict] = [
         "extra_flags": ["--top-p", "0.95", "--min-p", "0.0"],
         "starter": False,
         "hf_repo": "unsloth/DeepSeek-R1-Distill-Llama-70B-GGUF",
+        "hf_revision": "732dd974083ea5877d7b6d788b36fe7c2e5eab36",
         "hf_fallback_repos": ["bartowski/DeepSeek-R1-Distill-Llama-70B-GGUF"],
         "hf_file": "DeepSeek-R1-Distill-Llama-70B-Q4_K_M.gguf",
         "size_gib": 39.60,
@@ -1462,6 +1506,7 @@ BUILTIN_LOCAL_MODELS: list[dict] = [
         "extra_flags": ["--top-p", "0.95", "--min-p", "0.01"],
         "starter": False,
         "hf_repo": "bartowski/Qwen2.5-72B-Instruct-GGUF",
+        "hf_revision": "d43fd973131bce821f41e2df3c78c6fe15c5627a",
         "hf_fallback_repos": [],
         "hf_file": "Qwen2.5-72B-Instruct-Q4_K_M.gguf",
         "size_gib": 44.16,
@@ -1489,6 +1534,7 @@ BUILTIN_LOCAL_MODELS: list[dict] = [
         "extra_flags": ["--top-p", "0.95", "--top-k", "20", "--min-p", "0.0", "--repeat-penalty", "1.0"],
         "starter": False,
         "hf_repo": "unsloth/Qwen3-Coder-Next-GGUF",
+        "hf_revision": "ce09c67b53bc8739eef83fe67b2f5d293c270632",
         "hf_fallback_repos": [],
         "hf_file": "Qwen3-Coder-Next-UD-Q4_K_XL.gguf",
         "size_gib": 46.20,
@@ -1517,6 +1563,7 @@ BUILTIN_LOCAL_MODELS: list[dict] = [
         "extra_flags": ["--top-p", "1.0", "--top-k", "0"],
         "starter": False,
         "hf_repo": "unsloth/gpt-oss-120b-GGUF",
+        "hf_revision": "ff1a82da6ad466e32284fa3d2b86694db3204789",
         "hf_fallback_repos": [],
         "hf_file": "UD-Q4_K_XL/gpt-oss-120b-UD-Q4_K_XL-00001-of-00002.gguf",
         "hf_files": [
@@ -1548,6 +1595,7 @@ BUILTIN_LOCAL_MODELS: list[dict] = [
         "extra_flags": ["--top-p", "0.95", "--top-k", "20", "--min-p", "0.0", "--repeat-penalty", "1.0"],
         "starter": False,
         "hf_repo": "unsloth/Qwen3.5-122B-A10B-GGUF",
+        "hf_revision": "51eab4d59d53f573fb9206cb3ce613f1d0aa392b",
         "hf_fallback_repos": [],
         "hf_file": "UD-Q4_K_XL/Qwen3.5-122B-A10B-UD-Q4_K_XL-00001-of-00003.gguf",
         "hf_files": [
@@ -1580,6 +1628,7 @@ BUILTIN_LOCAL_MODELS: list[dict] = [
         "extra_flags": ["--top-p", "0.95", "--min-p", "0.01"],
         "starter": False,
         "hf_repo": "bartowski/Mistral-Large-Instruct-2411-GGUF",
+        "hf_revision": "cc2729f0da879f162f8d2a7e74c7324bab6e51b7",
         "hf_fallback_repos": [],
         "hf_file": "Mistral-Large-Instruct-2411-Q4_K_M/Mistral-Large-Instruct-2411-Q4_K_M-00001-of-00002.gguf",
         "hf_files": [
@@ -1611,6 +1660,7 @@ BUILTIN_LOCAL_MODELS: list[dict] = [
         "extra_flags": ["--top-p", "0.95", "--top-k", "20", "--min-p", "0.01"],
         "starter": False,
         "hf_repo": "unsloth/MiniMax-M2.5-GGUF",
+        "hf_revision": "7c50dca0e5592483ad308ecffc876aecac725660",
         "hf_fallback_repos": [],
         "hf_file": "UD-Q4_K_XL/MiniMax-M2.5-UD-Q4_K_XL-00001-of-00004.gguf",
         "hf_files": [
@@ -1644,6 +1694,7 @@ BUILTIN_LOCAL_MODELS: list[dict] = [
         "extra_flags": ["--top-p", "0.95", "--top-k", "20", "--min-p", "0.0", "--repeat-penalty", "1.0"],
         "starter": False,
         "hf_repo": "unsloth/Qwen3-235B-A22B-Instruct-2507-GGUF",
+        "hf_revision": "437d6915c5c512869e4cf8b16b840bbe3fb172bc",
         "hf_fallback_repos": [],
         "hf_file": "UD-Q4_K_XL/Qwen3-235B-A22B-Instruct-2507-UD-Q4_K_XL-00001-of-00003.gguf",
         "hf_files": [
@@ -1676,6 +1727,7 @@ BUILTIN_LOCAL_MODELS: list[dict] = [
         "extra_flags": ["--top-p", "0.95", "--top-k", "20", "--min-p", "0.0", "--repeat-penalty", "1.0"],
         "starter": False,
         "hf_repo": "unsloth/Qwen3-Coder-480B-A35B-Instruct-GGUF",
+        "hf_revision": "b86deeefd82f1a3374c5536dfc1dd0ce27ac092d",
         "hf_fallback_repos": [],
         "hf_file": "UD-Q4_K_XL/Qwen3-Coder-480B-A35B-Instruct-UD-Q4_K_XL-00001-of-00006.gguf",
         "hf_files": [
@@ -1711,6 +1763,7 @@ BUILTIN_LOCAL_MODELS: list[dict] = [
         "extra_flags": ["--top-p", "0.95", "--min-p", "0.01"],
         "starter": False,
         "hf_repo": "unsloth/DeepSeek-R1-0528-GGUF",
+        "hf_revision": "72f5d5bd7f0821bc0be039b094cc1501bdbf232a",
         "hf_fallback_repos": [],
         "hf_file": "UD-Q4_K_XL/DeepSeek-R1-0528-UD-Q4_K_XL-00001-of-00008.gguf",
         "hf_files": [
@@ -4381,8 +4434,13 @@ def download_model(model: dict, models_dir: Path, *, confirmed: bool = False,
                 return False
 
         dest.parent.mkdir(parents=True, exist_ok=True)
-        needed_bytes = sum(size for _, path, _, size, digest in shard_meta_list
-                           if not digest or not _verify_file_sha256(path, size, digest, min_b))
+        needed_bytes = 0
+        for _, path, _, size, digest in shard_meta_list:
+            if digest and _verify_file_sha256(path, size, digest, min_b):
+                continue
+            # A resumable partial already occupies part of the space this shard needs.
+            part = path.with_suffix(path.suffix + ".part")
+            needed_bytes += size - (min(part.stat().st_size, size) if part.is_file() else 0)
         free = shutil.disk_usage(dest.parent).free
         if needed_bytes and confirmed and free < needed_bytes + 512 * 1024**2:
             raise OSError(f"Insufficient disk space: need {_format_bytes(needed_bytes + 512 * 1024**2)}, "
@@ -4628,7 +4686,8 @@ def run_model_installer_menu(
     try:
         import harness_plugins as hp
         pools = hp.get_plugin_model_pools(include_catalog_fallback=True)
-    except Exception:
+    except Exception as exc:
+        notice(f"WARNING: Plugin model lists are unavailable: {exc}", file=sys.stderr)
         pools = []
     pool_index = 0
     downloadable = [m for m in LOCAL_MODELS if is_model_downloadable(m)]

@@ -16,6 +16,7 @@ const SECRET_FILES = [
   ".pgpass", "pgpass.conf", ".vault-token", ".netrc", "_netrc", ".npmrc", ".pypirc", ".rclone.conf", ".s3cfg", ".boto",
   "secring.gpg", "logins.json", "key4.db", "key3.db", "cookies.sqlite", "cert9.db",
   "api-profiles.json", "cloud-coder.env",
+  ".dockercfg", ".my.cnf", ".databrickscfg", "mcp-auth.json",
 ]
 // Browser stores whose names are also ordinary words.
 const BROWSER_STORES = ["login data", "cookies", "local state", "web data"]
@@ -25,6 +26,9 @@ const AMBIGUOUS_WORD = /^(?:cookies|local state|web data|login data)$/i
 const PARENT_STORES: [string, string][] = [
   ["opencode", "auth.json"], [".composer", "auth.json"], ["composer", "auth.json"], ["rclone", "rclone.conf"],
   ["age", "keys.txt"], [".m2", "settings.xml"], [".nuget", "nuget.config"], ["nuget", "nuget.config"],
+  [".azure", "accesstokens.json"], [".azure", "msal_token_cache.json"], [".azure", "msal_token_cache.bin"],
+  ["huggingface", "token"], [".huggingface", "token"], [".config", "hub"], ["containers", "auth.json"],
+  ["doctl", "config.yaml"], ["netlify", "config.json"],
 ]
 
 // Windows opens "x::$DATA", "x:stream", "x." and "x " as "x". Drive letters keep their colon.
@@ -387,6 +391,8 @@ const SECRET_PATTERNS: [RegExp, string][] = [
   [/\beyJ[A-Za-z0-9_-]{2,}\.[A-Za-z0-9_-]{2,}(?:\.[A-Za-z0-9_-]*)?/g, "[REDACTED]"],
   [/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, "[REDACTED]"],
   [/\b(?:(?:sk|pk|rk)-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{10,}|hf_[A-Za-z0-9]{16,}|xox[baprs]-[A-Za-z0-9-]{8,}|AIza[A-Za-z0-9_-]{20,}|glpat-[A-Za-z0-9_-]{10,}|npm_[A-Za-z0-9]{20,})/g, "[REDACTED]"],
+  // Passwords as program arguments, netrc lines, npm _auth and presigned URL fields.
+  [/(\b(?:(?:mysql|mysqldump|mysqladmin|mariadb|mariadb-dump)\b[^\r\n;|&]{0,300}?[ \t]-p|7z[az]?\b[^\r\n;|&]{0,300}?[ \t]-p|redis-cli\b[^\r\n;|&]{0,300}?[ \t](?:-a|--pass)[ \t]+|(?:un)?zip\b[^\r\n;|&]{0,300}?[ \t]-P[ \t]*|wget\b[^\r\n;|&]{0,300}?[ \t]--(?:http|ftp|proxy)-password(?:=|[ \t]+)|openssl\b[^\r\n;|&]{0,300}?[ \t]pass:|machine[ \t\r\n]+\S+[ \t\r\n]+login[ \t\r\n]+\S+[ \t\r\n]+password[ \t\r\n]+)|(?<![\w-])_auth=|\bX-Amz-(?:Signature|Security-Token)=)(?![\[$])(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s"'&;|<>]+)/g, "$1[REDACTED]"],
   // Azure storage keys and SAS signatures; credentials passed in a query string.
   [/\b((?:Account|SharedAccess)Key=)[A-Za-z0-9+\/=]{8,}/gi, "$1[REDACTED]"],
   [/((?:[?&]|&amp;)(?:token|access_token|refresh_token|id_token|auth_token|api_key|apikey|sig|secret|client_secret)=)(?![$\[{<])[^&\s"'<>#`]+/gi, "$1[REDACTED]"],
@@ -834,10 +840,12 @@ function checkRecursiveSweep(words: Word[], cwds: string[], base: string, ignore
   const classicGrep = /^[ef]?grep$/.test(cmd)
   const grep = classicGrep || cmd === "rg" || cmd === "ag"
   const seven = /^7z[az]?$/.test(cmd)
-  const copy = cmd === "cp" || cmd === "rsync"
-  const tar = cmd === "tar"
+  const copy = cmd === "cp" || cmd === "rsync" || cmd === "scp"
+  const tar = cmd === "tar" || cmd === "bsdtar"
   const zip = cmd === "zip"
-  if (!grep && !seven && !copy && !tar && !zip) return
+  // Both read whole trees with -r.
+  const tree = cmd === "diff" || cmd === "gzip"
+  if (!grep && !seven && !copy && !tar && !zip && !tree) return
 
   let recursive = grep && !classicGrep
   let hasPattern = false
@@ -923,10 +931,11 @@ function checkRecursiveSweep(words: Word[], cwds: string[], base: string, ignore
       continue
     }
     const flags = legacy ? arg : arg.slice(1)
-    const takesValue = tar ? "fC" : grep ? "defmABC" : cmd === "cp" ? "t" : cmd === "rsync" ? "e" : ""
+    const takesValue = tar ? "fC" : grep ? "defmABC" : cmd === "cp" ? "t" : cmd === "rsync" ? "e"
+      : cmd === "scp" ? "cDFiJloPSX" : cmd === "diff" ? "CUxXFILSW" : cmd === "gzip" ? "S" : ""
     for (let j = 0; j < flags.length; j++) {
       const f = flags[j]
-      if ((tar && f === "c") || ((grep || zip || copy) && f === "r") ||
+      if ((tar && f === "c") || ((grep || zip || copy || tree) && f === "r") ||
           ((grep || cmd === "cp") && f === "R") || (copy && f === "a")) recursive = true
       if (!takesValue.includes(f)) continue
       const val = (!legacy && flags.slice(j + 1)) || words[++i]?.value || ""
@@ -1271,6 +1280,27 @@ function checkGit(argv: string[], unknown: boolean, here: ShellState, run: Shell
   else if (sub === "grep") patch = !flag(/^(?:-l|-L|-c|--files-with(?:out)?-match(?:es)?|--name-only|--count)$/)
   else if (sub === "fast-export") patch = true
   if (!patch) return
+
+  // These search files git does not track, so the index says nothing about what they print.
+  const noIndex = sub === "grep" && flag(/^--no-index$/)
+  const untracked = sub === "grep" && flag(/^--untracked$/)
+  if (noIndex || (untracked && flag(/^--no-exclude-standard$/))) {
+    const targets = dash < 0
+      ? rest.filter((a) => !a.startsWith("-") && statSync(expandPath(a, cwd), { throwIfNoEntry: false }))
+      : rest.slice(dash + 1)
+    for (const target of targets.length ? targets : ["."]) {
+      const root = expandPath(target, cwd)
+      const directory = statSync(root, { throwIfNoEntry: false })?.isDirectory()
+      if (directory ? !walkFiles(root, (file) => !isProtectedName(file)) : isProtectedPath(root, cwd, run.base)) {
+        throw new Error(GIT_DENIED)
+      }
+    }
+    if (noIndex) return
+  }
+  if (untracked) {
+    const others = git([...repo, "ls-files", "-z", "--others", "--exclude-standard"], cwd)
+    if (others?.split("\0").some((n) => n && isProtectedName(n))) throw new Error(GIT_DENIED)
+  }
 
   const exists = (p: string) => !!statSync(expandPath(p, cwd), { throwIfNoEntry: false })
   const paths = dash < 0 ? rest.filter((a) => !a.startsWith("-") && exists(a)) : rest.slice(dash + 1)

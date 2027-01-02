@@ -218,6 +218,7 @@ def _find_orphan_server_pids(
                 continue
         except OSError:
             continue
+        # Only the spawn token proves Harness started it; a matching port may be the owner's own server.
         matched = False
         if token_bytes:
             try:
@@ -226,35 +227,6 @@ def _find_orphan_server_pids(
                     matched = True
             except OSError:
                 pass
-        if not matched and port_str:
-            try:
-                args = [
-                    a.decode("utf-8", errors="replace")
-                    for a in (proc_dir / "cmdline").read_bytes().split(b"\x00")
-                    if a
-                ]
-            except OSError:
-                args = []
-            is_llama = any("llama" in Path(a).name.lower() for a in args[:3])
-            if is_llama:
-                for i, arg in enumerate(args):
-                    if arg == f"--port={port_str}" or (
-                        arg == "--port" and i + 1 < len(args) and args[i + 1] == port_str
-                    ):
-                        matched = True
-                        break
-                if not matched and listen_inodes:
-                    fd_dir = proc_dir / "fd"
-                    try:
-                        for fd_name in os.listdir(fd_dir):
-                            try:
-                                if os.readlink(fd_dir / fd_name) in listen_inodes:
-                                    matched = True
-                                    break
-                            except OSError:
-                                continue
-                    except OSError:
-                        pass
         if matched:
             found.append(pid)
     return found
@@ -486,6 +458,28 @@ def _detect_cpu_name() -> str:
     return (platform.processor() or platform.machine() or "Unknown CPU").strip()
 
 
+def _cgroup_memory_gib() -> Optional[tuple[float, float]]:
+    """Return the tightest cgroup v2 (limit, free) around this process in GiB, or None."""
+    try:
+        line = next(l for l in Path("/proc/self/cgroup").read_text().splitlines() if l.startswith("0::"))
+    except (OSError, StopIteration):
+        return None
+    root = Path("/sys/fs/cgroup")
+    node = root / line[3:].lstrip("/")
+    tightest = None
+    while node == root or root in node.parents:
+        try:
+            limit = int((node / "memory.max").read_text())  # "max" means unlimited
+            used = int((node / "memory.current").read_text())
+        except (OSError, ValueError):
+            pass
+        else:
+            pair = (limit / 1024**3, max(0, limit - used) / 1024**3)
+            tightest = pair if tightest is None else (min(tightest[0], pair[0]), min(tightest[1], pair[1]))
+        node = node.parent
+    return tightest
+
+
 def _detect_ram_gib() -> tuple[float, float]:
     """Return (ram_total_gib, ram_avail_gib)."""
     if IS_LINUX:
@@ -506,6 +500,9 @@ def _detect_ram_gib() -> tuple[float, float]:
         if total_kb > 0:
             total_gib = round(total_kb / (1024 * 1024), 2)
             avail_gib = round((avail_kb or int(total_kb * 0.6)) / (1024 * 1024), 2)
+            cgroup = _cgroup_memory_gib()
+            if cgroup and cgroup[0] < total_gib:
+                total_gib, avail_gib = round(cgroup[0], 2), round(min(avail_gib, cgroup[1]), 2)
             return (total_gib, avail_gib)
     elif IS_WINDOWS:
         try:
@@ -825,7 +822,7 @@ def detect_hardware(
         gpu_vendor = str(gpu_info.get("gpu_vendor") or _detect_vendor(gpu_name))
         gpu_backend = str(gpu_info.get("gpu_backend") or "cpu")
         vram_total_gib = float(gpu_info.get("vram_total_gib") or 0.0)
-        vram_free_gib = float(gpu_info.get("vram_free_gib") or vram_total_gib)
+        vram_free_gib = float(vram_total_gib if gpu_info.get("vram_free_gib") is None else gpu_info["vram_free_gib"])
         gpu_is_integrated = _is_integrated_gpu(gpu_name, vram_total_gib)
         if IS_MACOS and gpu_vendor == "apple":
             gpu_is_integrated = False
@@ -1242,14 +1239,15 @@ def probe_live_memory(hw_profile: Optional[dict] = None) -> dict:
     """Query current free system RAM and GPU VRAM without overwriting the saved profile."""
     ram_total_gib, ram_avail_gib = _detect_ram_gib()
     vram_total_gib = float((hw_profile or {}).get("vram_total_gib") or 0.0)
-    vram_free_gib = float((hw_profile or {}).get("vram_free_gib") or vram_total_gib)
+    saved_free = (hw_profile or {}).get("vram_free_gib")
+    vram_free_gib = float(vram_total_gib if saved_free is None else saved_free)
 
     vendor = str((hw_profile or {}).get("gpu_vendor") or "").lower()
     if hw_profile is None or vendor == "nvidia":
         nv = _probe_nvidia_smi()
         if nv is not None:
             vram_total_gib = float(nv.get("vram_total_gib") or vram_total_gib)
-            vram_free_gib = float(nv.get("vram_free_gib") or vram_free_gib)
+            vram_free_gib = float(vram_free_gib if nv.get("vram_free_gib") is None else nv["vram_free_gib"])
 
     return {
         "ram_total_gib": ram_total_gib,
@@ -1818,7 +1816,7 @@ def benchmark_model(
 
     gpu_has_compute = bool(hw_profile.get("gpu_has_compute"))
     vram_total = float(live_mem.get("vram_total_gib") or hw_profile.get("vram_total_gib") or 0.0)
-    vram_free = float(live_mem.get("vram_free_gib") or vram_total)
+    vram_free = float(vram_total if live_mem.get("vram_free_gib") is None else live_mem["vram_free_gib"])
     usable_vram = max(0.0, min(vram_total - 0.9, vram_free - 0.45)) if gpu_has_compute else 0.0
     est_fit_layers = int(n_layers * max(0.0, usable_vram - mem_est["compute_gib"]) / max(size_gib + mem_est["kv_gib"], 0.1))
     split_ngls = _build_split_ngls(n_layers, est_fit_layers, use_thorough)
@@ -2233,10 +2231,12 @@ def run_llama_bench_comparison(
 
     if hw_info.get("gpu_has_compute"):
         vram_total = float(hw_info.get("vram_total_gib") or 0.0)
-        usable_vram = max(0.0, vram_total - 0.9)
-        if size_gib + 1.0 <= vram_total:
+        # Admit on free VRAM: another server or app may already hold the GPU.
+        vram_free = float(hw_info.get("vram_free_gib", vram_total))
+        usable_vram = max(0.0, min(vram_total - 0.9, vram_free - 0.45))
+        if size_gib + 1.0 <= vram_free:
             gpu_tps = _bench_ngl(99)
-        if vram_total < 10.0 or size_gib > usable_vram:
+        if usable_vram >= 1.0 and (vram_total < 10.0 or size_gib > usable_vram):
             split_layers = max(4, min(28, int(32 * usable_vram / max(size_gib, 1.0))))
             combined_tps = _bench_ngl(split_layers)
 
@@ -2507,7 +2507,7 @@ def evaluate_model(
     elif override == "combined":
         if gpu_has_compute and usable_vram >= 1.5:
             mode = "Combined"
-            gpu_fraction = min(0.85, max(0.20, (usable_vram - compute_gib) / max(size_gib + kv_gib, 0.1)))
+            gpu_fraction = min(0.85, max(0.0, (usable_vram - compute_gib) / max(size_gib + kv_gib, 0.1)))
         else:
             mode = "CPU"
             gpu_fraction = 0.0

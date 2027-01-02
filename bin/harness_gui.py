@@ -1385,6 +1385,7 @@ class ApiProfileManagerDialog(QDialog):
             return
         self.btn_probe.setEnabled(False)
         self.probe_status.setText(f"Fetching models from {url.rstrip('/')}/models ...")
+        self._probe_url = url
         self._probe_thread = _ApiModelProbeThread(url, key)
         self._probe_thread.finished_probe.connect(self._on_probe_done)
         # Retained globally so closing the dialog cannot destroy a running QThread.
@@ -1392,6 +1393,9 @@ class ApiProfileManagerDialog(QDialog):
 
     def _on_probe_done(self, ok: bool, models: list, msg: str) -> None:
         self.btn_probe.setEnabled(True)
+        if self.url_edit.text().strip() != self._probe_url:
+            # These results belong to the endpoint that was there when the test started.
+            ok, msg = False, "the Base URL changed during the test; run it again."
         self._all_fetched_models = models if ok else []
         self.probe_status.setText(msg if ok else f"Connection failed: {msg}")
         self._apply_model_filter()
@@ -2497,15 +2501,19 @@ class PluginSettingsDialog(QDialog):
                 updates[key] = ""
             elif edit.text().strip():
                 updates[key] = edit.text().strip()
+        saved_settings = False
         try:
             if self.specs:
                 hp.set_plugin_settings(self.pid, values)
-                self.changed = True
+                self.changed = saved_settings = True
             if updates:
                 hp.set_plugin_secrets(self.pid, updates)
                 self.changed = True
         except Exception as exc:
-            QMessageBox.warning(self, "Save Failed", str(exc) or type(exc).__name__)
+            reason = str(exc) or type(exc).__name__
+            if saved_settings:
+                reason = f"Settings were saved, but secrets were not: {reason}"
+            QMessageBox.warning(self, "Save Failed", reason)
             return
         self.accept()
 
@@ -5165,7 +5173,11 @@ class HarnessMainWindow(QMainWindow):
                     "+ New Custom Agent Stack...",
                     CUSTOM_STACK_SENTINEL,
                 )
-            combo.setCurrentIndex(max(0, combo.findData(selected)))
+            index = combo.findData(selected)
+            if index < 0:
+                # The selected stack was removed: use the configured default, not the first entry.
+                index = combo.findData(default_id if default_id in stacks else hc.DEFAULT_STACK)
+            combo.setCurrentIndex(max(0, index))
             combo.blockSignals(False)
         self._last_stack_idx = self.launch_stack.currentIndex()
         self._on_launch_stack_changed()
@@ -8427,7 +8439,7 @@ class HarnessMainWindow(QMainWindow):
         for op, button in self.plugin_actions.items():
             button.setVisible(bool(plugin) and plugin["installed"] == (op != "install"))
             button.setEnabled(self._plugin_thread is None)
-        if plugin and not (plugin.get("settings") or plugin.get("secrets")):
+        if plugin and not (plugin.get("settings") or plugin.get("secrets") or plugin.get("runtime_installer")):
             self.plugin_actions["configure"].hide()
         if not plugin:
             self.plugin_name.setText("No plugins to display")

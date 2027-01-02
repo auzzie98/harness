@@ -308,6 +308,10 @@ async function resolveExecutionTarget(requestedBackend, requestedProvider, task,
     return { backend: 'byo', provider: chosenProvider, model_id: chosenModelId, model, warnings };
   }
 
+  if (model?.task === 'text-to-image' && task !== 'text-to-image' && effectiveBackend !== 'byo') {
+    throw Error(`Model "${chosenModelId}" only makes concept images; choose a 3D model for ${task}.`);
+  }
+
   const installInfo = model ? await checkModelInstalled(model) : { installed: false };
   const localCanRun = local.ready_via_worker || (local.ready_via_python && installInfo.installed);
 
@@ -590,6 +594,13 @@ async function startGenerationJob(task, args) {
   const twoStage = task === 'text-to-3d' && Boolean(args.two_stage || args.concept_image_path);
   const target = await resolveExecutionTarget(args.backend, args.provider, task, args.model_id, twoStage);
   const format = args.format || 'glb';
+  // Only some local models apply these; say so instead of dropping them silently.
+  const localBackend = target.backend === 'local' ? target.model?.backend : null;
+  for (const [key, honored] of [['target_triangles', ['sf3d', 'spar3d', 'triposg']], ['texture_size', ['sf3d', 'spar3d', 'trellis']]]) {
+    if (localBackend && args[key] !== undefined && !honored.includes(localBackend)) {
+      target.warnings.push(`${key} is ignored by ${target.model_id}; use postprocess_game_asset to control the final mesh.`);
+    }
+  }
   const outputPath = args.output_path || defaultOutputPath(task, format, args.image_path);
 
   const id = makeJobId();
@@ -617,6 +628,11 @@ async function startGenerationJob(task, args) {
     waiters: new Set(),
     promise: null,
   };
+  // Keep the registry bounded in long sessions; the oldest finished jobs go first.
+  for (const [oldId, old] of jobRegistry) {
+    if (jobRegistry.size < 200) break;
+    if (old.finished_at) jobRegistry.delete(oldId);
+  }
   jobRegistry.set(id, job);
   // Start asynchronously; never block the MCP response.
   job.promise = runAsyncJob(job, { ...args, format }, target);

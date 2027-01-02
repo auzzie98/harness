@@ -319,6 +319,8 @@ class TestSyncBackends(TempScheduleEnv):
         win_calls: list[list[str]] = []
         def fake_win(cmd, **kw):
             win_calls.append(list(cmd))
+            if cmd[:2] == ["schtasks", "/Query"] and "/XML" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, r'<Arguments>"C:\h\harness_cli.py" schedule run job-on</Arguments>', "")
             if cmd[:2] == ["schtasks", "/Query"]:
                 return subprocess.CompletedProcess(cmd, 0, '"\\Harness\\job-on","Ready"\n', "")
             return subprocess.CompletedProcess(cmd, 0, "", "")

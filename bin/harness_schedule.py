@@ -198,6 +198,11 @@ _REDACT_PATTERNS: list[tuple[re.Pattern[str], str]] = [
         ),
         "[REDACTED]",
     ),
+    # Passwords as program arguments, netrc lines, npm _auth and presigned URL fields.
+    (
+        re.compile(r"""(\b(?:(?:mysql|mysqldump|mysqladmin|mariadb|mariadb-dump)\b[^\r\n;|&]{0,300}?[ \t]-p|7z[az]?\b[^\r\n;|&]{0,300}?[ \t]-p|redis-cli\b[^\r\n;|&]{0,300}?[ \t](?:-a|--pass)[ \t]+|(?:un)?zip\b[^\r\n;|&]{0,300}?[ \t]-P[ \t]*|wget\b[^\r\n;|&]{0,300}?[ \t]--(?:http|ftp|proxy)-password(?:=|[ \t]+)|openssl\b[^\r\n;|&]{0,300}?[ \t]pass:|machine[ \t\r\n]+\S+[ \t\r\n]+login[ \t\r\n]+\S+[ \t\r\n]+password[ \t\r\n]+)|(?<![\w-])_auth=|\bX-Amz-(?:Signature|Security-Token)=)(?![\[$])(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s"'&;|<>]+)"""),
+        r"\1[REDACTED]",
+    ),
     # HTTP Cookie / Set-Cookie headers & JSON forms
     (
         re.compile(
@@ -263,13 +268,16 @@ def _is_protected_prompt_path(path: Path) -> bool:
         ".s3cfg", ".boto", "api-profiles.json", "cloud-coder.env", "auth.json", "id.json",
         "login data", "cookies", "local state", "web data", "logins.json", "key4.db",
         "key3.db", "cookies.sqlite", "cert9.db",
+        ".dockercfg", ".my.cnf", ".databrickscfg", "mcp-auth.json", "msal_token_cache.bin",
     } or name.startswith(("age-key", "terraform.tfstate")) or name.endswith(
         (".tfvars", ".tfvars.json", ".ppk", ".agekey")
     ):
         return True
     if (parent, name) in {
         (".cargo", "credentials.toml"), ("age", "keys.txt"), (".m2", "settings.xml"),
-        (".nuget", "nuget.config"),
+        (".nuget", "nuget.config"), (".azure", "accesstokens.json"), (".azure", "msal_token_cache.json"),
+        ("huggingface", "token"), (".huggingface", "token"), (".config", "hub"),
+        ("containers", "auth.json"), ("doctl", "config.yaml"), ("netlify", "config.json"),
     } or (parent == ".ssh" and name.startswith("id_")):
         return True
     if parent in (".aws", ".kube") and (name in ("credentials", "config") or "config" in name):
@@ -1592,10 +1600,10 @@ def _pid_matches_schedule_runner(pid: int, schedule_id: str) -> bool:
     if sys.platform.startswith("linux"):
         try:
             args = Path(f"/proc/{pid}/cmdline").read_bytes().decode("utf-8", errors="replace").split("\0")
-            # Exact argv elements of "harness_cli.py ... schedule run <id>"; substrings match strangers.
+            # Exact argv elements of "harness_cli.py ... schedule run [flags] <id>"; substrings match strangers.
             return (any(Path(a).name == "harness_cli.py" for a in args)
-                    and any(args[i:i + 3] in (["schedule", "run", schedule_id], ["schedules", "run", schedule_id])
-                            for i in range(len(args))))
+                    and any(args[i] in ("schedule", "schedules") and args[i + 1] == "run"
+                            and schedule_id in args[i + 2:] for i in range(len(args) - 1)))
         except OSError:
             pass
     return _is_named_lock_held(f"schedule-{schedule_id}") or _is_named_lock_held(f"dispatch-{schedule_id}")

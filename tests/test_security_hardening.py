@@ -147,7 +147,8 @@ class TestScopedTools(TempHome):
             self.assertFalse([r for r in shell if "bin/" in r], name)
 
     def test_stock_agents_deny_secrets_and_lint_clean(self) -> None:  # #34
-        paths = list(AGENTS.glob("*.md"))
+        # plg-*.md are rendered from installed plugins and git-ignored.
+        paths = [p for p in AGENTS.glob("*.md") if not p.name.startswith("plg-")]
         self.assertEqual(len(paths), 10)
         for path in paths:
             _, lines, _, _, _ = cli.split_agent(path.read_text())

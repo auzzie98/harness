@@ -181,7 +181,9 @@ def _prepare_stability_foreground(image, utils_mod, device="cuda", crop_ratio=0.
             try:
                 from rembg import remove as rembg_remove
                 removed = rembg_remove(img)
-            except Exception:
+            except Exception as exc:
+                emit({"type": "progress", "progress": 0.34,
+                      "message": f"WARNING: Background removal failed ({exc}); using the image as is."})
                 removed = img
         img = removed.convert("RGBA")
 
@@ -663,6 +665,9 @@ def main():
     if args.task == "text-to-image":
         args.backend = "sdxl-turbo"
     missing, install_hint = check_packages(args.backend)
+    if not missing and args.concept_model_dir and args.backend != "sdxl-turbo":
+        # The concept image runs first and needs its own packages.
+        missing, install_hint = check_packages("sdxl-turbo")
     if missing:
         fail(
             f"Local 3D dependencies are not installed for backend '{args.backend}' in {sys.executable}.",

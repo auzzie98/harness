@@ -17,12 +17,16 @@ Includes headless Blender post-processing to normalize scale, place the mesh bas
 
 ### Dependencies install with the model
 
+**Where generation runs:** with the backend set to `auto` (the default), `gen3d` and `genaudio` can send your prompt or input files to a configured cloud provider when no local model is ready. Set the backend to `local` in the plugin settings to prevent that. Local Only mode also blocks cloud providers unless you set the backend to `byo`. Uninstalling a plugin removes its saved keys but keeps its other settings.
+
 Downloading a 3D or audio model in Harness also installs the runtime that model needs. For models downloaded earlier:
 
 ```sh
 harness plugins setup-runtime gen3d --downloaded
 harness plugins setup-runtime genaudio --downloaded
 ```
+
+Paths in this README use the Linux layout; on Windows the interpreter is `venv\Scripts\python.exe` instead of `venv/bin/python`.
 
 Each 3D profile has its own environment (`.runtime/venv-<profile>`) because their torch and library versions conflict. TRELLIS uses Python 3.11, which `uv` provides. Expect several GB per profile.
 
