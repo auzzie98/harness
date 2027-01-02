@@ -393,6 +393,9 @@ const SECRET_PATTERNS: [RegExp, string][] = [
   [/\b(?:(?:sk|pk|rk)-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{10,}|hf_[A-Za-z0-9]{16,}|xox[baprs]-[A-Za-z0-9-]{8,}|AIza[A-Za-z0-9_-]{20,}|glpat-[A-Za-z0-9_-]{10,}|npm_[A-Za-z0-9]{20,})/g, "[REDACTED]"],
   // Passwords as program arguments, netrc lines, npm _auth and presigned URL fields.
   [/(\b(?:(?:mysql|mysqldump|mysqladmin|mariadb|mariadb-dump)\b[^\r\n;|&]{0,300}?[ \t]-p|7z[az]?\b[^\r\n;|&]{0,300}?[ \t]-p|redis-cli\b[^\r\n;|&]{0,300}?[ \t](?:-a|--pass)[ \t]+|(?:un)?zip\b[^\r\n;|&]{0,300}?[ \t]-P[ \t]*|wget\b[^\r\n;|&]{0,300}?[ \t]--(?:http|ftp|proxy)-password(?:=|[ \t]+)|openssl\b[^\r\n;|&]{0,300}?[ \t]pass:|machine[ \t\r\n]+\S+[ \t\r\n]+login[ \t\r\n]+\S+[ \t\r\n]+password[ \t\r\n]+)|(?<![\w-])_auth=|\bX-Amz-(?:Signature|Security-Token)=)(?![\[$])(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s"'&;|<>]+)/g, "$1[REDACTED]"],
+  // Slack webhook paths and XML credential elements.
+  [/(https:\/\/hooks\.slack\.com\/(?:services|workflows|triggers)\/)[A-Za-z0-9_\/+-]+/g, "$1[REDACTED]"],
+  [/(<(password|passwd|secret|token|api[_-]?key)>)[^<\r\n]+(?=<\/\2>)/gi, "$1[REDACTED]"],
   // Azure storage keys and SAS signatures; credentials passed in a query string.
   [/\b((?:Account|SharedAccess)Key=)[A-Za-z0-9+\/=]{8,}/gi, "$1[REDACTED]"],
   [/((?:[?&]|&amp;)(?:token|access_token|refresh_token|id_token|auth_token|api_key|apikey|sig|secret|client_secret)=)(?![$\[{<])[^&\s"'<>#`]+/gi, "$1[REDACTED]"],

@@ -198,6 +198,9 @@ _REDACT_PATTERNS: list[tuple[re.Pattern[str], str]] = [
         ),
         "[REDACTED]",
     ),
+    # Slack webhook paths and XML credential elements.
+    (re.compile(r"(https://hooks\.slack\.com/(?:services|workflows|triggers)/)[A-Za-z0-9_/+-]+"), r"\1[REDACTED]"),
+    (re.compile(r"(?i)(<(password|passwd|secret|token|api[_-]?key)>)[^<\r\n]+(?=</\2>)"), r"\1[REDACTED]"),
     # Passwords as program arguments, netrc lines, npm _auth and presigned URL fields.
     (
         re.compile(r"""(\b(?:(?:mysql|mysqldump|mysqladmin|mariadb|mariadb-dump)\b[^\r\n;|&]{0,300}?[ \t]-p|7z[az]?\b[^\r\n;|&]{0,300}?[ \t]-p|redis-cli\b[^\r\n;|&]{0,300}?[ \t](?:-a|--pass)[ \t]+|(?:un)?zip\b[^\r\n;|&]{0,300}?[ \t]-P[ \t]*|wget\b[^\r\n;|&]{0,300}?[ \t]--(?:http|ftp|proxy)-password(?:=|[ \t]+)|openssl\b[^\r\n;|&]{0,300}?[ \t]pass:|machine[ \t\r\n]+\S+[ \t\r\n]+login[ \t\r\n]+\S+[ \t\r\n]+password[ \t\r\n]+)|(?<![\w-])_auth=|\bX-Amz-(?:Signature|Security-Token)=)(?![\[$])(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s"'&;|<>]+)"""),

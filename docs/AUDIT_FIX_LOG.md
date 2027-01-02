@@ -126,3 +126,30 @@ Check after the P2-22..P2-34 changes: `python3 -m unittest discover -s tests`, 2
 | 43, 45, 46, 47, 48, 55-57 (rest) | Not changed: port race handled under P1-21; HF 401/403 already classified; masked-key reveal and secret trimming are intended; the saved-default picker case no longer exists; installer hardening, Godot pipeline notes, narrow OOM matching and PID reuse are enhancements | none | Code read or report review |
 | 34: month names in cron, missed-run catch-up | Not changed: feature requests; `Persistent=false` is set deliberately | none | Code read |
 | 44: query strings in endpoint URLs | Not changed: user-supplied URL, and some providers require query parameters | none | Code read |
+
+## Live runs and follow-ups (after commit 36afd2c)
+
+Live runs used a temporary home folder, on Linux with an RTX 3060.
+
+| Area | Result |
+| --- | --- |
+| Desktop app (offscreen) | Starts without errors; a removed launch stack falls back to the configured default (P2-25). Settings dialogs and buttons were not clicked through. |
+| Model server (`harness serve`, port 18080, qwen3.5-9b) | Hardware test and llama-bench ran on free VRAM (P2-33), a chat request was answered, Ctrl+C freed the port. Direct-launch paths of P1-13/21 beyond this and Combined-mode layer estimates (P1-22) were not forced. |
+| Blender 5.3.1 headless | Create, run code, list files, postprocess with LOD export (P2-11, P2-18 success path). Failure paths and live view not run. |
+| Local 3D generation | Hunyuan3D image-to-3D produced a GLB, including background removal. Text-to-3D stopped with a clear message: `sd_xl_turbo_1.0_fp16.safetensors` is missing from the local `sdxl-turbo` folder. |
+| Windows | Not run: no Windows machine. |
+
+| Follow-up | Change | How checked |
+| --- | --- | --- |
+| R39: concept image dropped on cloud providers | `gen3d/mcp/server.mjs` warns that `two_stage`/`concept_image_path` are local only | `node --check` |
+| Redaction gaps: Slack webhooks, XML credential elements | Added to all three redactors | Fake values through each pattern |
+
+## F09: Blender plugin disabled (owner decision)
+
+The Blender plugin runs arbitrary Python as the user. The owner chose to disable it until that is contained.
+
+- `assets/plugin-catalog.json`: the `blender` entry has a `disabled` reason. Delete that line to offer the plugin again.
+- `bin/harness_plugins.py`: `load_catalog` hides disabled entries; installing or updating one by ID fails with the reason.
+- `SECURITY.md`, `plugins/blender/README.md`: state that it is disabled.
+- Not covered: existing installs stay enabled until their owner disables them, and the source in `plugins/blender` can still be installed by path as a custom plugin.
+- `gen3d` is unaffected: it uses fixed Blender scripts, not agent-written code.

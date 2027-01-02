@@ -601,6 +601,9 @@ async function startGenerationJob(task, args) {
       target.warnings.push(`${key} is ignored by ${target.model_id}; use postprocess_game_asset to control the final mesh.`);
     }
   }
+  if (twoStage && target.backend === 'byo') {
+    target.warnings.push('two_stage and concept_image_path only apply to local generation; the cloud provider receives the text prompt only.');
+  }
   const outputPath = args.output_path || defaultOutputPath(task, format, args.image_path);
 
   const id = makeJobId();

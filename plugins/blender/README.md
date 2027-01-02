@@ -4,11 +4,7 @@ Prebuilt Harness agent stacks for modeling, shading, lighting, rendering, valida
 
 ## Install
 
-In **Harness Settings → Plugins**, select **Blender 3D** and install it. Or run the following command from a terminal.
-
-```sh
-harness plugins install blender
-```
+> **Currently disabled.** Harness does not offer this plugin for install, because its agents can run any Python code with your user account's access. If you already installed it, turn it off with `harness plugins disable blender`.
 
 Use Node.js 18 or newer. Set `BLENDER_PATH` to your Blender executable if needed. The manifest specifies 4.5.0 as the fallback, and the templates target Blender 4.x and 5.x. The approved shell commands also need `blender` on PATH. No API keys are required.
 

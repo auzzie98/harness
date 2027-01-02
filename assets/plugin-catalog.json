@@ -12,6 +12,7 @@
     },
     {
       "id": "blender",
+      "disabled": "its agents can run any Python code with your user account's access. It will return once that is contained.",
       "name": "Blender 3D",
       "description": "Blender 3D modeling, materials, lighting, rendering, and export agents, skills, and MCP tools.",
       "platforms": ["linux", "windows", "darwin"],

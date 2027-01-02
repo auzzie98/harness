@@ -582,12 +582,14 @@ def _mcp_action(server_key: str, tool: str) -> str:
 
 # --- catalog, registry, secrets ------------------------------------------------------------
 
-def load_catalog(workspace: Optional[Path] = None) -> list[dict]:
+def load_catalog(workspace: Optional[Path] = None, include_disabled: bool = False) -> list[dict]:
+    """Curated plugins. An entry with a "disabled" reason is not offered for install."""
     path = _workspace(workspace) / "assets" / "plugin-catalog.json"
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
         entries = raw["plugins"]
-        return [e for e in entries if isinstance(e, dict) and SLUG_RE.match(str(e.get("id") or ""))]
+        return [e for e in entries if isinstance(e, dict) and SLUG_RE.match(str(e.get("id") or ""))
+                and (include_disabled or not e.get("disabled"))]
     except (OSError, ValueError, KeyError, TypeError):
         return []
 
@@ -1247,7 +1249,9 @@ def _parse_source(source: str, workspace: Path, local: bool) -> dict:
     raw = (source or "").strip()
     if not raw:
         raise PluginError("A plugin source is required.")
-    catalog = next((e for e in load_catalog(workspace) if e["id"] == raw), None)
+    catalog = next((e for e in load_catalog(workspace, include_disabled=True) if e["id"] == raw), None)
+    if catalog and catalog.get("disabled"):
+        raise PluginError(f"Plugin '{raw}' is currently disabled: {catalog['disabled']}")
     if catalog:
         return {"type": "catalog", "id": raw, "repo": str(catalog.get("repo") or ""),
                 "ref": str(catalog.get("ref") or "HEAD"),
