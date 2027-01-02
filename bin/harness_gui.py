@@ -8,6 +8,8 @@ web server, browser, or Node.js overhead.
 
 from __future__ import annotations
 
+import atexit
+import copy
 from functools import partial
 import json
 import os
@@ -94,6 +96,8 @@ from harness_cli import unquote_yaml as _unquote  # noqa: E402
 WORKSPACE = hc.WORKSPACE
 AGENTS_DIR = WORKSPACE / ".opencode" / "agents"
 SKILLS_DIR = WORKSPACE / ".opencode" / "skills"
+
+MEMORY_PROBE_SECS = 5.0
 
 COMPUTE_MODES = (
     ("Auto (Optimal)", "auto"),
@@ -599,6 +603,14 @@ def get_theme_qss(theme_id: str) -> str:
     return INDUSTRIAL_QSS if (theme_id or "").strip().lower() == "industrial" else HARNESS_THEME_QSS
 
 
+def apply_theme(theme_id: str) -> None:
+    """Restyling touches every widget, so do it only when the theme really changes."""
+    app = QApplication.instance()
+    qss = get_theme_qss(theme_id)
+    if app is not None and app.styleSheet() != qss:
+        app.setStyleSheet(qss)
+
+
 # ---------------------------------------------------------------------------
 # Agent markdown frontmatter reader/writer (preserves body, scoped rules, env)
 # ---------------------------------------------------------------------------
@@ -826,13 +838,26 @@ def _parse_agent(path: Path) -> dict:
     }
 
 
+_AGENT_CACHE: dict[Path, tuple[tuple, dict]] = {}
+
+
+def _cached_agent(path: Path) -> dict:
+    """Parsed agent file, parsed again only after the file changes."""
+    st = path.stat()
+    identity = (st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+    known = _AGENT_CACHE.get(path)
+    if known is None or known[0] != identity:
+        known = _AGENT_CACHE[path] = (identity, _parse_agent(path))
+    return copy.deepcopy(known[1])
+
+
 def load_agents() -> list[dict]:
     if not AGENTS_DIR.is_dir():
         return []
     result: list[dict] = []
     for path in sorted(AGENTS_DIR.glob("*.md")):
         try:
-            result.append(_parse_agent(path))
+            result.append(_cached_agent(path))
         except (OSError, ValueError) as exc:
             result.append(
                 {
@@ -1896,6 +1921,10 @@ def _stop_live_threads() -> None:
             thread.wait(500)
 
 
+# Qt aborts the process if a running thread is destroyed, so cover every way out.
+atexit.register(_stop_live_threads)
+
+
 class _ScheduleModelsThread(QThread):
     ready = Signal(str, list, str)
 
@@ -2729,11 +2758,86 @@ def _fill_pool_combo(combo: QComboBox, pools: list[dict], selected: str) -> None
     combo.blockSignals(False)
 
 
+# Large model files the window has shown as installed but whose checksum is not known
+# yet: {path: sha256}. Hashing takes seconds per file, so the UI thread must never do it;
+# HarnessMainWindow._start_model_check() hands these to a background thread.
+_PENDING_CHECKS: dict[str, str] = {}
+
+
 def _is_pool_model_installed(model: dict, models_dir: Path) -> bool:
     try:
-        return bool(hs.is_plugin_model_installed(model, models_dir))
+        with hs.cached_digests_only(_PENDING_CHECKS):
+            return bool(hs.is_plugin_model_installed(model, models_dir))
     except Exception:
         return False
+
+
+def _is_llm_installed(model: dict, models_dir: Path) -> bool:
+    with hs.cached_digests_only(_PENDING_CHECKS):
+        return hs.is_model_installed(model, models_dir)
+
+
+def _local_api_models(models_dir: Path) -> dict[str, dict]:
+    with hs.cached_digests_only(_PENDING_CHECKS):
+        return hc.local_api_models(models_dir)
+
+
+def _model_gguf(model: dict, models_dir: Path) -> Optional[Path]:
+    with hs.cached_digests_only(_PENDING_CHECKS):
+        return hs.resolve_model_gguf_for_bench(model, models_dir)
+
+
+class _ModelCheckThread(QThread):
+    """Hash model files in the background; later launches reuse the saved result."""
+    progress = Signal(str)
+    checked = Signal(list)
+
+    def __init__(self, files: dict[str, str]) -> None:
+        super().__init__()
+        self._files = dict(files)
+        self._cancel = threading.Event()
+
+    def cancel(self) -> None:
+        self._cancel.set()
+
+    def run(self) -> None:
+        failed = []
+        for i, (path, expected) in enumerate(self._files.items(), start=1):
+            self.progress.emit(f"Checking model files {i}/{len(self._files)}…")
+            try:
+                if not hs.check_pending_file(path, expected, self._cancel):
+                    failed.append(path)
+            except InterruptedError:
+                return
+            except OSError:
+                continue  # Removed or unreadable: the next refresh shows it as not installed.
+        self.checked.emit(failed)
+
+
+class _VerifyModelsThread(QThread):
+    """Re-read every installed model file, ignoring saved results."""
+    progress = Signal(str)
+    verified = Signal(dict)
+
+    def __init__(self, models: list[dict], models_dir: Path) -> None:
+        super().__init__()
+        self._models = models
+        self._models_dir = models_dir
+        self._cancel = threading.Event()
+
+    def cancel(self) -> None:
+        self._cancel.set()
+
+    def run(self) -> None:
+        try:
+            result = hs.verify_model_files(
+                self._models, self._models_dir, cancel_event=self._cancel,
+                progress_cb=lambda _i, _n, label: self.progress.emit(f"Verifying {label}…"))
+        except InterruptedError:
+            result = {"cancelled": True}
+        except Exception as exc:
+            result = {"error": str(exc) or type(exc).__name__}
+        self.verified.emit(result)
 
 
 def _pool_model_dir(model: dict, models_dir: Path) -> Optional[Path]:
@@ -3269,7 +3373,7 @@ class ModelCatalogDialog(_ModelDialog):
             return
         current = self._selected()
         self._models = list(hs.LOCAL_MODELS)
-        self._installed = [hs.is_model_installed(m, self.models_dir) for m in self._models]
+        self._installed = [_is_llm_installed(m, self.models_dir) for m in self._models]
         self.table.blockSignals(True)
         self.table.clearSelection()
         self.table.setRowCount(len(self._models))
@@ -3373,7 +3477,7 @@ class ModelCatalogDialog(_ModelDialog):
         if self._pool() != "llm":
             self._download_plugin_selected(dict(m))
             return
-        if hs.is_model_installed(m, self.models_dir):
+        if _is_llm_installed(m, self.models_dir):
             QMessageBox.information(self, "Already Installed", f"{m['label']} is already installed.")
             return
         if not hs.is_model_downloadable(m) or not m.get("hf_file"):
@@ -4044,6 +4148,9 @@ class HarnessMainWindow(QMainWindow):
         self.active_proc: Optional[QProcess] = None
         self.sched_proc: Optional[QProcess] = None
         self._update_thread: Optional[_UpdateCheckThread] = None
+        self._check_thread: Optional[_ModelCheckThread] = None
+        self._verify_thread: Optional[_VerifyModelsThread] = None
+        self._memory_probe: Optional[tuple[float, dict]] = None
         self.switch_to_cli_requested = False
         self.shown_agent_id = ""
         self.md_path: Optional[Path] = None
@@ -4092,6 +4199,10 @@ class HarnessMainWindow(QMainWindow):
         self.update_badge = QLabel("")
         self.update_badge.setStyleSheet("padding: 0 6px;")
         self.update_badge.hide()
+        self.model_check_label = QLabel("")
+        self.model_check_label.setObjectName("mutedSmall")
+        self.model_check_label.hide()
+        self.status.addPermanentWidget(self.model_check_label)
         self.status.addPermanentWidget(self.update_badge)
 
         self.launch_tab = self._build_launch_tab()
@@ -5146,6 +5257,8 @@ class HarnessMainWindow(QMainWindow):
         self.launch_stack_info.setText(f"{roles_text}  ({label}, {detail})")
         self._refresh_launch_plugin_models()
         self._update_launch_preview()
+        if not self._initial_load:
+            self._start_model_check()
 
     def _populate_stack_combos(self, launch_id: str, default_id: str) -> None:
         stacks = hc.get_all_stacks()
@@ -5259,7 +5372,7 @@ class HarnessMainWindow(QMainWindow):
         else:
             proj_status = f"Project: ⚠ directory not found ({proj})"
         models_dir = hc.get_models_dir(self.cfg)
-        installed_count = sum(1 for m in hs.LOCAL_MODELS if hs.is_model_installed(m, models_dir))
+        installed_count = sum(1 for m in hs.LOCAL_MODELS if _is_llm_installed(m, models_dir))
         profiles_count = len(hc.get_saved_api_profiles())
         hw_text = hs.hardware_summary(self.hw_profile) if self.hw_profile else "Not benchmarked yet"
         mode = self.launch_mode.currentData() or "local"
@@ -5421,7 +5534,7 @@ class HarnessMainWindow(QMainWindow):
 
         if needs_local:
             models_dir = hc.get_models_dir(self.cfg)
-            installed_ids = {m["id"] for m in hs.LOCAL_MODELS if hs.is_model_installed(m, models_dir)}
+            installed_ids = {m["id"] for m in hs.LOCAL_MODELS if _is_llm_installed(m, models_dir)}
             selected_model = str(self._launch_local_model_id or "")
             if not installed_ids:
                 QMessageBox.warning(
@@ -6255,12 +6368,19 @@ class HarnessMainWindow(QMainWindow):
         btn_custom = QPushButton("Download Custom Model")
         self.btn_custom_model = btn_custom
         btn_custom.clicked.connect(self._open_custom_model)
+        self.btn_verify_models = QPushButton("Verify Models")
+        self.btn_verify_models.setToolTip(
+            "Read every downloaded model file again and compare it with its published checksum.\n"
+            "Harness does this once per file and then only if the file changes; use this if you suspect disk damage."
+        )
+        self.btn_verify_models.clicked.connect(self._verify_models_clicked)
         btn_clear = QPushButton("Clear Output")
         btn_clear.clicked.connect(lambda: self.console.clear())
         btn_row.addWidget(btn_doctor)
         btn_row.addWidget(btn_bench)
         btn_row.addWidget(btn_catalog)
         btn_row.addWidget(btn_custom)
+        btn_row.addWidget(self.btn_verify_models)
         btn_row.addStretch(1)
         btn_row.addWidget(btn_clear)
         layout.addLayout(btn_row)
@@ -6276,6 +6396,80 @@ class HarnessMainWindow(QMainWindow):
         )
         layout.addWidget(self.console, 2)
         return root
+
+    def _start_model_check(self) -> None:
+        """Hash files the window has not verified yet, without blocking it."""
+        if not _PENDING_CHECKS or self._check_thread is not None or self._verify_thread is not None:
+            return
+        files = dict(_PENDING_CHECKS)
+        _PENDING_CHECKS.clear()
+        thread = _ModelCheckThread(files)
+        thread.progress.connect(self._show_model_check)
+        thread.checked.connect(self._on_models_checked)
+        thread.finished.connect(self._on_model_check_finished)
+        self._check_thread = thread
+        _start_thread(thread)
+
+    def _show_model_check(self, text: str) -> None:
+        self.model_check_label.setText(text)
+        self.model_check_label.setVisible(bool(text))
+
+    def _on_model_check_finished(self) -> None:
+        self._check_thread = None
+        if self._verify_thread is None:
+            self._show_model_check("")
+            self._start_model_check()
+
+    def _on_models_checked(self, failed: list) -> None:
+        if failed:
+            self._refresh_model_status()
+            self._report_bad_models([Path(p).name for p in failed])
+
+    def _report_bad_models(self, names: list[str]) -> None:
+        self.console.appendPlainText(
+            "These models do not match their published checksum and may be damaged: " + ", ".join(names)
+            + "\nDownload them again from Browse / Download Models."
+        )
+        self.status.showMessage("⚠ Damaged model files found. See Models & Diagnostics.", 15000)
+
+    def _refresh_model_status(self) -> None:
+        """Update what depends on installed models, leaving unsaved edits alone."""
+        models_dir = hc.get_models_dir(self.cfg)
+        self._installed_local_models = [m for m in hs.LOCAL_MODELS if _is_llm_installed(m, models_dir)]
+        self._refresh_models_pool_combo()
+        self._refresh_launch_plugin_models()
+        self._cs_refresh_row_models()
+        self._update_launch_preview()
+
+    def _verify_models_clicked(self) -> None:
+        if self._verify_thread is not None:
+            self._verify_thread.cancel()
+            return
+        if self._check_thread is not None:
+            self._check_thread.cancel()  # Verification covers the same files.
+        models = [*hs.LOCAL_MODELS, *(m for pool in _plugin_model_pools() for m in pool.get("models") or [])]
+        thread = _VerifyModelsThread(models, hc.get_models_dir(self.cfg))
+        thread.progress.connect(self._show_model_check)
+        thread.verified.connect(self._on_models_verified)
+        self._verify_thread = thread
+        self.btn_verify_models.setText("Cancel Verify")
+        self.console.appendPlainText("Verifying downloaded models. You can keep using Harness meanwhile.")
+        _start_thread(thread)
+
+    def _on_models_verified(self, result: dict) -> None:
+        self._verify_thread = None
+        self.btn_verify_models.setText("Verify Models")
+        self._show_model_check("")
+        if result.get("cancelled"):
+            self.console.appendPlainText("Verification cancelled.")
+        elif result.get("error"):
+            self.console.appendPlainText(f"Verification stopped: {result['error']}")
+        else:
+            self.console.appendPlainText(f"Verified {len(result['checked'])} model(s) with no problems.")
+            if result["failed"]:
+                self._report_bad_models(result["failed"])
+        self._refresh_model_status()
+        self._start_model_check()
 
     def _current_model_pool(self) -> str:
         return self.models_pool_combo.currentData() or "llm"
@@ -6311,6 +6505,8 @@ class HarnessMainWindow(QMainWindow):
             for col, value in enumerate(values):
                 self.models_table.setItem(row, col, QTableWidgetItem(str(value or "")))
         self.models_stack.setCurrentIndex(1 if rows else 0 if pool is None else 2)
+        if not self._initial_load:
+            self._start_model_check()
 
     def _open_model_catalog(self, initial_model_id: str = "", initial_pool: str = "llm") -> None:
         dlg = ModelCatalogDialog(self, initial_model_id=initial_model_id, initial_pool=initial_pool)
@@ -6319,6 +6515,7 @@ class HarnessMainWindow(QMainWindow):
             self.reload_all()
             self._refresh_plugins()
             self._refresh_launch_plugin_models()
+        self._start_model_check()
         dlg.deleteLater()
 
     def _open_custom_model(self) -> None:
@@ -6506,6 +6703,13 @@ class HarnessMainWindow(QMainWindow):
         scroll.setWidget(content)
         return scroll
 
+    def _live_memory(self, profile: Optional[dict]) -> dict:
+        """Free memory, probed at most every few seconds: each probe runs nvidia-smi."""
+        now = time.monotonic()
+        if self._memory_probe is None or now - self._memory_probe[0] > MEMORY_PROBE_SECS:
+            self._memory_probe = (now, hw.probe_live_memory(profile))
+        return self._memory_probe[1]
+
     def _prefill_api(self) -> None:
         model = self.api_models.get(self.api_model.currentData())
         running = self.api_proc.state() != QProcess.NotRunning
@@ -6524,8 +6728,8 @@ class HarnessMainWindow(QMainWindow):
         self.api_compute.setCurrentIndex(self.api_compute.findData(mode))
         if self.hw_profile is None:
             self.hw_profile = hw.detect_hardware()
-        memory = hw.probe_live_memory(self.hw_profile)
-        path = hs.resolve_model_gguf_for_bench(model, hc.get_models_dir(self.cfg))
+        memory = self._live_memory(self.hw_profile)
+        path = _model_gguf(model, hc.get_models_dir(self.cfg))
         fit = hc.evaluate_server_model(model, self.hw_profile, mode, 1, path, memory)
         _, ctx = hc.resolve_server_slots(model, 1, fit)
         self.api_ctx.setValue(ctx)
@@ -7362,7 +7566,7 @@ class HarnessMainWindow(QMainWindow):
 
         prev_model = str(self.sched_local_model.currentData() or "")
         models_dir = hc.get_models_dir(self.cfg)
-        installed = [m for m in hs.LOCAL_MODELS if hs.is_model_installed(m, models_dir)]
+        installed = [m for m in hs.LOCAL_MODELS if _is_llm_installed(m, models_dir)]
         installed_ids = {m["id"] for m in installed}
         self.sched_local_model.blockSignals(True)
         self.sched_local_model.clear()
@@ -8888,7 +9092,7 @@ class HarnessMainWindow(QMainWindow):
 
     def _reload_llama_models(self, select_id: Optional[str] = None) -> None:
         models_dir = hc.get_models_dir(self.cfg)
-        self.llama_models = hc.local_api_models(models_dir)
+        self.llama_models = _local_api_models(models_dir)
         load_overrides = getattr(hc, "load_llama_overrides", None)
         overrides = load_overrides() if callable(load_overrides) else {}
         if not isinstance(overrides, dict):
@@ -8951,8 +9155,8 @@ class HarnessMainWindow(QMainWindow):
             if hw_prof is None:
                 hw_prof = hw.detect_hardware()
                 self.hw_profile = hw_prof
-            memory = hw.probe_live_memory(hw_prof)
-            path = hs.resolve_model_gguf_for_bench(model, hc.get_models_dir(self.cfg))
+            memory = self._live_memory(hw_prof)
+            path = _model_gguf(model, hc.get_models_dir(self.cfg))
             fit = hc.evaluate_server_model(model, hw_prof, mode, 1, path, memory)
             _, ctx = hc.resolve_server_slots(model, 1, fit)
             strategy = {
@@ -9191,9 +9395,7 @@ class HarnessMainWindow(QMainWindow):
             field.setText(d)
 
     def _on_theme_changed(self) -> None:
-        app = QApplication.instance()
-        if app is not None:
-            app.setStyleSheet(get_theme_qss(self.set_theme.currentData() or "harness"))
+        apply_theme(self.set_theme.currentData() or "harness")
 
     def _open_api_profile_manager(self) -> None:
         dlg = ApiProfileManagerDialog(self)
@@ -9229,9 +9431,7 @@ class HarnessMainWindow(QMainWindow):
             QMessageBox.warning(self, "Save Failed", str(exc))
             return
         self.cfg = cfg
-        app = QApplication.instance()
-        if app is not None:
-            app.setStyleSheet(get_theme_qss(cfg.get("GUI_THEME", "harness")))
+        apply_theme(cfg.get("GUI_THEME", "harness"))
         self.reload_all()
         if not self.set_auto_update.isChecked():
             self._apply_update_status({"status": "disabled"})
@@ -9570,9 +9770,10 @@ class HarnessMainWindow(QMainWindow):
                 self._on_agent_selected()
 
     def reload_all(self) -> None:
+        self._memory_probe = None
         self.cfg = hc.load_env_vars()
         models_dir = hc.get_models_dir(self.cfg)
-        installed = [m for m in hs.LOCAL_MODELS if hs.is_model_installed(m, models_dir)]
+        installed = [m for m in hs.LOCAL_MODELS if _is_llm_installed(m, models_dir)]
 
         # Projects (preserve custom browsed/typed path across refreshes)
         prev_proj = self._resolve_launch_project_path() if not self._initial_load else ""
@@ -9622,7 +9823,7 @@ class HarnessMainWindow(QMainWindow):
         hw_prof = hw.load_hardware_profile()
         if self.api_proc.state() == QProcess.NotRunning:
             self.hw_profile = hw_prof
-            self.api_models = hc.local_api_models(models_dir)
+            self.api_models = _local_api_models(models_dir)
             selected = self.api_model.currentData() or saved_model
             self.api_model.blockSignals(True)
             self.api_model.clear()
@@ -9661,9 +9862,7 @@ class HarnessMainWindow(QMainWindow):
         if theme_idx >= 0:
             self.set_theme.setCurrentIndex(theme_idx)
         self.set_theme.blockSignals(False)
-        app = QApplication.instance()
-        if app is not None:
-            app.setStyleSheet(get_theme_qss(theme_id))
+        apply_theme(theme_id)
         comp_idx = self.set_compute.findData(hc.get_compute_mode(self.cfg))
         if comp_idx >= 0:
             self.set_compute.setCurrentIndex(comp_idx)
@@ -9684,6 +9883,7 @@ class HarnessMainWindow(QMainWindow):
         self._cs_refresh_add_combo()
         self._update_launch_preview()
         self.status.showMessage(f"Loaded {len(self.agents)} agents, {len(self.skills)} skills, {len(installed)} installed models.", 3000)
+        self._start_model_check()
 
 
 def main() -> int:

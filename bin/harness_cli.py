@@ -2817,12 +2817,23 @@ def _frontmatter_value(lines: list[str], pattern: str) -> str:
     return ""
 
 
+_AGENT_NAMES: dict[Path, tuple[tuple, str]] = {}
+
+
 def _agent_display_name(path: Path) -> str:
+    """Name from an agent file, read again only after the file changes."""
     try:
+        st = path.stat()
+        identity = (st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+        known = _AGENT_NAMES.get(path)
+        if known is not None and known[0] == identity:
+            return known[1]
         _, lines, _, _, _ = split_agent(path.read_text(encoding="utf-8", errors="replace"))
     except (OSError, ValueError):
         return path.stem
-    return _frontmatter_value(lines, r"^name:\s*(.+?)\s*$") or path.stem
+    name = _frontmatter_value(lines, r"^name:\s*(.+?)\s*$") or path.stem
+    _AGENT_NAMES[path] = (identity, name)
+    return name
 
 
 def agent_file_path(agent_id: str, workspace: Optional[Path] = None) -> Path:

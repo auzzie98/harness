@@ -66,6 +66,10 @@ class ModelTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
+        # Keep fixture checksums out of the user's saved ones.
+        patch = mock.patch.object(hs, "DIGEST_CACHE_FILE", self.root / "verified-files.json")
+        patch.start()
+        self.addCleanup(patch.stop)
 
     def test_builtin_catalog(self):
         self.assertEqual(len(hs.BUILTIN_LOCAL_MODELS), 53)

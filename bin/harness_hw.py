@@ -7,6 +7,7 @@ Persists the latest hardware profile outside the repo at ~/.config/opencode/hard
 
 from __future__ import annotations
 
+import copy
 import json
 import os
 import platform
@@ -1019,6 +1020,25 @@ def _gguf_skip_str(fh) -> None:
     fh.seek(length, os.SEEK_CUR)
 
 
+def _gguf_skip_strs(fh, count: int) -> None:
+    """Skip many strings. Token lists hold 100k+ entries, so walk a buffer instead of seeking for each."""
+    unpack_from = struct.Struct("<Q").unpack_from
+    buf, pos = b"", 0
+    for _ in range(count):
+        if len(buf) - pos < 8:
+            buf, pos = buf[pos:] + fh.read(1024 * 1024), 0
+            if len(buf) < 8:
+                raise EOFError("Truncated GGUF string length")
+        (length,) = unpack_from(buf, pos)
+        if length > 256 * 1024 * 1024:
+            raise ValueError("Unreasonable GGUF string length")
+        pos += 8 + length
+        if pos > len(buf):
+            fh.seek(pos - len(buf), os.SEEK_CUR)
+            buf, pos = b"", 0
+    fh.seek(pos - len(buf), os.SEEK_CUR)
+
+
 def _gguf_read_value(fh, val_type: int, keep: bool):
     if val_type in _GGUF_SCALAR_FORMATS:
         fmt, size = _GGUF_SCALAR_FORMATS[val_type]
@@ -1055,13 +1075,10 @@ def _gguf_read_value(fh, val_type: int, keep: bool):
                 raise EOFError("Truncated GGUF scalar array")
             return list(struct.unpack(f"<{count}{fmt[1:]}", raw))
         if elem_type == _GGUF_TYPE_STRING:
-            out = [] if keep and count <= 512 else None
-            for _ in range(count):
-                if out is not None:
-                    out.append(_gguf_read_str(fh))
-                else:
-                    _gguf_skip_str(fh)
-            return out
+            if keep and count <= 512:
+                return [_gguf_read_str(fh) for _ in range(count)]
+            _gguf_skip_strs(fh, count)
+            return None
         out = [] if keep and count <= 512 else None
         for _ in range(count):
             val = _gguf_read_value(fh, elem_type, out is not None)
@@ -1084,12 +1101,34 @@ def _gguf_total_bytes(path: Path, own_size: int) -> int:
         return 0
 
 
+_GGUF_METADATA: dict[str, tuple[tuple, dict]] = {}
+
+
 def read_gguf_metadata(model_path: Optional[Path]) -> Optional[dict]:
-    """Read key architectural metadata from a GGUF v2/v3 header using stdlib only."""
+    """Read key architectural metadata from a GGUF header, once per file version."""
     if model_path is None:
         return None
+    path = Path(model_path)
     try:
-        p = Path(model_path)
+        st = path.stat()
+    except OSError:
+        return None
+    identity = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+    known = _GGUF_METADATA.get(str(path))
+    if known is None or known[0] != identity:
+        meta = _parse_gguf_metadata(path)
+        if meta is None:
+            return None
+        known = _GGUF_METADATA[str(path)] = (identity, meta)
+    meta = copy.deepcopy(known[1])
+    # Other shards can appear or vanish without changing this file.
+    meta["size_gib"] = round(_gguf_total_bytes(path, st.st_size) / (1024 ** 3), 2)
+    return meta
+
+
+def _parse_gguf_metadata(p: Path) -> Optional[dict]:
+    """Parse a GGUF v2/v3 header using stdlib only."""
+    try:
         st = p.stat()
         if st.st_size < 24:
             return None

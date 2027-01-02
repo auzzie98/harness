@@ -7,7 +7,7 @@ Uses Python 3 standard library only so it runs cleanly on fresh Linux and Window
 from __future__ import annotations
 
 import bz2
-import functools
+import contextlib
 import gzip
 import hashlib
 import http.client
@@ -23,6 +23,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 import textwrap
 import urllib.error
@@ -2574,19 +2575,169 @@ def _file_identity(st):
     return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
 
 
-@functools.lru_cache(maxsize=256)
-def _file_digest(path, identity):
+# SHA-256 of a large model takes seconds, so digests are kept and reused while the
+# file is unchanged. What is stored is the digest itself, never "this file is fine",
+# so a changed pin or manifest is still compared on every check.
+DIGEST_CACHE_FILE = HARNESS_ENV_FILE.with_name("verified-files.json")
+DIGEST_CACHE_MIN_BYTES = 64 * 1024**2  # Smaller files are quick to hash again.
+_DIGESTS: dict[str, tuple[tuple, str]] = {}
+_DIGEST_LOCK = threading.Lock()
+
+
+class _DigestState(threading.local):
+    mode = "normal"  # "normal", "cached" (never hash large files) or "fresh" (always hash)
+    pending: Optional[dict] = None
+    hashed: Optional[list] = None
+    cancel_event = None
+
+
+_DIGEST_STATE = _DigestState()
+
+
+@contextlib.contextmanager
+def _digest_mode(mode: str, *, pending: Optional[dict] = None, hashed: Optional[list] = None, cancel_event=None):
+    state = _DIGEST_STATE
+    saved = state.mode, state.pending, state.hashed, state.cancel_event
+    state.mode, state.pending, state.hashed, state.cancel_event = mode, pending, hashed, cancel_event
+    try:
+        yield
+    finally:
+        state.mode, state.pending, state.hashed, state.cancel_event = saved
+
+
+def cached_digests_only(pending: dict):
+    """Within this block (this thread only), never hash a large file.
+
+    A large file whose digest is not known yet counts as matching and is added to
+    ``pending`` as {path: expected sha256}. Only for display: anything that runs a
+    model must check it in the normal mode.
+    """
+    return _digest_mode("cached", pending=pending)
+
+
+def _stored_identity(st) -> tuple:
+    # Device numbers can change between boots, so they are not written to disk.
+    return st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+
+def _read_digest_cache() -> dict:
+    try:
+        _check_file(DIGEST_CACHE_FILE)
+        with open(DIGEST_CACHE_FILE, "rb", opener=_nofollow) as src:
+            files = json.load(src)["files"]
+        return files if isinstance(files, dict) else {}
+    except (OSError, ValueError, KeyError, TypeError, RecursionError):
+        return {}
+
+
+def _known_digest(path: Path, st) -> str:
+    """Digest already computed for this exact file, or ''."""
+    with _DIGEST_LOCK:
+        known = _DIGESTS.get(str(path))
+    if known and known[0] == _file_identity(st):
+        return known[1]
+    # Windows ctime is creation time, so it cannot prove that a file is unchanged.
+    if IS_WINDOWS or st.st_size < DIGEST_CACHE_MIN_BYTES:
+        return ""
+    record = _read_digest_cache().get(str(path))
+    if not isinstance(record, dict) or record.get("identity") != list(_stored_identity(st)):
+        return ""
+    sha = record.get("sha256")
+    if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{64}", sha):
+        return ""
+    with _DIGEST_LOCK:
+        _DIGESTS[str(path)] = (_file_identity(st), sha)
+    return sha
+
+
+def _remember_digest(path: Path, st, sha: str) -> None:
+    with _DIGEST_LOCK:
+        _DIGESTS[str(path)] = (_file_identity(st), sha)
+        if IS_WINDOWS or st.st_size < DIGEST_CACHE_MIN_BYTES:
+            return
+        files = {name: rec for name, rec in _read_digest_cache().items() if os.path.exists(name)}
+        files[str(path)] = {"identity": list(_stored_identity(st)), "sha256": sha}
+        tmp = None
+        try:
+            _check_file(DIGEST_CACHE_FILE)
+            DIGEST_CACHE_FILE.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile("w", dir=DIGEST_CACHE_FILE.parent, delete=False) as out:
+                tmp = Path(out.name)
+                json.dump({"version": 1, "files": files}, out)
+            os.replace(tmp, DIGEST_CACHE_FILE)
+        except OSError:
+            # Losing the cache only costs another hash later.
+            if tmp is not None:
+                tmp.unlink(missing_ok=True)
+
+
+def _hash_file(path: Path, cancel_event=None) -> str:
+    """Hash a file now and remember the result; '' if it changed while being read."""
     with open(path, "rb", opener=_nofollow) as src:
-        if _file_identity(os.fstat(src.fileno())) != identity or src.read(4) != b"GGUF":
-            return ""
-        sha = hashlib.sha256(b"GGUF")
+        st = os.fstat(src.fileno())
+        sha = hashlib.sha256()
         for chunk in iter(lambda: src.read(DOWNLOAD_CHUNK_BYTES), b""):
+            if cancel_event is not None and cancel_event.is_set():
+                raise InterruptedError("Verification cancelled")
             sha.update(chunk)
-        return sha.hexdigest() if _file_identity(os.fstat(src.fileno())) == identity else ""
+        if _file_identity(os.fstat(src.fileno())) != _file_identity(st):
+            return ""
+    _remember_digest(path, st, sha.hexdigest())
+    return sha.hexdigest()
+
+
+def _digest_matches(path: Path, expected: str, *, fresh: bool = False, cancel_event=None) -> bool:
+    state = _DIGEST_STATE
+    st = path.stat()
+    small = st.st_size < DIGEST_CACHE_MIN_BYTES
+    if state.mode == "cached" and not fresh:
+        known = _known_digest(path, st)
+        if known:
+            return known == expected
+        if not small:
+            if state.pending is not None:
+                state.pending[str(path)] = expected
+            return True
+    if not (fresh or small or IS_WINDOWS or state.mode == "fresh"):
+        known = _known_digest(path, st)
+        if known:
+            return known == expected
+    if state.hashed is not None:
+        state.hashed.append(str(path))
+    return _hash_file(path, cancel_event or state.cancel_event) == expected
+
+
+def check_pending_file(path: str, expected: str, cancel_event=None) -> bool:
+    """Hash one file reported by cached_digests_only(); later checks reuse the result."""
+    return _digest_matches(Path(path), expected, cancel_event=cancel_event)
+
+
+def verify_model_files(models: list[dict], models_dir: Path, *, progress_cb=None, cancel_event=None) -> dict:
+    """Read every byte of the given models again and compare checksums.
+
+    Returns {"checked": [...], "failed": [...]} with model labels. Models that are not
+    downloaded, or that have no published checksum, appear in neither list.
+    """
+    checked, failed = [], []
+    for i, model in enumerate(models):
+        if cancel_event is not None and cancel_event.is_set():
+            raise InterruptedError("Verification cancelled")
+        label = str(model.get("label") or model.get("id"))
+        if progress_cb is not None:
+            progress_cb(i, len(models), label)
+        hashed: list[str] = []
+        with _digest_mode("fresh", hashed=hashed, cancel_event=cancel_event):
+            ok = (is_plugin_model_installed if model.get("pool") else is_model_installed)(model, models_dir)
+        # The checks above report a cancelled read as "not installed".
+        if cancel_event is not None and cancel_event.is_set():
+            raise InterruptedError("Verification cancelled")
+        if hashed:
+            (checked if ok else failed).append(label)
+    return {"checked": checked, "failed": failed}
 
 
 def _verify_file_sha256(path: Path, expected_bytes: int, expected_sha256: str,
-                        min_bytes: int = MIN_VALID_GGUF_BYTES) -> bool:
+                        min_bytes: int = MIN_VALID_GGUF_BYTES, *, fresh: bool = False) -> bool:
     try:
         if type(expected_bytes) is not int or expected_bytes < min_bytes or not _valid_local_gguf(path, min_bytes):
             return False
@@ -2595,9 +2746,7 @@ def _verify_file_sha256(path: Path, expected_bytes: int, expected_sha256: str,
             return False
         if not expected_sha256:
             return True
-        # Windows ctime is creation time. Only reuse large-file hashes on POSIX.
-        digest = _file_digest if not IS_WINDOWS and expected_bytes >= 256 * 1024**2 else _file_digest.__wrapped__
-        return digest(path, _file_identity(st)) == expected_sha256
+        return _digest_matches(path, expected_sha256, fresh=fresh)
     except OSError:
         return False
 
@@ -2629,6 +2778,9 @@ def is_model_installed(model: dict, models_dir: Path) -> bool:
         primary = model_file_path(model, models_dir)
         if primary is None or not primary.exists():
             return True
+    # Most catalog models are not downloaded; skip the path checks for those.
+    if not os.path.exists(Path(models_dir) / str(model.get("rel_path") or "").replace("\\", "/")):
+        return False
     paths = model_shard_paths(model, models_dir)
     if not paths or not all(p.is_file() for p in paths):
         return False
@@ -3992,6 +4144,15 @@ def _nofollow(path, flags):
     return os.open(path, flags | getattr(os, "O_NOFOLLOW", 0), 0o600)
 
 
+def _install_verified(part: Path, dest: Path, sha: str) -> None:
+    """Move a just-verified download into place and keep its digest (renaming changes ctime)."""
+    before = part.stat()
+    os.replace(part, dest)
+    after = dest.stat()
+    if sha and (before.st_ino, before.st_size, before.st_mtime_ns) == (after.st_ino, after.st_size, after.st_mtime_ns):
+        _remember_digest(dest, after, sha)
+
+
 def _check_binary(resp, expected: int) -> None:
     mime = resp.headers.get("Content-Type", "").split(";")[0].strip().lower()
     if mime and mime not in {"application/octet-stream", "binary/octet-stream",
@@ -4092,20 +4253,7 @@ def _plugin_manifest_path(model: dict, models_dir: Path) -> Optional[Path]:
     return _plugin_child(root, ".verified.json") if root else None
 
 
-@functools.lru_cache(maxsize=256)
-def _plugin_digest(path, identity, cancel_event=None):
-    with open(path, "rb", opener=_nofollow) as src:
-        if _file_identity(os.fstat(src.fileno())) != identity:
-            return ""
-        sha = hashlib.sha256()
-        for chunk in iter(lambda: src.read(DOWNLOAD_CHUNK_BYTES), b""):
-            if cancel_event is not None and cancel_event.is_set():
-                raise InterruptedError("Verification cancelled")
-            sha.update(chunk)
-        return sha.hexdigest() if _file_identity(os.fstat(src.fileno())) == identity else ""
-
-
-def _plugin_file_matches(path: Path, record: dict, cancel_event=None) -> bool:
+def _plugin_file_matches(path: Path, record: dict, cancel_event=None, *, fresh: bool = False) -> bool:
     if path.is_symlink() or not path.is_file():
         return False
     st = path.stat()
@@ -4122,12 +4270,14 @@ def _plugin_file_matches(path: Path, record: dict, cancel_event=None) -> bool:
             for chunk in iter(lambda: src.read(DOWNLOAD_CHUNK_BYTES), b""):
                 git.update(chunk)
         return git.hexdigest() == blob
-    digest = _plugin_digest.__wrapped__ if IS_WINDOWS or cancel_event is not None else _plugin_digest
-    return digest(path, _file_identity(st), cancel_event) == sha.lower()
+    return _digest_matches(path, sha.lower(), fresh=fresh, cancel_event=cancel_event)
 
 
 def is_plugin_model_installed(model: dict, models_dir: Path) -> bool:
     try:
+        # Most catalog models are not downloaded; skip the path checks for those.
+        if not (Path(models_dir) / "plugins" / model["pool"] / model["id"]).is_dir():
+            return False
         paths = plugin_model_file_paths(model, models_dir)
         manifest = _plugin_manifest_path(model, models_dir)
         if not paths or not manifest:
@@ -4267,7 +4417,7 @@ def download_plugin_model(model: dict, models_dir: Path, *, confirmed: bool = Fa
 
             check_paths()
             dest.parent.mkdir(parents=True, exist_ok=True)
-            if (record["sha256"] or record.get("git_sha1")) and _plugin_file_matches(dest, record, cancel_event):
+            if (record["sha256"] or record.get("git_sha1")) and _plugin_file_matches(dest, record, cancel_event, fresh=True):
                 completed += size
                 continue
             report(f"Downloading {name} ({_format_bytes(size)})")
@@ -4308,14 +4458,14 @@ def download_plugin_model(model: dict, models_dir: Path, *, confirmed: bool = Fa
             check_cancel()
             progress("verifying", size)
             check_paths()
-            if not _plugin_file_matches(part, record, cancel_event):
+            if not _plugin_file_matches(part, record, cancel_event, fresh=True):
                 if part.stat().st_size >= size:
                     part.unlink()
                     meta.unlink(missing_ok=True)
                 raise ValueError(f"Size or checksum mismatch for {name}")
             check_cancel()
             check_paths()
-            os.replace(part, dest)
+            _install_verified(part, dest, record["sha256"].lower())
             meta.unlink(missing_ok=True)
             completed += size
         check_cancel()
@@ -4436,7 +4586,7 @@ def download_model(model: dict, models_dir: Path, *, confirmed: bool = False,
         dest.parent.mkdir(parents=True, exist_ok=True)
         needed_bytes = 0
         for _, path, _, size, digest in shard_meta_list:
-            if digest and _verify_file_sha256(path, size, digest, min_b):
+            if digest and _verify_file_sha256(path, size, digest, min_b, fresh=True):
                 continue
             # A resumable partial already occupies part of the space this shard needs.
             part = path.with_suffix(path.suffix + ".part")
@@ -4562,7 +4712,7 @@ def download_model(model: dict, models_dir: Path, *, confirmed: bool = False,
                 meta.unlink()
                 raise ValueError("GGUF metadata or SHA256 mismatch. Removed corrupt download.")
             meta.unlink()
-            os.replace(part, s_dest)
+            _install_verified(part, s_dest, digest)
             completed_bytes += final_size
 
         if info["all_verified"]:

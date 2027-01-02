@@ -254,7 +254,7 @@ Enable the Qt 6 desktop app during first-run setup or anytime via `harness setti
 | **Launch** | Pick project, agent stack, execution/run mode, local model or API profile; build custom stacks; copy CLI commands or **Copy Bug Report** |
 | **Agents** | Inspect and edit agents, create new ones (deny-by-default), delete custom/optional agents, revert default agents without touching custom ones, manage skills, and edit `.md` definitions directly |
 | **Schedules** | Create, edit, approve, enable/disable, delete, inspect logs, and sync OS-scheduled Harness tasks |
-| **Models & Diagnostics** | Browse & download all 53 models (plus custom Hugging Face GGUFs), run `harness doctor` and hardware benchmarks |
+| **Models & Diagnostics** | Browse & download all 53 models (plus custom Hugging Face GGUFs), run `harness doctor` and hardware benchmarks, re-check downloaded files with **Verify Models** |
 | **Local API** | Host any installed local model as an OpenAI-compatible HTTP endpoint |
 | **Settings** | Manage defaults, saved API profiles, compute mode, folders, wipe traces, or run a **Factory Reset** |
 
